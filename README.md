@@ -27,6 +27,12 @@ Keep other skhd bindings as they are, including the commands that use yabai to m
 Uninstall an older Homebrew macism only after updating any callers that name `/opt/homebrew/bin/macism`
 Use `HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew uninstall macism` to preserve unrelated packages
 
+## Replacing macOS input utilities
+
+1. Read saved preferences and active process arguments before mapping enabled features
+2. Compare raising, pointer movement, pause modifiers, exclusions and startup behavior
+3. Keep configured delays and polling tick counts separate from measured elapsed time
+
 ## AI agents
 Claude, Codex and Copilot share `config/claude/CLAUDE.md` (= `config/codex/AGENTS.md`) and the hooks in `config/claude/hooks`.
 OpenCode loads the same file through `~/.config/opencode/AGENTS.md` and uses its own plan-gate plugin in `config/opencode/plugins`. Its config, agents and plugin source are tracked, while `config/opencode/service.json` and the installed `node_modules` stay local
