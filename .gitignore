@@ -9,6 +9,5 @@ scripts/ventoy*
 config/git/credentials
 .DS_Store
 *.bak
-config/karabiner/automatic_backups/
 config/zsh/.zcompcache/
 /local/share/fish/generated_completions/[Hh][Ee][Aa][Dd].fish

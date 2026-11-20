@@ -24,7 +24,6 @@
 !/inkscape
 !/input-remapper-2
 !kaccessrc
-!/karabiner
 !/kate
 !katerc
 !kateschemarc
@@ -55,6 +54,7 @@
 !kxkbrc
 !/libreoffice
 !/lsd
+!/macism
 !/menus
 !/mypy
 !/nvim

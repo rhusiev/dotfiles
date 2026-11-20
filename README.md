@@ -10,6 +10,23 @@
 Fish's generated `HEAD.fish` and `head.fish` completions stay untracked because their names collide on case-insensitive macOS volumes. Fish can generate completions from local man pages with `fish_update_completions`.
 If Git refuses to fast-forward an older checkout because of this collision, move the single `HEAD.fish` file outside the checkout. Fast-forward, then restore it as the ignored `head.fish` file.
 
+## macOS language shortcuts
+
+Run `sh scripts/install_macism.sh` to install the checksum-verified macism 4.0.0 release in `~/.local/bin`
+Its login agent starts `macism --serve` to keep the input-source connection ready between switches
+macism can also restart its server on demand after it exits
+The Homebrew formula still installs 3.1.1, so use the local binary explicitly in `~/.config/skhd/skhdrc`
+
+```text
+ctrl + alt - 1 : "$HOME/.local/bin/macism" com.apple.keylayout.ABC
+ctrl + alt - 2 : "$HOME/.local/bin/macism" com.apple.keylayout.Ukrainian-PC
+```
+
+These select English and Ukrainian directly without Karabiner-Elements
+Keep other skhd bindings as they are, including the commands that use yabai to move windows between desktops
+Uninstall an older Homebrew macism only after updating any callers that name `/opt/homebrew/bin/macism`
+Use `HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew uninstall macism` to preserve unrelated packages
+
 ## AI agents
 Claude, Codex and Copilot share `config/claude/CLAUDE.md` (= `config/codex/AGENTS.md`) and the hooks in `config/claude/hooks`.
 OpenCode loads the same file through `~/.config/opencode/AGENTS.md` and uses its own plan-gate plugin in `config/opencode/plugins`. Its config, agents and plugin source are tracked, while `config/opencode/service.json` and the installed `node_modules` stay local

@@ -1,5 +1,5 @@
 #!/bin/sh
-for dir in nvim tmux lsd zsh yabai skhd ruff mypy linearmouse alacritty karabiner claude codex; do
+for dir in nvim tmux lsd zsh yabai skhd ruff mypy linearmouse alacritty claude codex; do
     ln -sfn "$HOME/dotfiles/config/$dir" "$HOME/.config/$dir"
 done
 ln -sfn "$HOME/.config/claude" "$HOME/.claude"
