@@ -61,6 +61,19 @@ design_rules:
        and 'invent nothing'. Then review every screen yourself at full size against
        the canon before I see it: layout, drift from the tokens, invented data,
        outdated names, contrast. Its report is a lead"
+    - "Build design rounds as interactive prototypes that can be used in a browser,
+       not static pictures. Reviewers click through the real flows at phone and
+       desktop sizes and measure geometry. Static inspection misses dead buttons,
+       covered controls and layout jumps"
+    - "Use an independent reviewer who repeats the usage and checks the visible
+       result, not storage or code. A change that updates state but does not
+       re-render has not happened"
+    - "Isolate a fresh design pair from earlier rounds and from the current app when
+       asking for a new direction; prior work anchors the result"
+    - "Keep correction rounds short: name the exact failures, fix only those, then
+       re-measure. Do not reopen a settled direction"
+    - "Write transferable process lessons into this shared reference, not only into
+       a project doc. A lesson in one repository will not reach the next project"
     - "Keep my design critiques verbatim, with dates, in the product's design notes.
        Before a round reaches me, review every screen against them and against the
        STYLE rules, and fix what they would flag. For a large round, add an

@@ -15,8 +15,8 @@ import subprocess
 import sys
 from datetime import datetime
 
-from PyQt5.QtCore import QEvent, Qt, QTimer, QRectF, QPointF
-from PyQt5.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap, QPen
+from PyQt5.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer
+from PyQt5.QtGui import QColor, QCursor, QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
@@ -24,7 +24,10 @@ from PyQt5.QtWidgets import (
     QDialogButtonBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QPlainTextEdit,
     QPushButton,
@@ -34,7 +37,6 @@ from PyQt5.QtWidgets import (
     QToolButton,
     QVBoxLayout,
     QWidget,
-    QWidgetAction,
 )
 
 STATUS_DIR = "/hdd/backup-staging/status"
@@ -45,8 +47,13 @@ SCRIPTS = {
     "stage": "/home/rad1an/dotfiles/scripts/backup-stage.sh",
 }
 RUNNER = "/home/rad1an/dotfiles/scripts/run-backup.sh"
-ARCHIVE = "/hdd/drive/Backups/backup.zip"
-UNLOCK_DIR = "/tmp/opencode/backup-unlock"
+BUNDLE = "/hdd/drive/Backups/codes-backup.tar"
+UNLOCK_DIR = "/tmp/codes-unlock"
+FLASH_SCRIPT = "/home/rad1an/dotfiles/scripts/copy-backups-to-drive.sh"
+FLASH_CONFIG = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "backup", "flash-drives.json",
+)
 MODE = os.environ.get("BACKUP_POPUP_MODE", "popup")
 
 BADGE_COLORS = {"ok": "#2e9e5b", "error": "#d23f3f", "warn": "#888888"}
@@ -138,7 +145,7 @@ def full_date(value):
     if not value:
         return "never"
     try:
-        return datetime.fromisoformat(value).strftime("%Y-%m-%d %H:%M")
+        return datetime.fromisoformat(value).strftime("%d %b %H:%M")
     except ValueError:
         return str(value)
 
@@ -221,8 +228,8 @@ class Popup(QWidget):
 
         for text, action in (
             ("Update system and server (update -s)", self.controller.run_update),
-            ("Unlock backup.zip", self.controller.run_key_open),
-            ("Seal backup.zip", self.controller.run_key_seal),
+            ("Unlock codes", self.controller.run_key_open),
+            ("Seal codes", self.controller.run_key_seal),
             ("Open staging folder", self.controller.open_folder),
             ("Quit", self.controller.app.quit),
         ):
@@ -232,7 +239,11 @@ class Popup(QWidget):
             )
             layout.addWidget(button)
 
-        hint = QLabel(f"backup.zip: {ARCHIVE}\nunlocks to: {UNLOCK_DIR}\nmode: {MODE}")
+        hint = QLabel(
+            f"backup: {BUNDLE}\nunlocks to: {UNLOCK_DIR}\n"
+            "wrapped key: beside unlocked Codes\n"
+            f"mode: {MODE}"
+        )
         hint.setStyleSheet("color: #a9a9a9; font-size: 10px; padding: 6px 8px 2px 8px;")
         layout.addWidget(hint)
 
@@ -259,18 +270,246 @@ class LogWindow(QDialog):
         self.setWindowTitle("Backup logs")
         self.resize(900, 600)
         layout = QVBoxLayout(self)
-        tabs = QTabWidget()
+        self.tabs = QTabWidget()
         for name in NAMES:
             view = QPlainTextEdit()
             view.setReadOnly(True)
             view.setLineWrapMode(QPlainTextEdit.NoWrap)
             view.setPlainText(read_log(name))
             view.setStyleSheet("font-family: monospace; font-size: 11px;")
-            tabs.addTab(view, name)
-        layout.addWidget(tabs)
+            self.tabs.addTab(view, name)
+        layout.addWidget(self.tabs)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.close)
         layout.addWidget(buttons)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(3000)
+
+    def refresh(self):
+        for index, name in enumerate(NAMES):
+            view = self.tabs.widget(index)
+            text = read_log(name)
+            if view.toPlainText() != text:
+                scroll = view.verticalScrollBar()
+                at_bottom = scroll.value() >= scroll.maximum() - 5
+                view.setPlainText(text)
+                if at_bottom:
+                    scroll.setValue(scroll.maximum())
+
+
+def load_flash_config():
+    try:
+        with open(FLASH_CONFIG, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and isinstance(data.get("drives"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"drives": {}}
+
+
+def save_flash_config(data):
+    os.makedirs(os.path.dirname(FLASH_CONFIG), exist_ok=True)
+    with open(FLASH_CONFIG, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+
+
+def list_flash_drives():
+    """Mounted USB block devices, identified by a stable UUID or label and size."""
+    result = subprocess.run(
+        ["lsblk", "-J", "-o", "NAME,TRAN,TYPE,SIZE,MOUNTPOINT,LABEL,UUID"],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        return []
+    try:
+        devices = json.loads(result.stdout).get("blockdevices", [])
+    except ValueError:
+        return []
+    found = []
+
+    def walk(devices_list, parent_usb=False):
+        for dev in devices_list:
+            usb = parent_usb or dev.get("tran") == "usb"
+            mount = dev.get("mountpoint")
+            if mount and usb:
+                key = dev.get("uuid") or f"{(dev.get('label') or dev.get('name') or '')}:{dev.get('size')}"
+                found.append({
+                    "key": key,
+                    "name": dev.get("name") or "",
+                    "label": dev.get("label") or "",
+                    "size": dev.get("size") or "",
+                    "mount": mount,
+                })
+            walk(dev.get("children", []) or [], usb)
+
+    walk(devices)
+    return found
+
+
+class FlashDriveDialog(QDialog):
+    """Select a mounted drive and manage its saved directory and marked state."""
+
+    def __init__(self, controller):
+        super().__init__()
+        self.controller = controller
+        self.setWindowTitle("Copy Backups to a flash drive")
+        self.resize(620, 360)
+        layout = QVBoxLayout(self)
+        self.list = QListWidget()
+        self.list.currentItemChanged.connect(self.on_select)
+        layout.addWidget(self.list)
+        self.info = QLabel("Select a mounted flash drive")
+        self.info.setWordWrap(True)
+        layout.addWidget(self.info)
+        buttons = QHBoxLayout()
+        self.copy_button = QPushButton("Copy now")
+        self.directory_button = QPushButton("Change directory")
+        self.mark_button = QPushButton("Mark as backup drive")
+        self.close_button = QPushButton("Close")
+        self.copy_button.clicked.connect(self.copy_now)
+        self.directory_button.clicked.connect(self.change_directory)
+        self.mark_button.clicked.connect(self.toggle_mark)
+        self.close_button.clicked.connect(self.close)
+        for button in (self.copy_button, self.directory_button, self.mark_button, self.close_button):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        self.drives = []
+        self.copy_process = None
+        self.progress_timer = None
+        self.refresh()
+
+    def refresh(self):
+        previous = self.selected_drive() if self.list.count() else None
+        previous_key = previous["key"] if previous else None
+        self.drives = list_flash_drives()
+        config = load_flash_config()
+        self.list.clear()
+        for drive in self.drives:
+            saved = config["drives"].get(drive["key"], {})
+            directory = saved.get("directory", "")
+            mark = "MARKED" if saved.get("marked") else ""
+            text = f"{drive['label'] or drive['name']} - {drive['size']} - {drive['mount']}"
+            if directory:
+                text += f" - {directory}"
+            if mark:
+                text += f" [{mark}]"
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, drive)
+            self.list.addItem(item)
+            if drive["key"] == previous_key:
+                self.list.setCurrentItem(item)
+        if not self.drives:
+            self.info.setText("No mounted USB drives found. Insert a flash drive and try again.")
+        self.on_select()
+
+    def selected_drive(self):
+        item = self.list.currentItem()
+        return item.data(Qt.UserRole) if item else None
+
+    def on_select(self):
+        drive = self.selected_drive()
+        enabled = drive is not None
+        self.copy_button.setEnabled(enabled)
+        self.directory_button.setEnabled(enabled)
+        self.mark_button.setEnabled(enabled)
+        if not drive:
+            self.info.setText("Select a mounted flash drive")
+            return
+        saved = load_flash_config()["drives"].get(drive["key"], {})
+        directory = saved.get("directory") or "drive root"
+        marked = "yes" if saved.get("marked") else "no"
+        self.info.setText(
+            f"Destination: {drive['mount']}/{saved.get('directory', '')}/Backups\n"
+            f"Directory: {directory}\nMarked for automatic copy: {marked}"
+        )
+        self.mark_button.setText("Unmark backup drive" if saved.get("marked") else "Mark as backup drive")
+
+    def copy_now(self):
+        drive = self.selected_drive()
+        if not drive:
+            return
+        for button in (self.copy_button, self.directory_button, self.mark_button):
+            button.setEnabled(False)
+        self.copy_process = self.controller.copy_to_drive(drive)
+        self.info.setText(f"Copying Backups to {drive['label'] or drive['name']}...")
+        self.progress_timer = QTimer(self)
+        self.progress_timer.timeout.connect(self.update_progress)
+        self.progress_timer.start(500)
+        if self.copy_process is not None:
+            self.copy_process.finished.connect(self.copy_finished)
+
+    def update_progress(self):
+        path = "/hdd/backup-staging/flash-copy.log"
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                handle.seek(max(0, os.path.getsize(path) - 4000))
+                tail = handle.read()
+        except OSError:
+            return
+        parts = [part.strip() for part in tail.replace("\r", "\n").split("\n") if part.strip()]
+        line = parts[-1] if parts else ""
+        percent = ""
+        for token in line.split():
+            if token.endswith("%"):
+                percent = token
+                break
+        drive = self.selected_drive()
+        label = drive["label"] or drive["name"] if drive else "drive"
+        self.info.setText(
+            f"Copying Backups to {label}... {percent}\n"
+            "The window will close when the copy finishes."
+        )
+
+    def copy_finished(self, code, status):
+        if self.progress_timer:
+            self.progress_timer.stop()
+            self.progress_timer = None
+        if code == 0:
+            self.info.setText("Copy complete. Closing...")
+            QTimer.singleShot(1500, self.close)
+        else:
+            self.info.setText("Copy failed. See /hdd/backup-staging/flash-copy.log")
+            for button in (self.copy_button, self.directory_button, self.mark_button):
+                button.setEnabled(True)
+
+    def change_directory(self):
+        drive = self.selected_drive()
+        if not drive:
+            return
+        relative, ok = QInputDialog.getText(
+            self, "Directory on the drive",
+            "Directory relative to the drive root (blank for root):",
+            text=load_flash_config()["drives"].get(drive["key"], {}).get("directory", ""),
+        )
+        if not ok:
+            return
+        relative = relative.strip().strip("/")
+        if relative.startswith("..") or os.path.isabs(relative):
+            self.info.setText("Directory must be inside the drive, relative to its root")
+            return
+        if not os.path.isdir(os.path.join(drive["mount"], relative)):
+            self.info.setText("That directory does not exist on the drive")
+            return
+        config = load_flash_config()
+        entry = config["drives"].setdefault(drive["key"], {})
+        entry["directory"] = relative
+        entry["label"] = drive["label"]
+        save_flash_config(config)
+        self.refresh()
+
+    def toggle_mark(self):
+        drive = self.selected_drive()
+        if not drive:
+            return
+        config = load_flash_config()
+        entry = config["drives"].setdefault(drive["key"], {})
+        entry["marked"] = not entry.get("marked", False)
+        entry["label"] = drive["label"]
+        save_flash_config(config)
+        self.controller.remember_flash_drives()
+        self.refresh()
 
 
 def standard_icon(name):
@@ -300,6 +539,11 @@ def make_menu(controller):
     label = f"Backups: {worst} - {short_date(newest)}"
     if not_run:
         label += f" ({not_run} not run)"
+    if newest:
+        try:
+            label = label.replace(short_date(newest), datetime.fromisoformat(newest).strftime("%d %b"))
+        except ValueError:
+            pass
     header = QAction(status_icon, label, menu)
     header.setToolTip("Open the latest logs for each backup")
     header.triggered.connect(controller.show_logs)
@@ -316,8 +560,8 @@ def make_menu(controller):
 
     menu.addSeparator()
     for text, icon_name, fn in (
-        ("Unlock backup.zip", QStyle.SP_DialogOpenButton, controller.run_key_open),
-        ("Seal backup.zip", QStyle.SP_DialogSaveButton, controller.run_key_seal),
+        ("Unlock codes", QStyle.SP_DialogOpenButton, controller.run_key_open),
+        ("Seal codes", QStyle.SP_DialogSaveButton, controller.run_key_seal),
     ):
         action = QAction(standard_icon(icon_name), text, menu)
         action.triggered.connect(fn)
@@ -326,6 +570,7 @@ def make_menu(controller):
     menu.addSeparator()
     for text, icon_name, fn in (
         ("Open staging directory", QStyle.SP_DirOpenIcon, controller.open_folder),
+        ("Copy Backups to flash drive", QStyle.SP_DriveHDIcon, controller.show_flash_dialog),
         ("Update system and server", QStyle.SP_ArrowUp, controller.run_update),
         ("Quit", QStyle.SP_DialogCloseButton, controller.app.quit),
     ):
@@ -335,20 +580,28 @@ def make_menu(controller):
     return menu
 
 
-class Tray:
+class Tray(QObject):
     def __init__(self, app):
+        super().__init__()
         self.app = app
         self.last_errors = {}
         self.popup = None
         self.log_window = None
+        self.flash_dialog = None
+        self.seen_drives = set()
         self.icon = QSystemTrayIcon(make_icon("warn"), app)
         self.icon.activated.connect(self.on_activate)
         self.menu = make_menu(self)
+        self.menu.aboutToShow.connect(self.rebuild_menu)
         self.icon.setContextMenu(self.menu)
         self.icon.show()
         self.timer = QTimer(app)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(60_000)
+        self.flash_timer = QTimer(app)
+        self.flash_timer.timeout.connect(self.check_flash_drives)
+        self.flash_timer.start(15_000)
+        self.remember_flash_drives()
         self.refresh()
 
     def refresh(self):
@@ -389,6 +642,8 @@ class Tray:
         subprocess.Popen([RUNNER, name, SCRIPTS[name]])
 
     def run_update(self):
+        env = os.environ.copy()
+        env.pop("TMUX", None)
         subprocess.Popen(
             [
                 "alacritty",
@@ -396,7 +651,8 @@ class Tray:
                 "zsh",
                 "-c",
                 "source /home/rad1an/dotfiles/config/zsh/aliases.zsh; update -s",
-            ]
+            ],
+            env=env,
         )
 
     def run_key_open(self):
@@ -420,6 +676,60 @@ class Tray:
     def open_folder(self):
         subprocess.Popen(["xdg-open", "/hdd/backup-staging"])
 
+    def remember_flash_drives(self):
+        self.seen_drives = {drive["key"] for drive in list_flash_drives()}
+
+    def check_flash_drives(self):
+        current = list_flash_drives()
+        current_keys = {drive["key"] for drive in current}
+        config = load_flash_config()
+        for drive in current:
+            if drive["key"] in self.seen_drives:
+                continue
+            entry = config["drives"].get(drive["key"], {})
+            if entry.get("marked"):
+                self.copy_to_drive(drive, automatic=True)
+        self.seen_drives = current_keys
+
+    def show_flash_dialog(self):
+        if self.flash_dialog is None or not self.flash_dialog.isVisible():
+            self.flash_dialog = FlashDriveDialog(self)
+            self.flash_dialog.show()
+        else:
+            self.flash_dialog.raise_()
+            self.flash_dialog.activateWindow()
+
+    def copy_to_drive(self, drive, automatic=False):
+        config = load_flash_config()
+        entry = config["drives"].get(drive["key"], {})
+        directory = entry.get("directory", "")
+        process = QProcess(self)
+        process.start(FLASH_SCRIPT, [drive["mount"], directory])
+        label = drive["label"] or drive["name"]
+
+        def finished(code, status):
+            if code == 0:
+                message = f"Backups copied to {label}"
+                icon = QSystemTrayIcon.Information
+            else:
+                message = f"Flash drive copy failed for {label}. See flash-copy.log"
+                icon = QSystemTrayIcon.Critical
+            self.icon.showMessage("Flash drive backup", message, icon, 8000)
+
+        process.finished.connect(finished)
+        if automatic:
+            self.icon.showMessage(
+                "Flash drive backup", f"Marked drive {label} inserted - copying Backups",
+                QSystemTrayIcon.Information, 5000,
+            )
+        return process
+
+    def rebuild_menu(self):
+        menu = make_menu(self)
+        menu.aboutToShow.connect(self.rebuild_menu)
+        self.menu = menu
+        self.icon.setContextMenu(menu)
+
     def show_logs(self):
         if self.log_window is None or not self.log_window.isVisible():
             self.log_window = LogWindow()
@@ -431,10 +741,6 @@ class Tray:
 
 if __name__ == "__main__":
     application = QApplication(sys.argv)
-    # Krohnkite floats this class (floatingClass in kwinrc), so the popup is
-    # kept on top instead of being tiled.
-    application.setApplicationName("plasmashell")
-    application.setDesktopFileName("plasmashell")
     application.setQuitOnLastWindowClosed(False)
     tray = Tray(application)
     sys.exit(application.exec_())

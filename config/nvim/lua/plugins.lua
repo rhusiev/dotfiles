@@ -12,7 +12,7 @@ if not vim.uv.fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
-local PET_DEV_DIR = vim.fn.expand("$HOME/Drive/Projects/Personal/pet.nvim")
+local PET_DEV_DIR = vim.fn.expand("/hdd/drive/Archive/Hot/pet.nvim")
 
 local plugins = {
 	{
