@@ -380,6 +380,65 @@ class AgentLockRecoveryTest(unittest.TestCase):
                 lock.reap_dead_runners(res)
             self.assertTrue(path.exists())
 
+    def test_failed_cleanup_in_another_slot_blocks_group_admission(self) -> None:
+        for index in (None, 4):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
+                lock = load_lock_module()
+                state = Path(directory)
+                (state / "res.limit").write_text("2")
+                group = lock.load_group(state, "res")
+                orphan = lock.Resource("res", state, index)
+                orphan.lock.touch()
+                orphan.runs.mkdir()
+                path = self._run_record(lock, orphan, "")
+                owner = lock.Owner(
+                    os.getpid(), lock.start_time_live(os.getpid()), "test"
+                )
+                waiter, ticket = lock.register_waiter(group, owner, 0)
+                taken = None
+                try:
+                    with (
+                        mock.patch.object(lock, "is_our_group", return_value=True),
+                        mock.patch.object(
+                            lock, "terminate_group", return_value=False
+                        ),
+                    ):
+                        taken = lock.take_head_slot(group, waiter)
+                    self.assertIsNone(taken)
+                    self.assertTrue(path.exists())
+                finally:
+                    if taken is not None:
+                        os.close(taken[1])
+
+    def test_unrecorded_old_lease_runner_blocks_group_admission(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "res.limit").write_text("2")
+            group = lock.load_group(state, "res")
+            owner = lock.Owner(
+                os.getpid(), lock.start_time_live(os.getpid()), "test"
+            )
+            waiter, ticket = lock.register_waiter(group, owner, 0)
+            barrier = os.open(
+                lock.Resource("res", state).runs_lock,
+                os.O_RDWR | os.O_CREAT, 0o644,
+            )
+            taken = None
+            try:
+                fcntl.flock(barrier, fcntl.LOCK_SH)
+                taken = lock.take_head_slot(group, waiter)
+                self.assertIsNone(taken)
+                os.close(barrier)
+                barrier = None
+                taken = lock.take_head_slot(group, waiter)
+                self.assertIsNotNone(taken)
+            finally:
+                if barrier is not None:
+                    os.close(barrier)
+                if taken is not None:
+                    os.close(taken[1])
+
     def test_failed_cleanup_prevents_a_new_lease_command(self) -> None:
         lock = load_lock_module()
         with tempfile.TemporaryDirectory() as directory:
@@ -924,6 +983,60 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                 self.assertEqual(blocked.returncode, 75)
             finally:
                 self._stop([p for p in (first, second) if p is not None])
+
+    def test_limit_change_reaps_orphans_in_legacy_and_out_of_range_slots(self) -> None:
+        for index in (None, 4):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
+                lock = load_lock_module()
+                state = Path(directory)
+                fds = []
+                first = second = None
+                run = None
+                first_marker = state / "first"
+                second_marker = state / "second"
+                try:
+                    if index is not None:
+                        (state / "res.limit").write_text("5")
+                        fds = [
+                            lock.try_lock(lock.Resource("res", state, i).lock)
+                            for i in range(index)
+                        ]
+                    first = self._start(
+                        state, "res", first_marker, sleep_s=30
+                    )
+                    self.assertTrue(
+                        self._wait_for(first_marker.exists, self.START_TIMEOUT_S)
+                    )
+                    orphan = lock.Resource("res", state, index)
+                    run = lock.run_records(orphan)[0][1]
+                    first.kill()
+                    first.wait()
+                    for fd in fds:
+                        os.close(fd)
+                    fds.clear()
+                    self.assertTrue(lock.signal_recorded_group(run, 0))
+                    (state / "res.limit").write_text(
+                        "2" if index is None else "1"
+                    )
+                    code = (
+                        "import agent_lock_test, pathlib; "
+                        "lock = agent_lock_test.load_lock_module(); "
+                        f"run = lock.RunRecord(**{lock.asdict(run)!r}); "
+                        f"pathlib.Path({str(second_marker)!r}).write_text("
+                        "'overlap' if lock.signal_recorded_group(run, 0) else 'safe')"
+                    )
+                    second = self._start_code(state, "res", code)
+                    self.assertTrue(
+                        self._wait_for(second_marker.exists, self.START_TIMEOUT_S)
+                    )
+                    self.assertEqual(second_marker.read_text(), "safe")
+                    self.assertEqual(lock.run_records(orphan), [])
+                finally:
+                    self._stop([p for p in (first, second) if p is not None])
+                    if run is not None:
+                        lock.terminate_group(run.cmd_pid, run)
+                    for fd in fds:
+                        os.close(fd)
 
     def test_limit_increase_preserves_the_legacy_mutex_lease(self) -> None:
         lock = load_lock_module()

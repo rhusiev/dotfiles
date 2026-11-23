@@ -70,6 +70,8 @@ lock_rules:
        does not reset anything - you get the resource as the last holder left it"
     - "Write NAME.limit only while the resource is idle. Each command reads it on
        admission and counts all held mutex and numbered slots together.
+       Before admission, orphan cleanup covers the mutex, configured slots and
+       slots beyond the current limit. Failed cleanup blocks the whole group.
        Old callers already queued before an upgrade retain their cached limit until exit.
        Increasing the limit preserves existing mutex leases and their run,
        release, extend, alarm, status and break operations.

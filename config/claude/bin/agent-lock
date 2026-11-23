@@ -26,6 +26,7 @@ NAME.<i>.lock with its own records.
 Separate slot files keep the lock, record and run machinery independent, so
 claiming one slot never kills a command running on another.
 Admission rereads NAME.limit and counts held mutex and numbered slots together.
+Admission reconciles orphaned runs in every slot, including old slot paths.
 Old callers already queued before an upgrade retain their cached limit until exit.
 
 Waiters register in NAME.queue/ with a priority from --priority. The highest
@@ -573,6 +574,25 @@ def live_waiters(group: ResourceGroup) -> list[Waiter]:
     return sorted(waiters, key=lambda w: (-w.priority, w.sequence))
 
 
+def reconcile_slot_runs(res: Resource) -> bool:
+    """Clean orphaned runs without stopping live commands in an occupied slot."""
+    fd = try_lock(res.lock)
+    if fd is None:
+        return reap_dead_runners(res)
+    try:
+        reap_orphans(res)
+        if run_records(res):
+            return False
+        # An old lease runner can hold this barrier before publishing its record.
+        runs_fd = try_lock(res.runs_lock)
+        if runs_fd is None:
+            return False
+        os.close(runs_fd)
+        return True
+    finally:
+        os.close(fd)
+
+
 def take_head_slot(
     group: ResourceGroup, waiter: Waiter
 ) -> tuple[Resource, int] | None:
@@ -589,6 +609,8 @@ def take_head_slot(
         if head is None or (head.pid, head.sequence) != (waiter.pid, waiter.sequence):
             return None
         group = load_group(group.directory, group.name)
+        if not all(reconcile_slot_runs(res) for res in group.all_slots()):
+            return None
         if sum(is_locked(res) for res in group.all_slots()) >= group.limit:
             return None
         for res in group.slots:
