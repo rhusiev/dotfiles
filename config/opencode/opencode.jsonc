@@ -8,8 +8,11 @@
   "instructions": ["~/.config/claude/work.md", "~/.config/claude/ste.md"],
   "plugins": [{ "package": "~/.config/opencode/plugins/ai-sessions" }],
   "compaction": {
-    "auto": false,
-    "buffer": "25%"
+    "auto": true,
+    "buffer": "25%",
+    "keep": {
+      "tokens": 5000
+    }
   },
   "experimental": {
     "todo": true
