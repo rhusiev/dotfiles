@@ -77,3 +77,5 @@ lock_rules:
     - "Pass `--priority N` to `run` or `acquire` when an urgent caller must go first.
        Higher values go first, the default is 0, and equal priorities keep arrival
        order"
+    - "Queue pruning uses uncached process identities and states. A reused pid
+       cannot preserve an old ticket or lose its new ticket to cached zombie state"

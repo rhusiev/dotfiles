@@ -372,6 +372,54 @@ class AgentLockRecoveryTest(unittest.TestCase):
                 lock.reap_orphans(res)
                 kill.assert_not_called()
 
+    def test_reused_waiter_pid_does_not_block_the_queue(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            group = lock.ResourceGroup("res", Path(directory), 1)
+            group.queue.mkdir()
+            stale = lock.Waiter(1, 10, 123, "old", "stale")
+            current = lock.Waiter(2, 0, os.getpid(), "current", "current")
+            for waiter in (stale, current):
+                lock.write_json(lock.waiter_path(group, waiter), lock.asdict(waiter))
+            with (
+                mock.patch.object(
+                    lock, "process_info",
+                    side_effect=lambda pid: ("old" if pid == 123 else "current", "S"),
+                ),
+                mock.patch.object(
+                    lock, "process_info_live",
+                    side_effect=lambda pid: ("new" if pid == 123 else "current", "S"),
+                ),
+                mock.patch.object(
+                    lock, "start_time_live",
+                    side_effect=lambda pid: "new" if pid == 123 else "current",
+                ),
+            ):
+                taken = lock.take_head_slot(group, current)
+            try:
+                self.assertIsNotNone(taken)
+                self.assertFalse(lock.waiter_path(group, stale).exists())
+            finally:
+                if taken is not None:
+                    os.close(taken[1])
+
+    def test_cached_zombie_does_not_prune_a_reused_live_waiter(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            group = lock.ResourceGroup("res", Path(directory), 1)
+            group.queue.mkdir()
+            waiter = lock.Waiter(1, 0, os.getpid(), "current", "current")
+            path = lock.waiter_path(group, waiter)
+            lock.write_json(path, lock.asdict(waiter))
+            with (
+                mock.patch.object(lock, "process_info", return_value=("old", "Z")),
+                mock.patch.object(
+                    lock, "process_info_live", return_value=("current", "S")
+                ),
+            ):
+                self.assertEqual(lock.live_waiters(group), [waiter])
+            self.assertTrue(path.exists())
+
     def test_acquire_slot_notices_a_lease_created_while_waiting(
         self: AgentLockRecoveryTest,
     ) -> None:

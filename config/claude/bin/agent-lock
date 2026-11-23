@@ -31,8 +31,8 @@ Old callers already queued before an upgrade retain their cached limit until exi
 Waiters register in NAME.queue/ with a priority from --priority. The highest
 priority waits first, and waits are first-come-first-served inside a priority.
 A waiter takes a slot only while it leads the queue, which a short flock on
-NAME.queue.lock enforces. Dead waiters are pruned when their pid is gone; the
-head is also checked against its recorded start time.
+NAME.queue.lock enforces. Waiters are pruned when their uncached start time
+does not match the ticket or their process is gone or a zombie.
 
 The owner is the nearest claude, codex or opencode process above this one, or
 the calling shell when there is none. One process of a name in
@@ -358,6 +358,11 @@ def process_info(pid: int) -> tuple[str | None, str]:
     return _process_info_bucket(pid, int(time.monotonic() / PROCESS_CACHE_S))
 
 
+def process_info_live(pid: int) -> tuple[str | None, str]:
+    """Bypass cached identities for queue pruning."""
+    return _process_info_bucket.__wrapped__(pid, 0)
+
+
 def start_time(pid: int) -> str | None:
     """Start time of a live process, which tells it apart from a reused pid."""
     return process_info(pid)[0]
@@ -559,7 +564,8 @@ def live_waiters(group: ResourceGroup) -> list[Waiter]:
             waiter = Waiter(**data) if data else None
         except TypeError:
             waiter = None
-        if waiter is None or not process_alive(waiter.pid):
+        started, state = process_info_live(waiter.pid) if waiter else (None, "")
+        if waiter is None or started != waiter.started or state.startswith("Z"):
             path.unlink(missing_ok=True)
             continue
         waiters.append(waiter)
@@ -575,7 +581,7 @@ def take_head_slot(
         fcntl.flock(fd, fcntl.LOCK_EX)
         head = None
         for candidate in live_waiters(group):
-            if is_same_process(candidate.pid, candidate.started):
+            if is_same_process_live(candidate.pid, candidate.started):
                 head = candidate
                 break
             waiter_path(group, candidate).unlink(missing_ok=True)
