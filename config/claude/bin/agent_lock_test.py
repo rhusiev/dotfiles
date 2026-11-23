@@ -1390,7 +1390,8 @@ class AgentLockSemaphoreTest(unittest.TestCase):
 
     LOCK_PATH = Path(__file__).with_name("agent-lock")
     POLL_S = 0.05
-    START_TIMEOUT_S = 6
+    # Upper bound only: a loaded Mac with on-access scanning took 4-7.5 s to start a run
+    START_TIMEOUT_S = 20
     QUIET_S = 1
     CHILD_SLEEP_S = 8
 
