@@ -634,6 +634,86 @@ class AgentLockRecoveryTest(unittest.TestCase):
                 os.close(fd)
 
 
+class AgentLockCompatibilityTest(unittest.TestCase):
+    """Exercise records written with the pre-upgrade field layout."""
+
+    def test_old_running_lease_and_run_records_remain_authoritative(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            res = lock.Resource("res", state)
+            pid = os.getpid()
+            started = lock.start_time_live(pid)
+            owner = lock.Owner(pid, started, "old owner")
+            fd = lock.try_lock(res.lock)
+            try:
+                res.record.write_text(json.dumps({
+                    "pid": pid, "started": started, "mode": "lease",
+                    "owner_key": owner.key, "owner_pid": pid,
+                    "owner_label": "old owner", "purpose": "fixture", "since": 1,
+                }))
+                res.runs.mkdir()
+                path = res.runs / f"{pid}.json"
+                path.write_text(json.dumps({
+                    "runner_pid": pid, "runner_started": started,
+                    "owner_key": owner.key, "owner_label": "old owner",
+                    "command": "old command", "cmd_pid": pid,
+                    "cmd_started": started, "deadline": time.time() + 30,
+                }))
+                self.assertEqual(
+                    lock.find_lease(lock.ResourceGroup("res", state, 1), owner), res
+                )
+                self.assertEqual(len(lock.live_runs(res, owner)), 1)
+                with mock.patch.object(lock, "terminate_group") as terminate:
+                    self.assertTrue(lock.reap_dead_runners(res))
+                    terminate.assert_not_called()
+                self.assertTrue(path.exists())
+                self.assertEqual(lock.extend_slot(res, owner, 5), 1)
+                self.assertEqual(len(lock.live_runs(res, owner)), 1)
+            finally:
+                os.close(fd)
+
+    def test_old_waiter_fixture_keeps_priority_and_blocks_a_new_caller(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            group = lock.ResourceGroup("res", Path(directory), 1)
+            group.queue.mkdir()
+            pid = os.getpid()
+            started = lock.start_time_live(pid)
+            fixture = {
+                "sequence": 1, "priority": 10, "pid": pid,
+                "started": started, "owner_label": "old waiter",
+            }
+            (group.queue / f"{1:020d}-{pid}.json").write_text(json.dumps(fixture))
+            current = lock.Waiter(2, 0, pid, started, "new waiter")
+            lock.write_json(lock.waiter_path(group, current), lock.asdict(current))
+            self.assertIsNone(lock.take_head_slot(group, current))
+            self.assertEqual(lock.live_waiters(group)[0].owner_label, "old waiter")
+
+    def test_reused_group_leader_is_not_signaled(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            run = lock.RunRecord(
+                123, "old", "owner", "old owner", "old command", 456,
+                "Mon Nov 23 12:00:00 2026", None,
+            )
+            path = res.runs / "123.json"
+            lock.write_json(path, lock.asdict(run))
+            with (
+                mock.patch.object(
+                    lock, "ps_rows",
+                    return_value=[(456, 456, "Mon Nov 23 12:01:00 2026", "new")],
+                ),
+                mock.patch.object(lock, "is_same_process_live", return_value=False),
+                mock.patch.object(lock, "terminate_group") as terminate,
+            ):
+                lock.reap_orphans(res)
+                terminate.assert_not_called()
+            self.assertFalse(path.exists())
+
+
 class AgentLockSemaphoreTest(unittest.TestCase):
     """Exercise the lock through its command line with a private state dir."""
 
