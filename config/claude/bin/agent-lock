@@ -46,6 +46,9 @@ command. So whoever takes the lock next first claims the resource - it kills
 every recorded command still alive, and waits on NAME.runs.lock until no runner
 from an old lease is left. Runs under a lease hold that file shared while they
 run.
+
+Commands wait on a pipe until their run record is published. If the runner
+dies before publication, the pipe closes and the command never executes.
 """
 
 from __future__ import annotations
@@ -893,10 +896,24 @@ def kill_group(proc: subprocess.Popen[bytes]) -> None:
 def start_run(
     res: Resource, owner: Owner, command: list[str], timeout_s: float
 ) -> tuple[subprocess.Popen[bytes], Path]:
-    """Start a command in its own process group and record it in NAME.runs/."""
+    """Publish the child's group before allowing it to execute the command."""
     res.runs.mkdir(exist_ok=True)
-    proc = subprocess.Popen(command, start_new_session=True)
+    ready_r, ready_w = os.pipe()
+    proc = None
     try:
+        gate = (
+            "import os, sys; fd = int(sys.argv[1]); "
+            "ready = os.read(fd, 1); os.close(fd); "
+            "sys.exit(0) if ready != b'1' else None; "
+            "os.execvp(sys.argv[2], sys.argv[2:])"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", gate, str(ready_r), *command],
+            start_new_session=True,
+            pass_fds=(ready_r,),
+        )
+        os.close(ready_r)
+        ready_r = -1
         pid = os.getpid()
         run = RunRecord(
             runner_pid=pid,
@@ -905,15 +922,21 @@ def start_run(
             owner_label=owner.label,
             command=" ".join(command),
             cmd_pid=proc.pid,
-            cmd_started=start_time(proc.pid) or "",
+            cmd_started=start_time_live(proc.pid) or "",
             deadline=time.time() + timeout_s if timeout_s else None,
         )
         path = res.runs / f"{pid}.json"
         write_json(path, asdict(run))
+        os.write(ready_w, b"1")
     except BaseException:
-        terminate_group(proc.pid)
-        proc.wait()
+        if proc is not None:
+            terminate_group(proc.pid)
+            proc.wait()
         raise
+    finally:
+        if ready_r != -1:
+            os.close(ready_r)
+        os.close(ready_w)
     return proc, path
 
 

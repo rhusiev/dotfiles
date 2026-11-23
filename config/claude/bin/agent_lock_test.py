@@ -51,11 +51,18 @@ class AgentLockTest(unittest.TestCase):
             resource = lock.Resource("test", Path(directory))
             owner = lock.Owner(os.getpid(), "test", "test")
             pid_path = Path(directory) / "child.pid"
+            marker = Path(directory) / "executed"
             child_code = (
                 "import os, pathlib, time; "
-                f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid())); "
+                f"pathlib.Path({str(marker)!r}).write_text('x'); "
                 f"time.sleep({self.CHILD_SLEEP_S})"
             )
+            popen = lock.subprocess.Popen
+
+            def capture_child(*args, **kwargs):
+                proc = popen(*args, **kwargs)
+                pid_path.write_text(str(proc.pid))
+                return proc
 
             def fail_write(_path: Path, _data: dict[str, object]) -> None:
                 deadline = time.monotonic() + self.CHILD_START_WAIT_S
@@ -65,7 +72,12 @@ class AgentLockTest(unittest.TestCase):
                 raise OSError("forced record failure")
 
             try:
-                with mock.patch.object(lock, "write_json", side_effect=fail_write):
+                with (
+                    mock.patch.object(
+                        lock.subprocess, "Popen", side_effect=capture_child
+                    ),
+                    mock.patch.object(lock, "write_json", side_effect=fail_write),
+                ):
                     with self.assertRaisesRegex(OSError, "forced record failure"):
                         lock.start_run(
                             resource, owner, [sys.executable, "-c", child_code], 0
@@ -73,6 +85,7 @@ class AgentLockTest(unittest.TestCase):
                 child_pid = int(pid_path.read_text())
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
+                self.assertFalse(marker.exists(), "unrecorded command executed")
             finally:
                 if pid_path.exists():
                     child_pid = int(pid_path.read_text())
@@ -524,6 +537,56 @@ class AgentLockSemaphoreTest(unittest.TestCase):
     QUIET_S = 1
     CHILD_SLEEP_S = 8
 
+    def test_runner_death_before_publication_never_executes_command(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            child = state / "child"
+            marker = state / "executed"
+            code = (
+                "import agent_lock_test, os, pathlib, time; "
+                "lock = agent_lock_test.load_lock_module(); "
+                f"state = pathlib.Path({str(state)!r}); "
+                "\n"
+                "def blocked(path, data):\n"
+                "    (state / 'child').write_text(str(data['cmd_pid']))\n"
+                "    time.sleep(30)\n"
+                "lock.write_json = blocked\n"
+                "lock.start_run(lock.Resource('res', state), "
+                "lock.Owner(os.getpid(), 'test', 'test'), "
+                f"[{sys.executable!r}, '-c', "
+                f"\"import pathlib; pathlib.Path({str(marker)!r}).touch()\"], 0)\n"
+            )
+            runner = subprocess.Popen(
+                [sys.executable, "-c", code], cwd=self.LOCK_PATH.parent
+            )
+            child_pid = None
+            try:
+                self.assertTrue(
+                    self._wait_for(child.exists, self.START_TIMEOUT_S)
+                )
+                child_pid = int(child.read_text())
+                runner.kill()
+                runner.wait()
+                lock = load_lock_module()
+
+                def child_gone():
+                    rows = subprocess.run(
+                        ["ps", "-p", str(child_pid), "-o", "stat="],
+                        capture_output=True, text=True,
+                    ).stdout.strip()
+                    return not rows or rows.startswith("Z")
+
+                self.assertTrue(
+                    self._wait_for(child_gone, self.START_TIMEOUT_S)
+                )
+                self.assertFalse(marker.exists())
+                self.assertEqual(lock.run_records(lock.Resource("res", state)), [])
+            finally:
+                self._stop([runner])
+                if child_pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child_pid, signal.SIGKILL)
+
     def _wait_for(self: AgentLockSemaphoreTest, predicate, timeout_s: float) -> bool:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
@@ -813,6 +876,13 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                     self._wait_for(
                         lambda: first_marker.exists(), self.START_TIMEOUT_S
                     )
+                )
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: (state / "res.runs" / f"{first.pid}.json").exists(),
+                        self.START_TIMEOUT_S,
+                    ),
+                    "the run record must precede the command",
                 )
                 child_pid = int(pid_path.read_text())
                 first.kill()

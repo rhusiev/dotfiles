@@ -18,6 +18,8 @@ lock_rules:
        first, then first-come-first-served inside one priority level"
     - "A command can outlive the lock - its `run` was killed, or its lease ended. The
        next holder kills such a command before it gets the resource"
+    - "A command executes only after its run record is published. A runner that
+       dies before publication closes the launch pipe, so the command never executes"
     - "Which resources exist and what each one covers is machine-specific. It lives
        in ~/.config/claude/work.md, never in this file"
 
