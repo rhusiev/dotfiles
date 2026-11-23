@@ -314,6 +314,49 @@ class AgentLockRecoveryTest(unittest.TestCase):
             terminate.assert_called_once()
             self.assertFalse(dead.exists())
 
+    def test_failed_cleanup_blocks_claim_even_without_a_runner_lock(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            path = self._run_record(lock, res, "")
+            with (
+                mock.patch.object(lock, "is_our_group", return_value=True),
+                mock.patch.object(lock, "terminate_group", return_value=False),
+                mock.patch.object(lock, "CLAIM_TIMEOUT_S", 0),
+            ):
+                with self.assertRaises(lock.BusyError):
+                    lock.claim(res)
+            self.assertTrue(path.exists())
+
+    def test_dead_runner_cleanup_failure_keeps_record(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            path = self._run_record(lock, res, "")
+            with (
+                mock.patch.object(lock, "is_our_group", return_value=True),
+                mock.patch.object(lock, "terminate_group", return_value=False),
+            ):
+                lock.reap_dead_runners(res)
+            self.assertTrue(path.exists())
+
+    def test_failed_cleanup_prevents_a_new_lease_command(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            owner = lock.Owner(os.getpid(), "test", "test")
+            args = argparse.Namespace(command=["true"], timeout=0)
+            with (
+                mock.patch.object(lock, "lease_of", return_value=object()),
+                mock.patch.object(lock, "reap_dead_runners", return_value=False),
+                mock.patch.object(lock, "run_command") as run,
+            ):
+                with self.assertRaises(lock.BusyError):
+                    lock.run_under_lease(res, owner, args)
+                run.assert_not_called()
+
     def test_acquire_slot_notices_a_lease_created_while_waiting(
         self: AgentLockRecoveryTest,
     ) -> None:

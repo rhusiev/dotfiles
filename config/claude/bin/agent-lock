@@ -773,15 +773,19 @@ def reap_orphans(res: Resource) -> None:
         path.unlink(missing_ok=True)
 
 
-def reap_dead_runners(res: Resource) -> None:
+def reap_dead_runners(res: Resource) -> bool:
     """Reap commands whose runner died, leaving runs with a live runner alone."""
+    cleaned = True
     for path, run in run_records(res):
         if is_same_process(run.runner_pid, run.runner_started):
             continue
         if is_our_group(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
-            terminate_group(run.cmd_pid)
+            if not terminate_group(run.cmd_pid):
+                cleaned = False
+                continue
         path.unlink(missing_ok=True)
+    return cleaned
 
 
 def claim_blocker(res: Resource) -> str:
@@ -807,9 +811,10 @@ def claim(res: Resource) -> None:
     try:
         while True:
             reap_orphans(res)
-            with contextlib.suppress(BlockingIOError):
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
+            if not run_records(res):
+                with contextlib.suppress(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
             now = time.monotonic()
             if now >= next_notice:
                 say(f"still waiting to claim {res.name}: {claim_blocker(res)}")
@@ -1058,11 +1063,13 @@ def acquire_under_owner_lock(
         say(f"could not take a slot on {group.name} - retry")
         return EXIT_BUSY
     res, fd = acquired
-    claim(res)
-    ready = start_holder(res, fd, owner, args.purpose, args.idle)
-    if not ready:
-        res.record.unlink(missing_ok=True)
-    os.close(fd)
+    try:
+        claim(res)
+        ready = start_holder(res, fd, owner, args.purpose, args.idle)
+        if not ready:
+            res.record.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
     if not ready:
         return EXIT_NOT_OWNER
     idle = format_duration(args.idle) if args.idle else "none"
@@ -1085,7 +1092,8 @@ def run_under_lease(
         fcntl.flock(fd, fcntl.LOCK_EX)
         if lease_of(res, owner) is None:
             return None
-        reap_dead_runners(res)
+        if not reap_dead_runners(res):
+            raise BusyError(f"could not stop an orphaned command on {res.name}")
         fcntl.flock(fd, fcntl.LOCK_SH)
         return run_command(res, owner, args.command, args.timeout, beat=True)
     finally:
