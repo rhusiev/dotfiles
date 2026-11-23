@@ -715,6 +715,33 @@ class AgentLockSemaphoreTest(unittest.TestCase):
             finally:
                 self._stop([p for p in (first, second) if p is not None])
 
+    def test_limit_increase_preserves_the_legacy_mutex_lease(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            self.assertEqual(self._cli(state, "acquire", "res").returncode, 0)
+            res = lock.Resource("res", state)
+            original = lock.read_holder(res)
+            try:
+                (state / "res.limit").write_text("2")
+                group = lock.load_group(state, "res")
+                owner = lock.Owner(
+                    original.owner_pid,
+                    original.owner_key.split("@", 1)[1],
+                    original.owner_label,
+                )
+                self.assertEqual(lock.find_lease(group, owner), res)
+                result = self._cli(
+                    state, "run", "res", "--wait", "0s", "--",
+                    sys.executable, "-c", "pass",
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(lock.read_holder(res), original)
+                self.assertEqual(self._cli(state, "release", "res").returncode, 0)
+                self.assertFalse(lock.is_locked(res))
+            finally:
+                lock.stop_holder(original)
+
     def test_queued_caller_rereads_a_lowered_limit(self) -> None:
         lock = load_lock_module()
         with tempfile.TemporaryDirectory() as directory:

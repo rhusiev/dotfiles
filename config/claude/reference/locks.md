@@ -66,6 +66,8 @@ lock_rules:
     - "Write NAME.limit only while the resource is idle. Each command reads it on
        admission and counts all held mutex and numbered slots together.
        Old callers already queued before an upgrade retain their cached limit until exit.
+       Increasing the limit preserves existing mutex leases and their run,
+       release, extend, alarm, status and break operations.
        A slot count above the number of physical resources only
        oversubscribes them. Lowering a limit while a higher slot is held makes
        every command except `break` and `status` fail with exit 2 until you

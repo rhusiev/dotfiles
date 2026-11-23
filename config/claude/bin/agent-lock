@@ -487,7 +487,7 @@ def lease_of(res: Resource, owner: Owner) -> Holder | None:
 
 def find_lease(group: ResourceGroup, owner: Owner) -> Resource | None:
     """The slot whose lease belongs to this owner, if there is one."""
-    for res in group.slots:
+    for res in group.all_slots():
         if lease_of(res, owner) is not None:
             return res
     return None
@@ -513,7 +513,8 @@ def describe_lock(res: Resource) -> str:
 
 def describe_group(group: ResourceGroup) -> str:
     """What currently holds the group's slots, for wait messages."""
-    held = [state for res in group.slots if (state := describe_lock(res)) != "free"]
+    held = [state for res in group.all_slots()
+            if (state := describe_lock(res)) != "free"]
     return "; ".join(held) if held else "free"
 
 
@@ -1153,7 +1154,7 @@ def extend_slot(res: Resource, owner: Owner, amount: float) -> int:
 
 def cmd_extend(group: ResourceGroup, args: argparse.Namespace) -> int:
     owner = find_owner()
-    extended = sum(extend_slot(res, owner, args.amount) for res in group.slots)
+    extended = sum(extend_slot(res, owner, args.amount) for res in group.all_slots())
     if not extended:
         say(f"you run no command with a deadline on {group.name}")
         return EXIT_NOT_OWNER
@@ -1166,7 +1167,7 @@ def cmd_alarm(group: ResourceGroup, args: argparse.Namespace) -> int:
     started = time.monotonic()
     while True:
         runs = []
-        for res in group.slots:
+        for res in group.all_slots():
             runs.extend(live_runs(res, owner))
         if not runs and time.monotonic() - started >= ALARM_START_GRACE_S:
             print(f"done: no command of yours runs on {group.name}")
@@ -1186,7 +1187,7 @@ def cmd_alarm(group: ResourceGroup, args: argparse.Namespace) -> int:
 def cmd_release(group: ResourceGroup, _args: argparse.Namespace) -> int:
     owner = find_owner()
     holders = []
-    for res in group.slots:
+    for res in group.all_slots():
         holder = lease_of(res, owner)
         if holder is not None:
             holders.append(holder)
@@ -1215,7 +1216,7 @@ def cmd_break(group: ResourceGroup, args: argparse.Namespace) -> int:
             return EXIT_BAD_CONFIG
         slots = [Resource(group.name, group.directory, slot)]
     else:
-        slots += [Resource(group.name, group.directory, i) for i in stray_slots(group)]
+        slots = group.all_slots()
     unresolved = False
     for res in slots:
         holder = live_holder(res)
@@ -1311,6 +1312,9 @@ def cmd_status(directory: Path, name: str | None) -> int:
                 print(status_line(res, group.label(res)))
         for res in group.slots:
             print(status_line(res, group.label(res)))
+        legacy = Resource(group.name, group.directory)
+        if group.limit > 1 and is_locked(legacy):
+            print(status_line(legacy, group.name))
     return EXIT_BAD_CONFIG if broken else 0
 
 
@@ -1349,7 +1353,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Durations take s, m or h. --idle 0 and --timeout 0 disable the "
         f"limit, --wait 0 does not wait. Higher --priority waits first. "
         f"Exit {EXIT_BUSY}: still busy after --wait. "
-        f"Exit {EXIT_TIMED_OUT}: the command was killed at its deadline.",
+        f"Exit {EXIT_TIMED_OUT}: the command was killed at its deadline. "
+        "Admission rereads NAME.limit and counts all held slots. "
+        "Old callers queued before an upgrade retain their cached limit until exit.",
     )
     commands = parser.add_subparsers(dest="action", required=True)
     acquire = commands.add_parser(
@@ -1444,6 +1450,9 @@ def main() -> int:
     }
     try:
         return handlers[args.action](group, args)
+    except ConfigError as exc:
+        say(str(exc))
+        return EXIT_BAD_CONFIG
     except BusyError as exc:
         say(str(exc))
         return EXIT_BUSY
