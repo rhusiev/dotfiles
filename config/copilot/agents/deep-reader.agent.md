@@ -1,7 +1,7 @@
 ---
 name: deep-reader
 description: Full-strength reader for large reads where every line needs judgment but the conclusion is small - subtle modules, concurrency, ordering, security-relevant paths, and ranges another reader escalated. Not for decisions or edits.
-model: gpt-6.1-sol
+model: gpt-6.2-astra
 reasoning-effort: medium
 tools: ["read", "search"]
 ---
