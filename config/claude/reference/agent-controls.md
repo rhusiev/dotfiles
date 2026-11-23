@@ -151,9 +151,9 @@ Supported result framing does not establish enforcement for every host or recove
 
 ## Coverage and failures
 
-### Blocking synchronous sleeps
+### Blocking waits and unchecked pushes
 
-The shared `pre-tool-use.py` hook refuses main-agent synchronous shell calls with blocking sleep patterns
+The shared `pre-tool-use.py` hook refuses main-agent synchronous shell calls with blocking sleep patterns, and long Copilot waits
 
 | Pattern or event | Result |
 | --- | --- |
@@ -162,12 +162,18 @@ The shared `pre-tool-use.py` hook refuses main-agent synchronous shell calls wit
 | Claude Bash with `run_in_background: true` or native Copilot bash with `mode: "async"` | Allow through this guard |
 | Nested event with `agent_id` | Exempt |
 | `sleep 30`, unrelated commands, `timeout` duration, or `wait` builtin | Not a target |
+| Copilot `read_bash` with `delay` above 60 s | Deny |
+| Native Copilot bash that is not `mode: "async"`, with `initial_wait` above 300 s | Deny |
+| `git push` after `;`, `\|\|` or a newline in the same command, outside quotes | Deny, nested agents included |
+| `git push` alone or joined only by `&&` | Not a target |
 
 Claude Bash is synchronous without `run_in_background: true`. Copilot bash is synchronous when `mode` is absent or `"sync"`
 Copilot's adapter preserves these arguments and identifies native bash with `_copilot_native_bash`
-The guard checks command patterns only. Copilot's `initial_wait` does not affect its decision
+The sleep check reads command patterns only. Copilot's `initial_wait` and `read_bash` `delay` are checked against their own limits above
 Run refused commands as async/background shells, end the turn, and receive the completion notification
 This enforces the shared rules "Start a long job detached ... Wait on its PID in a background waiter" and "Prefer completion events to polling"
+The wait limits enforce "Never wait in a blocking call" from orchestration. Child sessions are separate Copilot sessions, so the guard applies to them. Nested agents with `agent_id` keep the exemption
+The push check enforces "Never chain a push after a check" from git. Quoted text is blanked first, so a `;` inside a commit message does not trigger it
 
 This is a pattern check, not a shell parser
 It recognizes literal numeric sleeps at command boundaries and simple `while`/`until` bodies

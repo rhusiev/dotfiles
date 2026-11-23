@@ -49,6 +49,11 @@ lock_rules:
        because Darwin exposes the original environment even after unsetenv.
        Cleanup workers clear the token, and identity helpers never inherit it.
        Cleanup never signals its own pid or process group"
+    - "Every `run` appends one record to holds.jsonl in the state directory: resource,
+       holder, label, enqueue, start and end time, slot, lease and exit status. A run
+       that gave up waiting has no start time. `agent-lock report [NAME] [--since 1h]`
+       prints queue wait and time held per holder, with the longest hold. Leases are
+       logged through their runs, not as a whole"
     - "Which resources exist and what each one covers is machine-specific. It lives
        in ~/.config/claude/work.md, never in this file"
 

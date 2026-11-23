@@ -27,7 +27,6 @@ code_style_rules:
        measured reductions over a few hours before asking me to raise it, and never
        raise it yourself. Prefer reductions that remove code or work. A reduction
        that adds a custom subsystem reports its line cost next to its saving"
-
     - "A change to a stored format, ABI or wire version lists every consumer - other
        repositories, plugins, SDKs, test fixtures - from the project's consumer table, and
        records a check per consumer before it lands. Add a missing table to the project"
