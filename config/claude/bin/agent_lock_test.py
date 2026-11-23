@@ -188,6 +188,107 @@ class ExpiredRunnerScanTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(self.path.exists())
 
+    def test_worker_with_target_token_completes_cleanup(self) -> None:
+        ready = self.res.directory / "ready"
+        command = (
+            "import signal,pathlib,time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(ready)!r}).touch(); time.sleep(60)"
+        )
+        gate = (
+            "import os,sys; token=os.read(0,64).decode(); "
+            "os.execve(sys.executable,[sys.executable,'-c',sys.argv[1]],"
+            "{**os.environ,'AGENT_LOCK_RUN':token})"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", gate, command], stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        run = self.lock.RunRecord(
+            123, "dead", "owner", "owner", "command", child.pid,
+            self.lock.start_time_live(child.pid), time.time() - 1,
+        )
+        token = self.lock.run_token(run)
+        child.stdin.write(token.encode())
+        child.stdin.close()
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(ready.exists())
+        self.lock.write_json(self.path, self.lock.asdict(run))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("agent-lock")),
+             "status", "unrelated"],
+            env={**os.environ, "AGENT_LOCK_DIR": self.directory.name,
+                 "AGENT_LOCK_RUN": token},
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 10
+        while self.path.exists() and time.monotonic() < deadline:
+            child.poll()
+            time.sleep(0.01)
+        log = self.res.directory / "cleanup.log"
+        self.assertFalse(self.path.exists(),
+                         log.read_text() if log.exists() else "no cleanup log")
+        self.assertIsNotNone(child.poll())
+
+    def test_cleanup_helpers_do_not_inherit_run_token(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"AGENT_LOCK_RUN": "target"}),
+            mock.patch.object(self.lock.subprocess, "run", return_value=
+                              subprocess.CompletedProcess([], 0, "")) as run,
+        ):
+            self.lock.ps_rows("-A")
+            self.lock.process_info_live(os.getpid())
+            self.lock.token_processes(self.run)
+        self.assertEqual(run.call_count, 3)
+        for call in run.call_args_list:
+            self.assertFalse("AGENT_LOCK_RUN" in call.kwargs["env"],
+                             "identity helper inherited the run token")
+
+    def test_vanished_environment_candidate_is_not_a_cleanup_failure(self) -> None:
+        libc = mock.Mock()
+        libc.sysctl.return_value = -1
+        with (
+            mock.patch.object(self.lock.ctypes, "CDLL", return_value=libc),
+            mock.patch.object(self.lock.ctypes, "get_errno", return_value=22),
+        ):
+            for identity in ((None, ""), ("started", "Z")):
+                with self.subTest(identity=identity), mock.patch.object(
+                    self.lock, "process_info_live", return_value=identity,
+                ):
+                    self.assertEqual(self.lock.process_environment(123), [])
+            with mock.patch.object(self.lock, "process_info_live",
+                                   return_value=("started", "S")):
+                with self.assertRaises(self.lock.IdentityError):
+                    self.lock.process_environment(123)
+
+    def test_cleanup_never_signals_own_pid_or_group(self) -> None:
+        run = self.lock.RunRecord(
+            os.getpid(), "self", "owner", "owner", "command", os.getpgrp(), "", None,
+        )
+        with (
+            mock.patch.object(self.lock, "is_our_group", return_value=True),
+            mock.patch.object(self.lock.os, "killpg") as killpg,
+            mock.patch.object(self.lock, "token_processes",
+                              return_value={os.getpid(): "self",
+                                            os.getppid(): "same group"}),
+            mock.patch.object(self.lock.os, "getpgid", return_value=os.getpgrp()),
+            mock.patch.object(self.lock, "is_same_process_live", return_value=True),
+            mock.patch.object(self.lock.os, "kill") as kill,
+        ):
+            self.assertFalse(self.lock.signal_recorded_group(run, signal.SIGTERM))
+            self.assertFalse(self.lock.signal_group(os.getpgrp(), signal.SIGKILL))
+            self.assertFalse(self.lock.signal_token_processes(run, signal.SIGTERM))
+            self.lock.write_json(self.path, self.lock.asdict(run))
+            self.lock.reap_orphans(self.res)
+        killpg.assert_not_called()
+        kill.assert_not_called()
+
 
 class DetachedRunTest(unittest.TestCase):
     """Check descendants that leave the recorded process group."""

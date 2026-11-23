@@ -45,6 +45,10 @@ lock_rules:
        A background worker stops the recorded group without delaying the command.
        Busy resources are skipped. Failed cleanup keeps the record and reports
        errors in the state directory's cleanup.log. The worker closes caller pipes"
+    - "A CLI that inherits AGENT_LOCK_RUN restarts without it before taking locks,
+       because Darwin exposes the original environment even after unsetenv.
+       Cleanup workers clear the token, and identity helpers never inherit it.
+       Cleanup never signals its own pid or process group"
     - "Which resources exist and what each one covers is machine-specific. It lives
        in ~/.config/claude/work.md, never in this file"
 

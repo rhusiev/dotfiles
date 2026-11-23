@@ -327,13 +327,19 @@ def format_duration(seconds: float) -> str:
     return f"{minutes}m{secs:02d}s" if minutes else f"{secs}s"
 
 
+def helper_environment() -> dict[str, str]:
+    """Do not let identity helpers inherit a command's run token."""
+    return {**{key: value for key, value in os.environ.items()
+               if key != "AGENT_LOCK_RUN"}, "LC_ALL": "C"}
+
+
 def ps_rows(*selector: str, column: str = "ppid") -> list[tuple[int, int, str, str]]:
     """Rows of (pid, column, start time, command) from ps."""
     result = subprocess.run(
         ["ps", *selector, "-o", f"pid=,{column}=,lstart=,comm="],
         capture_output=True,
         text=True,
-        env={**os.environ, "LC_ALL": "C"},
+        env=helper_environment(),
     )
     rows = []
     for line in result.stdout.splitlines():
@@ -350,7 +356,7 @@ def _process_info_bucket(pid: int, bucket: int) -> tuple[str | None, str]:
         ["ps", "-p", str(pid), "-o", "lstart=,stat="],
         capture_output=True,
         text=True,
-        env={**os.environ, "LC_ALL": "C"},
+        env=helper_environment(),
     )
     fields = result.stdout.split()
     if len(fields) < 6:
@@ -768,6 +774,8 @@ def signal_group(pgid: int, signum: int) -> bool:
 
     macOS refuses with EPERM when only zombies are left, so that counts as gone.
     """
+    if pgid <= 0 or pgid == os.getpgrp():
+        return False
     try:
         os.killpg(pgid, signum)
     except (ProcessLookupError, PermissionError):
@@ -805,6 +813,15 @@ def procargs_environment(data: bytes) -> list[bytes]:
 
 def process_environment(pid: int) -> list[bytes]:
     """Read exact NUL-separated environment entries through Darwin sysctl."""
+    def is_available(result: int) -> bool:
+        if result == 0:
+            return True
+        if ctypes.get_errno() != errno.ESRCH:
+            started, state = process_info_live(pid)
+            if started and not state.startswith("Z"):
+                raise IdentityError(f"cannot read environment of pid {pid}")
+        return False
+
     libc = ctypes.CDLL(None, use_errno=True)
     sysctl = libc.sysctl
     sysctl.argtypes = [
@@ -814,15 +831,11 @@ def process_environment(pid: int) -> list[bytes]:
     sysctl.restype = ctypes.c_int
     mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
     size = ctypes.c_size_t()
-    if sysctl(mib, len(mib), None, ctypes.byref(size), None, 0) != 0:
-        if ctypes.get_errno() == errno.ESRCH:
-            return []
-        raise IdentityError(f"cannot read environment of pid {pid}")
+    if not is_available(sysctl(mib, len(mib), None, ctypes.byref(size), None, 0)):
+        return []
     data = ctypes.create_string_buffer(size.value)
-    if sysctl(mib, len(mib), data, ctypes.byref(size), None, 0) != 0:
-        if ctypes.get_errno() == errno.ESRCH:
-            return []
-        raise IdentityError(f"cannot read environment of pid {pid}")
+    if not is_available(sysctl(mib, len(mib), data, ctypes.byref(size), None, 0)):
+        return []
     return procargs_environment(data.raw[:size.value])
 
 
@@ -831,7 +844,7 @@ def token_processes(run: RunRecord, *selector: str) -> dict[int, str]:
     result = subprocess.run(
         ["ps", "-E", "-ww", *(selector or ("-A",)),
          "-o", "pid=,lstart=,stat=,command="],
-        capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
+        capture_output=True, text=True, env=helper_environment(),
     )
     if result.returncode and not selector:
         raise IdentityError("cannot enumerate command environments")
@@ -852,9 +865,13 @@ def signal_token_processes(run: RunRecord, signum: int) -> bool:
     """Recheck both environment and start time immediately before each signal."""
     alive = False
     for pid, started in token_processes(run).items():
+        if pid == os.getpid():
+            continue
         if token_processes(run, "-p", str(pid)).get(pid) != started:
             continue
         try:
+            if os.getpgid(pid) == os.getpgrp():
+                continue
             os.kill(pid, signum)
             alive = True
         except ProcessLookupError:
@@ -896,7 +913,8 @@ def reap_orphans(res: Resource) -> None:
             if not terminate_group(run.cmd_pid, run):
                 say(f"{run.command!r} is still alive - keeping its record")
                 continue
-        if is_same_process_live(run.runner_pid, run.runner_started):
+        if (run.runner_pid != os.getpid()
+                and is_same_process_live(run.runner_pid, run.runner_started)):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(run.runner_pid, signal.SIGKILL)
         path.unlink(missing_ok=True)
@@ -961,6 +979,7 @@ def scan_expired_runs(directory: Path) -> None:
                 continue
             if os.fork() == 0:
                 try:
+                    os.environ.pop("AGENT_LOCK_RUN", None)
                     errors = os.open(directory / "cleanup.log",
                                      os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                     detach({fd, errors})
@@ -1604,6 +1623,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    if "AGENT_LOCK_RUN" in os.environ:
+        # Darwin keeps the launch environment visible after unsetenv.
+        os.environ.pop("AGENT_LOCK_RUN")
+        os.execve(sys.executable, sys.orig_argv, dict(os.environ))
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
     parser = build_parser()
