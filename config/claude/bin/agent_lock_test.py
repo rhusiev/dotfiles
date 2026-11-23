@@ -2169,5 +2169,56 @@ class AgentLockSemaphoreTest(unittest.TestCase):
             self.assertFalse((state / "res.0.lock").exists())
 
 
+class HoldLogTest(unittest.TestCase):
+    """Every run leaves one hold record that the report summarizes."""
+
+    LOCK_PATH = Path(__file__).with_name("agent-lock")
+
+    def _cli(self, state: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(self.LOCK_PATH), *arguments],
+            env={**os.environ, "AGENT_LOCK_DIR": state},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_run_records_hold_and_report_summarizes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            self._cli(state, "run", "gate", "--purpose", "unit tests", "--",
+                      sys.executable, "-c", "raise SystemExit(3)")
+
+            holds = [
+                json.loads(line)
+                for line in (Path(state) / "holds.jsonl").read_text().splitlines()
+            ]
+            report = self._cli(state, "report", "gate").stdout
+
+        self.assertEqual(len(holds), 1)
+        hold = holds[0]
+        self.assertEqual((hold["resource"], hold["label"], hold["exit"]),
+                         ("gate", "unit tests", 3))
+        self.assertLessEqual(hold["enqueued"], hold["acquired"])
+        self.assertLessEqual(hold["acquired"], hold["released"])
+        self.assertIn("gate", report)
+        self.assertIn("1 runs (0 gave up waiting)", report)
+        self.assertIn("'unit tests'", report)
+
+    def test_summary_counts_a_run_that_never_started(self) -> None:
+        lock = load_lock_module()
+        holds = [
+            {"resource": "gate", "holder": "a", "label": "x", "enqueued": 0.0,
+             "acquired": None, "released": 40.0},
+            {"resource": "gate", "holder": "a", "label": "long", "enqueued": 0.0,
+             "acquired": 10.0, "released": 70.0},
+        ]
+
+        [row] = lock.summarize_holds(holds)
+
+        self.assertEqual((row["runs"], row["busy"]), (2, 1))
+        self.assertEqual((row["wait_s"], row["held_s"]), (50.0, 60.0))
+        self.assertEqual(row["longest"], "long")
+
+
 if __name__ == "__main__":
     unittest.main()

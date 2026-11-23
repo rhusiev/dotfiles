@@ -117,6 +117,9 @@ STATE_DIR_ENV = "AGENT_LOCK_DIR"
 
 LEASE = "lease"
 RUN = "run"
+HOLD_LOG = "holds.jsonl"
+HOLD_LABEL_MAX = 200
+DEFAULT_REPORT_SINCE_S = 3600
 
 NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 DURATION_PATTERN = re.compile(r"([0-9]+)([smh]?)")
@@ -1320,18 +1323,46 @@ def run_under_lease(
 
 def cmd_run(group: ResourceGroup, args: argparse.Namespace) -> int:
     owner = find_owner()
+    hold = {
+        "resource": group.name,
+        "holder": owner.label,
+        "label": (args.purpose or " ".join(args.command))[:HOLD_LABEL_MAX],
+        "enqueued": time.time(),
+        "acquired": None,
+        "slot": None,
+        "lease": False,
+        "exit": None,
+    }
+    try:
+        hold["exit"] = run_held(group, owner, args, hold)
+        return hold["exit"]
+    except BaseException as exc:
+        hold["error"] = type(exc).__name__
+        raise
+    finally:
+        hold["released"] = time.time()
+        log_hold(group.directory, hold)
+
+
+def run_held(
+    group: ResourceGroup, owner: Owner, args: argparse.Namespace, hold: dict
+) -> int:
+    """Run the command under a lease or a fresh slot, noting when it started."""
     while True:
         lease_slot = find_lease(group, owner)
         if lease_slot is not None:
+            hold.update(acquired=time.time(), slot=lease_slot.index, lease=True)
             code = run_under_lease(lease_slot, owner, args)
             if code is not None:
                 return code
+            hold.update(acquired=None, slot=None, lease=False)
             say(f"your lease on {group.name} ended - taking a slot for this command")
             continue
         acquired = acquire_slot(group, owner, args.wait, args.priority)
         if acquired is None:
             continue
         res, fd = acquired
+        hold.update(acquired=time.time(), slot=res.index)
         try:
             claim(res)
             record_holder(res, owner, RUN, args.purpose or " ".join(args.command))
@@ -1339,6 +1370,71 @@ def cmd_run(group: ResourceGroup, args: argparse.Namespace) -> int:
         finally:
             clear_holder(res, "command finished")
             os.close(fd)
+
+
+def log_hold(directory: Path, hold: dict) -> None:
+    """Append one hold record; a logging failure never affects the run."""
+    line = (json.dumps(hold) + "\n").encode()
+    with contextlib.suppress(OSError):
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        fd = os.open(directory / HOLD_LOG, flags, 0o644)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+
+
+def read_holds(directory: Path, name: str | None, since_s: float) -> list[dict]:
+    """Hold records that ended within the window, optionally for one resource."""
+    cutoff = time.time() - since_s
+    holds = []
+    with contextlib.suppress(OSError):
+        for line in (directory / HOLD_LOG).read_text().splitlines():
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
+                hold = json.loads(line)
+                if hold["released"] >= cutoff and name in (None, hold["resource"]):
+                    holds.append(hold)
+    return holds
+
+
+def summarize_holds(holds: list[dict]) -> list[dict]:
+    """Queue wait and hold time per resource and holder, longest hold first."""
+    rows: dict[tuple[str, str], dict] = {}
+    for hold in holds:
+        row = rows.setdefault(
+            (hold["resource"], hold["holder"]),
+            {"resource": hold["resource"], "holder": hold["holder"], "runs": 0,
+             "busy": 0, "wait_s": 0.0, "held_s": 0.0, "longest_s": 0.0,
+             "longest": ""},
+        )
+        row["runs"] += 1
+        started = hold["acquired"]
+        if started is None:
+            row["busy"] += 1
+            row["wait_s"] += hold["released"] - hold["enqueued"]
+            continue
+        row["wait_s"] += started - hold["enqueued"]
+        held_s = hold["released"] - started
+        row["held_s"] += held_s
+        if held_s > row["longest_s"]:
+            row.update(longest_s=held_s, longest=hold["label"])
+    return sorted(rows.values(), key=lambda row: row["held_s"], reverse=True)
+
+
+def cmd_report(directory: Path, name: str | None, since_s: float) -> int:
+    rows = summarize_holds(read_holds(directory, name, since_s))
+    if not rows:
+        print(f"no runs ended in the last {format_duration(since_s)}")
+        return 0
+    print(f"runs ended in the last {format_duration(since_s)}, by time held:")
+    for row in rows:
+        print(
+            f"{row['resource']}  {row['holder']}: {row['runs']} runs"
+            f" ({row['busy']} gave up waiting), held {format_duration(row['held_s'])},"
+            f" waited {format_duration(row['wait_s'])}, longest"
+            f" {format_duration(row['longest_s'])} {row['longest']!r}"
+        )
+    return 0
 
 
 def extend_slot(res: Resource, owner: Owner, amount: float) -> int:
@@ -1619,6 +1715,11 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="show holders").add_argument(
         "name", type=resource_name, nargs="?"
     )
+    report = commands.add_parser(
+        "report", help="queue wait and hold time of recent runs, by holder"
+    )
+    report.add_argument("name", type=resource_name, nargs="?")
+    report.add_argument("--since", type=duration, default=DEFAULT_REPORT_SINCE_S)
     return parser
 
 
@@ -1639,6 +1740,8 @@ def main() -> int:
     scan_expired_runs(directory)
     if args.action == "status":
         return cmd_status(directory, args.name)
+    if args.action == "report":
+        return cmd_report(directory, args.name, args.since)
     try:
         group = load_group(directory, args.name)
     except ConfigError as exc:
