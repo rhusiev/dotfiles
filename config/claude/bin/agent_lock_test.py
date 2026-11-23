@@ -22,6 +22,110 @@ from typing import Any
 from unittest import mock
 
 
+class ExpiredRunnerScanTest(unittest.TestCase):
+    """Check opportunistic cleanup without delaying unrelated callers."""
+
+    def setUp(self) -> None:
+        self.lock = load_lock_module()
+        self.directory = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.directory.cleanup)
+        self.res = self.lock.Resource("other", Path(self.directory.name))
+        self.res.runs.mkdir()
+        self.path = self.res.runs / "123.json"
+        self.run = self.lock.RunRecord(
+            123, "old runner", "owner", "owner", "command", 456,
+            "old command", time.time() - 10,
+        )
+        self.lock.write_json(self.path, self.lock.asdict(self.run))
+
+    def test_empty_and_unexpired_scan_has_no_process_cost(self) -> None:
+        self.lock.write_json(
+            self.path, {**self.lock.asdict(self.run), "deadline": time.time() + 60}
+        )
+        with mock.patch.object(self.lock, "subprocess") as subprocess_mock:
+            self.lock.scan_expired_runs(self.res.directory)
+            self.path.unlink()
+            self.lock.scan_expired_runs(self.res.directory)
+        subprocess_mock.run.assert_not_called()
+
+    def test_busy_resource_is_skipped(self) -> None:
+        fd = self.lock.try_lock(self.res.lock)
+        try:
+            with mock.patch.object(self.lock, "is_same_process_live") as same:
+                self.lock.scan_expired_runs(self.res.directory)
+            same.assert_not_called()
+            self.assertTrue(self.path.exists())
+        finally:
+            os.close(fd)
+
+    def test_live_runner_and_extended_deadline_are_not_cleaned(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=True),
+            mock.patch.object(self.lock.os, "fork") as fork,
+        ):
+            self.lock.scan_expired_runs(self.res.directory)
+        fork.assert_not_called()
+        with (
+            mock.patch.object(self.lock, "current_deadline", return_value=time.time() + 60),
+            mock.patch.object(self.lock, "terminate_group") as terminate,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        terminate.assert_not_called()
+        self.assertTrue(self.path.exists())
+
+    def test_failed_cleanup_keeps_record_and_reports_error(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "terminate_group", return_value=False),
+            mock.patch.object(self.lock, "say") as say,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        self.assertTrue(self.path.exists())
+        say.assert_called()
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "terminate_group", side_effect=OSError("failed")),
+            mock.patch.object(self.lock, "say") as say,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        self.assertTrue(self.path.exists())
+        say.assert_called()
+
+    def test_unrelated_status_cleans_expired_dead_runner(self) -> None:
+        lock = self.lock
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        lock.write_json(self.path, {
+            **lock.asdict(self.run), "cmd_pid": child.pid,
+            "cmd_started": lock.start_time_live(child.pid),
+        })
+        with (
+            mock.patch.object(lock, "state_dir", return_value=self.res.directory),
+            mock.patch.object(sys, "argv", ["agent-lock", "status", "unrelated"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(lock.main(), 0)
+        deadline = time.monotonic() + 15
+        while self.path.exists() and time.monotonic() < deadline:
+            child.poll()
+            time.sleep(0.02)
+        self.assertFalse(self.path.exists())
+        self.assertIsNotNone(child.poll())
+
+    def test_reused_command_pid_is_not_signaled(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "ps_rows",
+                              return_value=[(456, 456, "new command", "other")]),
+            mock.patch.object(self.lock.os, "killpg") as kill,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        kill.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+
 class AgentLockTest(unittest.TestCase):
     """Check that record failures leave no command running."""
 

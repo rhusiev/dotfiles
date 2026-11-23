@@ -826,6 +826,55 @@ def reap_dead_runners(res: Resource) -> bool:
     return cleaned
 
 
+def clean_expired_runs(res: Resource) -> None:
+    """Recheck deadlines under the resource lock, retaining failed cleanup."""
+    for path, run in run_records(res):
+        try:
+            deadline = current_deadline(path, run.deadline)
+            if not deadline or deadline > time.time():
+                continue
+            if is_same_process_live(run.runner_pid, run.runner_started):
+                continue
+            if terminate_group(run.cmd_pid, run):
+                path.unlink(missing_ok=True)
+            else:
+                say(f"{run.command!r} is still alive - keeping its record")
+        except Exception as exc:
+            say(f"cannot clean expired run {path}: {exc}")
+
+
+def scan_expired_runs(directory: Path) -> None:
+    """Start cleanup only for expired dead runners, without waiting for kills."""
+    for runs in directory.glob("*.runs"):
+        fd = None
+        try:
+            res = Resource(runs.name[:-len(".runs")], directory)
+            if not any(run.deadline and run.deadline <= time.time()
+                       for _, run in run_records(res)):
+                continue
+            fd = try_lock(res.lock)
+            if fd is None:
+                continue
+            if not any(run.deadline and run.deadline <= time.time()
+                       and not is_same_process_live(run.runner_pid, run.runner_started)
+                       for _, run in run_records(res)):
+                continue
+            if os.fork() == 0:
+                try:
+                    errors = os.dup(2)
+                    detach({fd, errors})
+                    os.dup2(errors, 2)
+                    os.close(errors)
+                    clean_expired_runs(res)
+                finally:
+                    os._exit(0)
+        except Exception as exc:
+            say(f"cannot scan expired runs in {runs}: {exc}")
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
 def claim_blocker(res: Resource) -> str:
     """Describe the runner that keeps us from claiming this slot."""
     for path, run in run_records(res):
@@ -1461,6 +1510,7 @@ def main() -> int:
         parser.error("run, and only run, takes a command after --")
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
+    scan_expired_runs(directory)
     if args.action == "status":
         return cmd_status(directory, args.name)
     try:

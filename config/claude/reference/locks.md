@@ -31,6 +31,10 @@ lock_rules:
     - "A run retains its record and lock until its whole process group exits,
        including descendants left after the direct child exits. The deadline
        still applies to those descendants"
+    - "Every command scans all resources for expired runs with dead runners.
+       Cleanup uses a nonblocking resource lock and rechecks the current deadline.
+       A background worker stops the recorded group without delaying the command.
+       Busy resources are skipped. Failed cleanup reports an error and keeps the record"
     - "Which resources exist and what each one covers is machine-specific. It lives
        in ~/.config/claude/work.md, never in this file"
 
