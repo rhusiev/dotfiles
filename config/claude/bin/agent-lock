@@ -53,6 +53,8 @@ run.
 Commands wait on a pipe until their run record is published. If the runner
 dies before publication, the pipe closes and the command never executes.
 The run retains its record and lock until the command's whole group exits.
+Then cleanup stops detached descendants that still carry its environment token.
+Every invocation also cleans expired runs whose runner died, under a resource lock.
 """
 
 from __future__ import annotations
@@ -776,12 +778,56 @@ def signal_recorded_group(run: RunRecord, signum: int) -> bool:
     return is_our_group(run) and signal_group(run.cmd_pid, signum)
 
 
-def terminate_group(pgid: int, run: RunRecord | None = None) -> bool:
-    """Stop a process group. Return whether every member is gone."""
-    send = (
-        functools.partial(signal_recorded_group, run)
-        if run is not None else functools.partial(signal_group, pgid)
+def run_token(run: RunRecord) -> str:
+    """Derive a run identity without changing the on-disk record schema."""
+    identity = (run.runner_pid, run.runner_started, run.cmd_pid, run.cmd_started)
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def token_processes(run: RunRecord, *selector: str) -> dict[int, str]:
+    """Live token holders and their start times from macOS environment output."""
+    result = subprocess.run(
+        ["ps", "-E", "-ww", *(selector or ("-A",)),
+         "-o", "pid=,lstart=,stat=,command="],
+        capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
     )
+    if result.returncode and not selector:
+        raise IdentityError("cannot enumerate command environments")
+    token = re.compile(rf"(?:^|\s)AGENT_LOCK_RUN={run_token(run)}(?:\s|$)")
+    holders = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=7)
+        if (len(fields) == 8 and fields[0].isdigit()
+                and not fields[6].startswith("Z") and token.search(fields[7])):
+            holders[int(fields[0])] = " ".join(fields[1:6])
+    return holders
+
+
+def signal_token_processes(run: RunRecord, signum: int) -> bool:
+    """Recheck both environment and start time immediately before each signal."""
+    alive = False
+    for pid, started in token_processes(run).items():
+        if token_processes(run, "-p", str(pid)).get(pid) != started:
+            continue
+        try:
+            os.kill(pid, signum)
+            alive = True
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            alive = True
+    return alive
+
+
+def terminate_group(pgid: int, run: RunRecord | None = None) -> bool:
+    """Stop the group and token holders within the same TERM/KILL grace."""
+    def send(signum: int) -> bool:
+        group_alive = (
+            signal_recorded_group(run, signum) if run else signal_group(pgid, signum)
+        )
+        tokens_alive = signal_token_processes(run, signum) if run else False
+        return group_alive or tokens_alive
+
     deadline = time.monotonic() + KILL_GRACE_S
     is_alive = send(signal.SIGTERM)
     while is_alive and time.monotonic() < deadline:
@@ -800,7 +846,7 @@ def terminate_group(pgid: int, run: RunRecord | None = None) -> bool:
 def reap_orphans(res: Resource) -> None:
     """Kill every recorded command and runner. Call it only while holding the lock."""
     for path, run in run_records(res):
-        if is_our_group(run):
+        if is_our_group(run) or token_processes(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
             if not terminate_group(run.cmd_pid, run):
                 say(f"{run.command!r} is still alive - keeping its record")
@@ -817,7 +863,7 @@ def reap_dead_runners(res: Resource) -> bool:
     for path, run in run_records(res):
         if is_same_process_live(run.runner_pid, run.runner_started):
             continue
-        if is_our_group(run):
+        if is_our_group(run) or token_processes(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
             if not terminate_group(run.cmd_pid, run):
                 cleaned = False
@@ -855,9 +901,18 @@ def scan_expired_runs(directory: Path) -> None:
             fd = try_lock(res.lock)
             if fd is None:
                 continue
-            if not any(run.deadline and run.deadline <= time.time()
-                       and not is_same_process_live(run.runner_pid, run.runner_started)
-                       for _, run in run_records(res)):
+            expired = [
+                (path, run) for path, run in run_records(res)
+                if run.deadline and run.deadline <= time.time()
+                and not is_same_process_live(run.runner_pid, run.runner_started)
+            ]
+            for path, run in expired:
+                if is_our_group(run) or token_processes(run):
+                    break
+                deadline = current_deadline(path, run.deadline)
+                if deadline and deadline <= time.time():
+                    path.unlink(missing_ok=True)
+            else:
                 continue
             if os.fork() == 0:
                 try:
@@ -1015,8 +1070,9 @@ def start_run(
     try:
         gate = (
             "import os, sys; fd = int(sys.argv[1]); "
-            "ready = os.read(fd, 1); os.close(fd); "
+            "ready = os.read(fd, 1); token = os.read(fd, 64); os.close(fd); "
             "sys.exit(0) if ready != b'1' else None; "
+            "os.environ['AGENT_LOCK_RUN'] = token.decode(); "
             "os.execvp(sys.argv[2], sys.argv[2:])"
         )
         proc = subprocess.Popen(
@@ -1039,7 +1095,7 @@ def start_run(
         )
         path = res.runs / f"{pid}.json"
         write_json(path, asdict(run))
-        os.write(ready_w, b"1")
+        os.write(ready_w, b"1" + run_token(run).encode())
     except BaseException:
         os.close(ready_w)
         ready_w = -1
@@ -1100,7 +1156,7 @@ def run_command(
                 kill_group(proc, run)
                 return EXIT_TIMED_OUT
     finally:
-        if not signal_recorded_group(run, 0) or terminate_group(proc.pid, run):
+        if terminate_group(proc.pid, run):
             path.unlink(missing_ok=True)
 
 

@@ -54,6 +54,17 @@ class ExpiredRunnerScanTest(unittest.TestCase):
             self.lock.scan_expired_runs(self.res.directory)
         subprocess_mock.run.assert_not_called()
 
+    def test_import_rejects_live_state_directory(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", "import agent_lock_test"],
+            cwd=Path(__file__).resolve().parent,
+            env={**os.environ, "AGENT_LOCK_DIR":
+                 str(Path.home() / ".local/state/agent-locks")},
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refuse the live home state directory", result.stderr)
+
     def test_busy_resource_is_skipped(self) -> None:
         fd = self.lock.try_lock(self.res.lock)
         try:
@@ -64,6 +75,17 @@ class ExpiredRunnerScanTest(unittest.TestCase):
         finally:
             os.close(fd)
 
+    def test_expired_empty_run_is_cleaned_without_a_worker(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "is_our_group", return_value=False),
+            mock.patch.object(self.lock, "token_processes", return_value={}),
+            mock.patch.object(self.lock.os, "fork") as fork,
+        ):
+            self.lock.scan_expired_runs(self.res.directory)
+        fork.assert_not_called()
+        self.assertFalse(self.path.exists())
+
     def test_live_runner_and_extended_deadline_are_not_cleaned(self) -> None:
         with (
             mock.patch.object(self.lock, "is_same_process_live", return_value=True),
@@ -72,7 +94,8 @@ class ExpiredRunnerScanTest(unittest.TestCase):
             self.lock.scan_expired_runs(self.res.directory)
         fork.assert_not_called()
         with (
-            mock.patch.object(self.lock, "current_deadline", return_value=time.time() + 60),
+            mock.patch.object(self.lock, "current_deadline",
+                              return_value=time.time() + 60),
             mock.patch.object(self.lock, "terminate_group") as terminate,
         ):
             self.lock.clean_expired_runs(self.res)
@@ -90,7 +113,8 @@ class ExpiredRunnerScanTest(unittest.TestCase):
         say.assert_called()
         with (
             mock.patch.object(self.lock, "is_same_process_live", return_value=False),
-            mock.patch.object(self.lock, "terminate_group", side_effect=OSError("failed")),
+            mock.patch.object(self.lock, "terminate_group",
+                              side_effect=OSError("failed")),
             mock.patch.object(self.lock, "say") as say,
         ):
             self.lock.clean_expired_runs(self.res)
@@ -163,6 +187,172 @@ class ExpiredRunnerScanTest(unittest.TestCase):
         while self.path.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertFalse(self.path.exists())
+
+
+class DetachedRunTest(unittest.TestCase):
+    """Check descendants that leave the recorded process group."""
+
+    def setUp(self) -> None:
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+
+    def escaped_run(self, double_fork: bool = False, timeout: float = 0,
+                    orphan: bool = False) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("escaped", Path(directory))
+            pid_path = Path(directory) / "escaped.pid"
+            code = (
+                "import os, pathlib, signal, time\n"
+                "if os.fork() == 0:\n"
+                " os.setsid()\n"
+                + (" if os.fork(): os._exit(0)\n" if double_fork else "")
+                + " fd = os.open(os.devnull, os.O_RDWR)\n"
+                " for stream in (0, 1, 2): os.dup2(fd, stream)\n"
+                " signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f" pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+                " time.sleep(60)\n"
+                " os._exit(0)\n"
+                f"while not pathlib.Path({str(pid_path)!r}).exists(): time.sleep(.01)\n"
+                + ("time.sleep(60)\n" if timeout or orphan else "")
+            )
+            owner = lock.Owner(os.getpid(), lock.start_time_live(os.getpid()), "test")
+            proc = None
+            try:
+                with (
+                    mock.patch.object(lock, "KILL_GRACE_S", 1),
+                    mock.patch.object(lock, "WAIT_POLL_S", 0.01),
+                    mock.patch.object(lock, "RUN_TICK_S", 0.02),
+                ):
+                    if orphan:
+                        proc = subprocess.Popen(
+                            [sys.executable, str(Path(__file__).with_name("agent-lock")),
+                             "run", res.name, "--", sys.executable, "-c", code],
+                            env={**os.environ, "AGENT_LOCK_DIR": directory},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        deadline = time.monotonic() + 3
+                        while not pid_path.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(pid_path.exists())
+                        path, run = lock.run_records(res)[0]
+                        proc.kill()
+                        proc.wait(timeout=3)
+                        self.assertTrue(lock.terminate_group(run.cmd_pid))
+                        self.assertFalse(lock.signal_recorded_group(run, 0))
+                        lock.write_json(path, {
+                            **lock.read_json(path),
+                            "deadline": time.time() - 1,
+                        })
+                        lock.scan_expired_runs(res.directory)
+                        deadline = time.monotonic() + 8
+                        while path.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        log = res.directory / "cleanup.log"
+                        self.assertFalse(path.exists(),
+                                         log.read_text() if log.exists() else "no log")
+                    else:
+                        result = lock.run_command(
+                            res, owner, [sys.executable, "-c", code], timeout, False,
+                        )
+                        self.assertEqual(result, lock.EXIT_TIMED_OUT if timeout else 0)
+                    self.assertTrue(pid_path.exists(),
+                                    "detached descendant did not start")
+                    pid = int(pid_path.read_text())
+                    started, state = lock.process_info_live(pid)
+                    self.assertTrue(started is None or state.startswith("Z"),
+                                    "detached descendant survived cleanup")
+                    self.assertEqual(lock.run_records(res), [])
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for _, run in lock.run_records(res):
+                    lock.terminate_group(run.cmd_pid, run)
+                if pid_path.exists():
+                    pid = int(pid_path.read_text())
+                    started, state = lock.process_info_live(pid)
+                    if started and not state.startswith("Z"):
+                        if lock.is_same_process_live(pid, started):
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(pid, signal.SIGKILL)
+
+    def test_setsid_descendant_stopped_at_run_end(self) -> None:
+        self.escaped_run()
+
+    def test_setsid_descendant_stopped_at_deadline(self) -> None:
+        self.escaped_run(timeout=1)
+
+    def test_double_fork_descendant_stopped_at_run_end(self) -> None:
+        self.escaped_run(double_fork=True)
+
+    def test_orphan_scan_stops_token_holder_after_group_exit(self) -> None:
+        self.escaped_run(orphan=True)
+
+    def test_reused_token_pid_is_not_signaled(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(1, "runner", "owner", "owner", "cmd", 2, "start", None)
+        with (
+            mock.patch.object(lock, "token_processes",
+                              side_effect=[{123: "old"}, {123: "new"}]),
+            mock.patch.object(lock.os, "kill") as kill,
+        ):
+            self.assertFalse(lock.signal_token_processes(run, signal.SIGKILL))
+        kill.assert_not_called()
+
+    def test_token_is_rechecked_before_each_signal(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(1, "runner", "owner", "owner", "cmd", 2, "start", None)
+        with (
+            mock.patch.object(lock, "token_processes", side_effect=[{123: "old"}, {}]),
+            mock.patch.object(lock.os, "kill") as kill,
+        ):
+            self.assertFalse(lock.signal_token_processes(run, signal.SIGTERM))
+        kill.assert_not_called()
+
+    def test_token_environment_parser_ignores_substrings_and_zombies(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(1, "runner", "owner", "owner", "cmd", 2, "start", None)
+        token = lock.run_token(run)
+        started = "Mon Nov 23 12:00:00 2026"
+        output = (
+            f" 10 {started} S /path with spaces ARG=a=b "
+            f"AGENT_LOCK_RUN={token} X=two words\n"
+            f" 11 {started} Z python AGENT_LOCK_RUN={token}\n"
+            f" 12 {started} S python NOT_AGENT_LOCK_RUN={token}\n"
+            f" 13 {started} S python AGENT_LOCK_RUN={token}suffix\n"
+            f" continuation {started} S python AGENT_LOCK_RUN={token}\n"
+        )
+        with mock.patch.object(lock.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, output)):
+            self.assertEqual(lock.token_processes(run), {10: started})
+
+    def test_old_format_record_without_token_environment_is_reaped(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("old", Path(directory))
+            res.runs.mkdir()
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                start_new_session=True,
+            )
+            try:
+                run = lock.RunRecord(1, "dead", "owner", "owner", "cmd", proc.pid,
+                                     lock.start_time_live(proc.pid), time.time() - 1)
+                path = res.runs / "1.json"
+                lock.write_json(path, lock.asdict(run))
+                self.assertNotIn("token", lock.read_json(path))
+                with mock.patch.object(
+                    lock, "token_processes", wraps=lock.token_processes,
+                ) as tokens:
+                    lock.clean_expired_runs(res)
+                tokens.assert_called()
+                proc.wait(timeout=3)
+                self.assertFalse(path.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
 
 
 class AgentLockTest(unittest.TestCase):

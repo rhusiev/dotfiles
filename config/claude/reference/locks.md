@@ -31,6 +31,13 @@ lock_rules:
     - "A run retains its record and lock until its whole process group exits,
        including descendants left after the direct child exits. The deadline
        still applies to those descendants"
+    - "New commands inherit AGENT_LOCK_RUN, derived from recorded process identities
+       without changing the record schema. Cleanup also stops detached token holders.
+       It rechecks their token and start time before each TERM, KILL or probe.
+       When the child and group exit, detached holders are stopped immediately.
+       The resource stays held through cleanup, and failed cleanup keeps its record.
+       Old commands without the environment token retain process-group cleanup"
+    - "Processes that clear their environment (env -i, sudo) still escape"
     - "Every command scans all resources for expired runs with dead runners.
        Cleanup uses a nonblocking resource lock and rechecks the current deadline.
        A background worker stops the recorded group without delaying the command.
