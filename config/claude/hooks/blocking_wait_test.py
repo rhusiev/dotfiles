@@ -83,6 +83,63 @@ class BlockingWaitTest(unittest.TestCase):
         self.assert_denied("sleep 600")
         self.assertEqual(self.hook("sleep 600", agent_id="worker"), {})
 
+    def decision(self, **fields: object) -> str | None:
+        """The hook's permission decision for one event."""
+        return self.hook("", **fields).get("permissionDecision")
+
+    def test_long_read_bash_delay(self) -> None:
+        for delay, expected in ((600, "deny"), (61, "deny"), (60, None), (10, None)):
+            with self.subTest(delay=delay):
+                self.assertEqual(self.decision(
+                    tool_name="read_bash",
+                    tool_input={"shellId": "1", "delay": delay},
+                ), expected)
+
+    def test_long_synchronous_initial_wait(self) -> None:
+        def native(**args: object) -> str | None:
+            return self.decision(
+                _copilot_native_bash=True,
+                tool_input={"command": "cargo build", **args},
+            )
+
+        self.assertEqual(native(initial_wait=600), "deny")
+        self.assertEqual(native(initial_wait=600, mode="sync"), "deny")
+        self.assertIsNone(native(initial_wait=300))
+        self.assertIsNone(native(initial_wait=600, mode="async"))
+        self.assertIsNone(self.decision(
+            tool_input={"command": "cargo build", "initial_wait": 600},
+        ))
+
+    def test_wait_guard_exempts_nested_agents(self) -> None:
+        self.assertIsNone(self.decision(
+            tool_name="read_bash", tool_input={"delay": 600}, agent_id="worker",
+        ))
+
+    def test_push_after_unchecked_separator(self) -> None:
+        for command in (
+            "cargo test; git push origin x",
+            "make check || true && git push",
+            "cargo test\ngit -C repo push",
+            "cargo test; git -c core.x=1 push",
+        ):
+            with self.subTest(command=command):
+                output = self.hook(command)
+                self.assertEqual(output.get("permissionDecision"), "deny")
+                self.assertIn("own call", output["permissionDecisionReason"])
+        self.assertEqual(self.hook("cargo test; git push", agent_id="w").get(
+            "permissionDecision"), "deny")
+
+    def test_checked_or_standalone_push(self) -> None:
+        for command in (
+            "git push origin x",
+            "cd repo && cargo test && git push",
+            "git commit -m 'a; b' && git push",
+            'git commit -m "x\\ny" && git push',
+            "cargo test; git status",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command), {})
+
 
 if __name__ == "__main__":
     unittest.main()

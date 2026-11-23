@@ -76,11 +76,17 @@ class CopilotBlockingWaitTest(unittest.TestCase):
             toolName="functions.bash", toolArgs=args, agentId="worker",
         ), {})
 
-    def test_initial_wait_is_not_a_command_wait(self) -> None:
-        self.assertEqual(self.hook(
-            toolName="bash",
-            toolArgs={"command": "cat x", "mode": "sync", "initial_wait": 600},
-        ), {})
+    def test_long_initial_wait_and_read_delay(self) -> None:
+        def decision(name: str, **args: object) -> str | None:
+            return self.hook(toolName=name, toolArgs=args).get("permissionDecision")
+
+        self.assertEqual(decision("bash", command="cat x", initial_wait=600), "deny")
+        self.assertIsNone(decision("bash", command="cat x", initial_wait=300))
+        self.assertIsNone(
+            decision("bash", command="cat x", mode="async", initial_wait=600),
+        )
+        self.assertEqual(decision("read_bash", shellId="1", delay=600), "deny")
+        self.assertIsNone(decision("read_bash", shellId="1", delay=30))
 
 
 if __name__ == "__main__":
