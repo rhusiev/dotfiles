@@ -92,6 +92,44 @@ class AgentLockTest(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(child_pid, signal.SIGKILL)
 
+    def test_record_failure_closes_the_gate_before_waiting(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            owner = lock.Owner(os.getpid(), "test", "test")
+            marker = Path(directory) / "executed"
+            children = []
+            original = lock.subprocess.Popen
+
+            def capture(*args, **kwargs):
+                proc = original(*args, **kwargs)
+                children.append(proc)
+                wait = proc.wait
+                proc.wait = lambda timeout=None: wait(
+                    timeout=1 if timeout is None else timeout
+                )
+                return proc
+
+            try:
+                with (
+                    mock.patch.object(lock.subprocess, "Popen", side_effect=capture),
+                    mock.patch.object(
+                        lock, "write_json", side_effect=OSError("record failed")
+                    ),
+                    mock.patch.object(lock, "terminate_group", return_value=False),
+                ):
+                    with self.assertRaisesRegex(OSError, "record failed"):
+                        lock.start_run(
+                            res, owner,
+                            [sys.executable, "-c",
+                             f"import pathlib; pathlib.Path({str(marker)!r}).touch()"],
+                            0,
+                        )
+                self.assertFalse(marker.exists())
+            finally:
+                for proc in children:
+                    proc.wait(timeout=3)
+
 
 def load_lock_module() -> ModuleType:
     """Load the script as a module so its helpers can be tested directly."""
@@ -396,6 +434,73 @@ class AgentLockRecoveryTest(unittest.TestCase):
             ):
                 lock.reap_orphans(res)
                 self.assertNotIn(mock.call(456, signal.SIGKILL), killpg.call_args_list)
+
+    def test_runner_never_probes_or_signals_a_reused_group(self) -> None:
+        for mode in ("probe", "deadline", "forward", "cleanup"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                lock = load_lock_module()
+                res = lock.Resource("res", Path(directory))
+                res.runs.mkdir()
+                run = lock.RunRecord(
+                    123, "runner", "owner", "test", "command", 456,
+                    "Mon Nov 23 12:00:00 2026", time.time() - 1,
+                )
+                path = res.runs / "123.json"
+                lock.write_json(path, lock.asdict(run))
+                proc = mock.Mock(pid=456)
+                reused = mode != "deadline"
+                handlers = {}
+                foreign_signals = []
+
+                def rows(*args, **kwargs):
+                    started = (
+                        "Mon Nov 23 12:01:00 2026" if reused else run.cmd_started
+                    )
+                    return [(456, 456, started, "command")]
+
+                def send(pgid, signum):
+                    if reused:
+                        foreign_signals.append(signum)
+
+                def sleep(seconds):
+                    nonlocal reused
+                    reused = True
+
+                def wait(timeout=None):
+                    proc.returncode = 0
+                    if mode == "forward":
+                        handlers[signal.SIGTERM](signal.SIGTERM, None)
+                    if mode in ("forward", "cleanup"):
+                        raise RuntimeError("injected stop")
+                    return 0
+
+                proc.wait.side_effect = wait
+                with (
+                    mock.patch.object(lock, "start_run", return_value=(proc, path)),
+                    mock.patch.object(lock, "ps_rows", side_effect=rows),
+                    mock.patch.object(lock.os, "killpg", side_effect=send),
+                    mock.patch.object(
+                        lock.signal, "signal",
+                        side_effect=lambda signum, handler: handlers.update(
+                            {signum: handler}
+                        ),
+                    ),
+                    mock.patch.object(lock.time, "sleep", side_effect=sleep),
+                    mock.patch.object(lock, "KILL_GRACE_S", 0),
+                ):
+                    if mode in ("forward", "cleanup"):
+                        with self.assertRaisesRegex(RuntimeError, "injected stop"):
+                            lock.run_command(
+                                res, lock.Owner(123, "runner", "test"), ["true"], 1,
+                                False,
+                            )
+                    else:
+                        code = lock.run_command(
+                            res, lock.Owner(123, "runner", "test"), ["true"], 1,
+                            False,
+                        )
+                        self.assertEqual(code, 0 if mode == "probe" else 124)
+                self.assertEqual(foreign_signals, [])
 
     def test_reused_waiter_pid_does_not_block_the_queue(self) -> None:
         lock = load_lock_module()

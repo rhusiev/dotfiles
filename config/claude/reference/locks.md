@@ -23,8 +23,11 @@ lock_rules:
        so a cached identity cannot authorize signaling a reused pid"
     - "Reaping rechecks the recorded group identity before each group signal,
        including escalation to SIGKILL after the grace period"
+    - "The runner also checks its recorded group identity for probes, forwarded
+       signals, deadline kills and final cleanup after the direct child exits"
     - "A command executes only after its run record is published. A runner that
-       dies before publication closes the launch pipe, so the command never executes"
+       dies before publication closes the launch pipe, so the command never executes.
+       Failed publication closes the pipe before waiting for the child"
     - "A run retains its record and lock until its whole process group exits,
        including descendants left after the direct child exits. The deadline
        still applies to those descendants"

@@ -923,9 +923,11 @@ def start_holder(
     return True
 
 
-def kill_group(proc: subprocess.Popen[bytes]) -> None:
+def kill_group(
+    proc: subprocess.Popen[bytes], run: RunRecord | None = None
+) -> None:
     """Stop the command's whole group, then reap the direct child."""
-    terminate_group(proc.pid)
+    terminate_group(proc.pid, run)
     with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
         proc.wait(timeout=KILL_GRACE_S)
 
@@ -966,6 +968,8 @@ def start_run(
         write_json(path, asdict(run))
         os.write(ready_w, b"1")
     except BaseException:
+        os.close(ready_w)
+        ready_w = -1
         if proc is not None:
             terminate_group(proc.pid)
             proc.wait()
@@ -973,7 +977,8 @@ def start_run(
     finally:
         if ready_r != -1:
             os.close(ready_r)
-        os.close(ready_w)
+        if ready_w != -1:
+            os.close(ready_w)
     return proc, path
 
 
@@ -994,10 +999,14 @@ def run_command(
     takes effect at once.
     """
     proc, path = start_run(res, owner, command, timeout_s)
+    try:
+        run = RunRecord(**(read_json(path) or {}))
+    except TypeError as exc:
+        kill_group(proc)
+        raise IdentityError(f"cannot read the command identity from {path}") from exc
 
     def forward(signum: int, _frame: object) -> None:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signum)
+        signal_recorded_group(run, signum)
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, forward)
@@ -1010,15 +1019,15 @@ def run_command(
             remaining_s = deadline - time.time() if deadline else RUN_TICK_S
             with contextlib.suppress(subprocess.TimeoutExpired):
                 code = proc.wait(timeout=max(min(RUN_TICK_S, remaining_s), 0))
-                if not signal_group(proc.pid, 0):
+                if not signal_recorded_group(run, 0):
                     return code if code >= 0 else EXIT_SIGNAL_BASE - code
                 time.sleep(max(min(RUN_TICK_S, remaining_s), 0))
             if deadline and time.time() >= deadline:
                 say(f"{' '.join(command)!r} ran past its deadline - killing it")
-                kill_group(proc)
+                kill_group(proc, run)
                 return EXIT_TIMED_OUT
     finally:
-        if not signal_group(proc.pid, 0) or terminate_group(proc.pid):
+        if not signal_recorded_group(run, 0) or terminate_group(proc.pid, run):
             path.unlink(missing_ok=True)
 
 
