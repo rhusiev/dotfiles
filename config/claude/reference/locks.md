@@ -20,6 +20,9 @@ lock_rules:
        next holder kills such a command before it gets the resource"
     - "A command executes only after its run record is published. A runner that
        dies before publication closes the launch pipe, so the command never executes"
+    - "A run retains its record and lock until its whole process group exits,
+       including descendants left after the direct child exits. The deadline
+       still applies to those descendants"
     - "Which resources exist and what each one covers is machine-specific. It lives
        in ~/.config/claude/work.md, never in this file"
 

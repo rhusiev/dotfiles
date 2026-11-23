@@ -537,6 +537,54 @@ class AgentLockSemaphoreTest(unittest.TestCase):
     QUIET_S = 1
     CHILD_SLEEP_S = 8
 
+    def test_direct_child_exit_keeps_descendants_recorded_and_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            descendant = state / "descendant"
+            release = state / "exit"
+            second_marker = state / "second"
+            child_code = (
+                "import pathlib,time; "
+                f"marker = pathlib.Path({str(descendant)!r}); marker.touch(); "
+                f"release = pathlib.Path({str(release)!r})\n"
+                "while not release.exists(): time.sleep(.01)\n"
+            )
+            code = (
+                "import subprocess,sys; "
+                f"subprocess.Popen([sys.executable, '-c', {child_code!r}])"
+            )
+            first = self._start_code(state, "res", code)
+            second = None
+            try:
+                self.assertTrue(
+                    self._wait_for(descendant.exists, self.START_TIMEOUT_S)
+                )
+                record = state / "res.runs" / f"{first.pid}.json"
+                lock = load_lock_module()
+                run = lock.run_records(lock.Resource("res", state))[0][1]
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: not lock.start_time_live(run.cmd_pid),
+                        self.START_TIMEOUT_S,
+                    ),
+                    "the direct child must exit before checking exclusion",
+                )
+                self.assertIsNone(first.poll())
+                self.assertTrue(record.exists())
+                second = self._start(state, "res", second_marker, sleep_s=.1)
+                self.assertFalse(
+                    self._wait_for(second_marker.exists, self.QUIET_S)
+                )
+                release.touch()
+                self.assertEqual(first.wait(timeout=self.START_TIMEOUT_S), 0)
+                self.assertTrue(
+                    self._wait_for(second_marker.exists, self.START_TIMEOUT_S)
+                )
+                self.assertFalse(record.exists())
+            finally:
+                release.touch()
+                self._stop([p for p in (first, second) if p is not None])
+
     def test_runner_death_before_publication_never_executes_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

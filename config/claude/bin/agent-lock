@@ -49,6 +49,7 @@ run.
 
 Commands wait on a pipe until their run record is published. If the runner
 dies before publication, the pipe closes and the command never executes.
+The run retains its record and lock until the command's whole group exits.
 """
 
 from __future__ import annotations
@@ -973,13 +974,16 @@ def run_command(
             remaining_s = deadline - time.time() if deadline else RUN_TICK_S
             with contextlib.suppress(subprocess.TimeoutExpired):
                 code = proc.wait(timeout=max(min(RUN_TICK_S, remaining_s), 0))
-                return code if code >= 0 else EXIT_SIGNAL_BASE - code
+                if not signal_group(proc.pid, 0):
+                    return code if code >= 0 else EXIT_SIGNAL_BASE - code
+                time.sleep(max(min(RUN_TICK_S, remaining_s), 0))
             if deadline and time.time() >= deadline:
                 say(f"{' '.join(command)!r} ran past its deadline - killing it")
                 kill_group(proc)
                 return EXIT_TIMED_OUT
     finally:
-        path.unlink(missing_ok=True)
+        if not signal_group(proc.pid, 0) or terminate_group(proc.pid):
+            path.unlink(missing_ok=True)
 
 
 def stop_holder(holder: Holder) -> None:
