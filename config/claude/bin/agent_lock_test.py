@@ -357,6 +357,21 @@ class AgentLockRecoveryTest(unittest.TestCase):
                     lock.run_under_lease(res, owner, args)
                 run.assert_not_called()
 
+    def test_reaping_rechecks_runner_identity_before_sigkill(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            self._run_record(lock, res, "old")
+            with (
+                mock.patch.object(lock, "process_info", return_value=("old", "S")),
+                mock.patch.object(lock, "start_time_live", return_value="new"),
+                mock.patch.object(lock, "is_our_group", return_value=False),
+                mock.patch.object(lock.os, "kill") as kill,
+            ):
+                lock.reap_orphans(res)
+                kill.assert_not_called()
+
     def test_acquire_slot_notices_a_lease_created_while_waiting(
         self: AgentLockRecoveryTest,
     ) -> None:

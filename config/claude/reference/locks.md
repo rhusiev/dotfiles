@@ -19,6 +19,8 @@ lock_rules:
     - "A command can outlive the lock - its `run` was killed, or its lease ended. The
        next holder kills such a command before it gets the resource. Failed
        cleanup keeps the run record and prevents the next command from entering"
+    - "Reaping checks a runner's uncached start time before signaling its pid,
+       so a cached identity cannot authorize signaling a reused pid"
     - "A command executes only after its run record is published. A runner that
        dies before publication closes the launch pipe, so the command never executes"
     - "A run retains its record and lock until its whole process group exits,

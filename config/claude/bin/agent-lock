@@ -767,7 +767,7 @@ def reap_orphans(res: Resource) -> None:
             if not terminate_group(run.cmd_pid):
                 say(f"{run.command!r} is still alive - keeping its record")
                 continue
-        if is_same_process(run.runner_pid, run.runner_started):
+        if is_same_process_live(run.runner_pid, run.runner_started):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(run.runner_pid, signal.SIGKILL)
         path.unlink(missing_ok=True)
@@ -777,7 +777,7 @@ def reap_dead_runners(res: Resource) -> bool:
     """Reap commands whose runner died, leaving runs with a live runner alone."""
     cleaned = True
     for path, run in run_records(res):
-        if is_same_process(run.runner_pid, run.runner_started):
+        if is_same_process_live(run.runner_pid, run.runner_started):
             continue
         if is_our_group(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
