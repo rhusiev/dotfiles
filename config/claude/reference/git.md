@@ -32,6 +32,8 @@ git_rules:
          work of a number"
     - "Important: Review commit message, MR message and release description before posting"
     - "Ask before pushing, before posting to an MR, and before any history rewrite - wait for approval"
+    - "Push in its own command, after reading the result of the check it depends on. Never chain a push after a check with `;`, `||` or a newline; a failed check must not be followed by a push"
+    - "Stage explicit paths, not `git commit -a`, in a repository with submodules or generated files, and check submodule pins with `git ls-tree` before pushing"
     - "You may always delete old branches, local and remote, that agents created, predecessor agent sessions included, when they no longer contain anything uniquely useful. First prove it: no commit whose patch is missing from the integration branch, no uncommitted change, and no plan, guide or report that still cites the branch as evidence. Delete remote branches one by one by name, and record each deletion with its name and SHA. This does not cover branches whose creator is human or unknown"
     - "You may always make local code changes that are not pushed, in any repository, including commits on local branches, even where a repository's own agent instructions ask for my request first. Pushing, MRs and any remote change still need my approval. Record every such change at the moment you make it, in the plan of the session that made it: repository, branch or worktree, commit or uncommitted patch, purpose and status. Mark it cleaned up when it is removed, or pushed with my approval. When I next become reachable, list every local change that is still not cleaned up before anything else; an orchestrator collects these lists from its workers"
     - before_committing:

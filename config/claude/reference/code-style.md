@@ -28,6 +28,13 @@ code_style_rules:
        raise it yourself. Prefer reductions that remove code or work. A reduction
        that adds a custom subsystem reports its line cost next to its saving"
 
+    - "A change to a stored format, ABI or wire version lists every consumer - other
+       repositories, plugins, SDKs, test fixtures - from the project's consumer table, and
+       records a check per consumer before it lands. Add a missing table to the project"
+    - "Tie a measurement or test result to the binary that produced it: source SHA and
+       binary digest. A result from a build directory that another tree or concurrent
+       build can change is diagnostic, not evidence"
+
   SHOULD:
     - "Use trailing commas in multi-line literals to reduce diff noise"
     - "If there is a choice between an okay solution and a solution that is usually used in the industry, choose the latter. If it adds too much complexity, though, notify the user, so that they make the choice"
