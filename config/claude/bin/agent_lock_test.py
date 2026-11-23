@@ -585,6 +585,56 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                 release.touch()
                 self._stop([p for p in (first, second) if p is not None])
 
+    def test_limit_increase_counts_the_legacy_mutex_holder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            first_marker = state / "first"
+            second_marker = state / "second"
+            first = self._start(state, "res", first_marker)
+            second = None
+            try:
+                self.assertTrue(
+                    self._wait_for(first_marker.exists, self.START_TIMEOUT_S)
+                )
+                (state / "res.limit").write_text("2")
+                second = self._start(state, "res", second_marker)
+                self.assertTrue(
+                    self._wait_for(second_marker.exists, self.START_TIMEOUT_S)
+                )
+                blocked = self._cli(
+                    state, "run", "res", "--wait", "0s", "--",
+                    sys.executable, "-c", "pass",
+                )
+                self.assertEqual(blocked.returncode, 75)
+            finally:
+                self._stop([p for p in (first, second) if p is not None])
+
+    def test_queued_caller_rereads_a_lowered_limit(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "res.limit").write_text("3")
+            fds = [lock.try_lock(lock.Resource("res", state, i).lock)
+                   for i in range(3)]
+            runner = None
+            marker = state / "entered"
+            try:
+                runner = self._start(state, "res", marker, sleep_s=.1)
+                self.assertTrue(self._wait_for(
+                    lambda: bool(list((state / "res.queue").glob("*.json"))),
+                    self.START_TIMEOUT_S,
+                ))
+                (state / "res.limit").write_text("2")
+                os.close(fds.pop())
+                self.assertFalse(self._wait_for(marker.exists, self.QUIET_S))
+                os.close(fds.pop())
+                self.assertTrue(self._wait_for(marker.exists, self.START_TIMEOUT_S))
+            finally:
+                if runner is not None:
+                    self._stop([runner])
+                for fd in fds:
+                    os.close(fd)
+
     def test_runner_death_before_publication_never_executes_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

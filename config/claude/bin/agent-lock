@@ -25,6 +25,8 @@ greater than one: N agents hold it at once, each on its own numbered slot
 NAME.<i>.lock with its own records.
 Separate slot files keep the lock, record and run machinery independent, so
 claiming one slot never kills a command running on another.
+Admission rereads NAME.limit and counts held mutex and numbered slots together.
+Old callers already queued before an upgrade retain their cached limit until exit.
 
 Waiters register in NAME.queue/ with a priority from --priority. The highest
 priority waits first, and waits are first-come-first-served inside a priority.
@@ -256,6 +258,16 @@ class ResourceGroup:
         if res.index is None:
             return self.name
         return f"{self.name}[{res.index}]"
+
+    def all_slots(self) -> list[Resource]:
+        """Include the legacy mutex and every previously configured slot."""
+        slots = [Resource(self.name, self.directory)]
+        indices = {
+            res.index for res in self.slots if res.index is not None
+        } | set(stray_slots(self))
+        return slots + [
+            Resource(self.name, self.directory, index) for index in sorted(indices)
+        ]
 
 
 @dataclass(frozen=True)
@@ -568,6 +580,9 @@ def take_head_slot(
                 break
             waiter_path(group, candidate).unlink(missing_ok=True)
         if head is None or (head.pid, head.sequence) != (waiter.pid, waiter.sequence):
+            return None
+        group = load_group(group.directory, group.name)
+        if sum(is_locked(res) for res in group.all_slots()) >= group.limit:
             return None
         for res in group.slots:
             slot_fd = try_lock(res.lock)

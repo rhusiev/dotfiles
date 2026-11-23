@@ -61,7 +61,9 @@ lock_rules:
     - "After you acquire a resource, check or reset the state you depend on. The lock
        does not reset anything - you get the resource as the last holder left it"
     - "Write NAME.limit only while the resource is idle. Each command reads it on
-       start, and a slot count above the number of physical resources only
+       admission and counts all held mutex and numbered slots together.
+       Old callers already queued before an upgrade retain their cached limit until exit.
+       A slot count above the number of physical resources only
        oversubscribes them. Lowering a limit while a higher slot is held makes
        every command except `break` and `status` fail with exit 2 until you
        restore the limit or stop the holder. `break NAME --slot N` stops a slot
