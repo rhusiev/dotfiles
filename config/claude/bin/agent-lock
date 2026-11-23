@@ -61,6 +61,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import fcntl
 import functools
 import hashlib
@@ -784,8 +786,48 @@ def run_token(run: RunRecord) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
+def procargs_environment(data: bytes) -> list[bytes]:
+    """Skip argc, executable path, padding and argv in Darwin KERN_PROCARGS2."""
+    argc = ctypes.c_int.from_buffer_copy(data).value
+    offset = data.find(b"\0", ctypes.sizeof(ctypes.c_int))
+    if argc < 1 or offset < 0:
+        raise IdentityError("invalid process argument header")
+    offset += 1
+    while offset < len(data) and data[offset] == 0:
+        offset += 1
+    for _ in range(argc):
+        end = data.find(b"\0", offset)
+        if end < 0:
+            raise IdentityError("incomplete process arguments")
+        offset = end + 1
+    return data[offset:].split(b"\0")
+
+
+def process_environment(pid: int) -> list[bytes]:
+    """Read exact NUL-separated environment entries through Darwin sysctl."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    sysctl = libc.sysctl
+    sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    sysctl.restype = ctypes.c_int
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+    size = ctypes.c_size_t()
+    if sysctl(mib, len(mib), None, ctypes.byref(size), None, 0) != 0:
+        if ctypes.get_errno() == errno.ESRCH:
+            return []
+        raise IdentityError(f"cannot read environment of pid {pid}")
+    data = ctypes.create_string_buffer(size.value)
+    if sysctl(mib, len(mib), data, ctypes.byref(size), None, 0) != 0:
+        if ctypes.get_errno() == errno.ESRCH:
+            return []
+        raise IdentityError(f"cannot read environment of pid {pid}")
+    return procargs_environment(data.raw[:size.value])
+
+
 def token_processes(run: RunRecord, *selector: str) -> dict[int, str]:
-    """Live token holders and their start times from macOS environment output."""
+    """Use ps as a pre-filter, authorizing only exact sysctl environment entries."""
     result = subprocess.run(
         ["ps", "-E", "-ww", *(selector or ("-A",)),
          "-o", "pid=,lstart=,stat=,command="],
@@ -794,12 +836,15 @@ def token_processes(run: RunRecord, *selector: str) -> dict[int, str]:
     if result.returncode and not selector:
         raise IdentityError("cannot enumerate command environments")
     token = re.compile(rf"(?:^|\s)AGENT_LOCK_RUN={run_token(run)}(?:\s|$)")
+    entry = f"AGENT_LOCK_RUN={run_token(run)}".encode()
     holders = {}
     for line in result.stdout.splitlines():
         fields = line.split(maxsplit=7)
         if (len(fields) == 8 and fields[0].isdigit()
                 and not fields[6].startswith("Z") and token.search(fields[7])):
-            holders[int(fields[0])] = " ".join(fields[1:6])
+            pid = int(fields[0])
+            if entry in process_environment(pid):
+                holders[pid] = " ".join(fields[1:6])
     return holders
 
 

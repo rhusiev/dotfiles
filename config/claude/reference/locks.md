@@ -34,7 +34,9 @@ lock_rules:
     - "New commands inherit AGENT_LOCK_RUN, derived from recorded process identities
        without changing the record schema. Cleanup also stops detached token holders.
        It rechecks their token and start time before each TERM, KILL or probe.
-       When the child and group exit, detached holders are stopped immediately.
+       Only a whole environment entry from Darwin KERN_PROCARGS2 authorizes a signal.
+       Flattened ps output is only a pre-filter, never authorization"
+    - "When the child and group exit, detached holders are stopped immediately.
        The resource stays held through cleanup, and failed cleanup keeps its record.
        Old commands without the environment token retain process-group cleanup"
     - "Processes that clear their environment (env -i, sudo) still escape"

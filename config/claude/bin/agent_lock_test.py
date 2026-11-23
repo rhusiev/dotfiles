@@ -310,6 +310,45 @@ class DetachedRunTest(unittest.TestCase):
             self.assertFalse(lock.signal_token_processes(run, signal.SIGTERM))
         kill.assert_not_called()
 
+    def test_only_exact_environment_entry_authorizes_signal(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(os.getpid(), "runner", "owner", "owner", "cmd",
+                             2, "start", None)
+        entry = f"AGENT_LOCK_RUN={lock.run_token(run)}"
+        with tempfile.TemporaryDirectory() as directory:
+            children = []
+            try:
+                for kind in ("argv", "other", "exact"):
+                    ready = Path(directory) / kind
+                    code = (
+                        "import pathlib,time; "
+                        f"pathlib.Path({str(ready)!r}).touch(); time.sleep(60)"
+                    )
+                    env = {key: value for key, value in os.environ.items()
+                           if key != "AGENT_LOCK_RUN"}
+                    if kind == "other":
+                        env["OTHER"] = f"prefix {entry} suffix"
+                    if kind == "exact":
+                        env["AGENT_LOCK_RUN"] = lock.run_token(run)
+                    argv = [sys.executable, "-c", code]
+                    if kind == "argv":
+                        argv.extend(["", entry])
+                    children.append(subprocess.Popen(argv, env=env,
+                                                     start_new_session=True))
+                    deadline = time.monotonic() + 3
+                    while not ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(ready.exists())
+                self.assertTrue(lock.signal_token_processes(run, signal.SIGTERM))
+                children[2].wait(timeout=3)
+                self.assertEqual([child.poll() for child in children[:2]], [None, None],
+                                 "argv or OTHER value authorized a signal")
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+
     def test_token_environment_parser_ignores_substrings_and_zombies(self) -> None:
         lock = load_lock_module()
         run = lock.RunRecord(1, "runner", "owner", "owner", "cmd", 2, "start", None)
@@ -323,8 +362,12 @@ class DetachedRunTest(unittest.TestCase):
             f" 13 {started} S python AGENT_LOCK_RUN={token}suffix\n"
             f" continuation {started} S python AGENT_LOCK_RUN={token}\n"
         )
-        with mock.patch.object(lock.subprocess, "run",
-                               return_value=subprocess.CompletedProcess([], 0, output)):
+        with (
+            mock.patch.object(lock.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 0, output)),
+            mock.patch.object(lock, "process_environment",
+                              return_value=[f"AGENT_LOCK_RUN={token}".encode()]),
+        ):
             self.assertEqual(lock.token_processes(run), {10: started})
 
     def test_old_format_record_without_token_environment_is_reaped(self) -> None:
