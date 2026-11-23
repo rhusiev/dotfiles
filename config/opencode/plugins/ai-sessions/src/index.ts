@@ -83,9 +83,16 @@ function fileExists(file: string): boolean {
   }
 }
 
-function resolveSafe(raw: string, cwd: string): string {
+function resolveSafe(raw: string, cwd: string, mentioned = ""): string {
   let candidate = raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw
-  if (!path.isAbsolute(candidate)) candidate = path.resolve(cwd || ".", candidate)
+  if (!path.isAbsolute(candidate)) {
+    const joined = path.resolve(cwd || ".", candidate)
+    // Readers often shorten a path they quoted in full elsewhere in the answer
+    const suffix = "/" + candidate.replace(/^\.\//, "")
+    const known = new Set([...mentioned.matchAll(ABSOLUTE_PATH)].map((m) => m[1].replace(/\.+$/, "")))
+    const matches = [...known].filter((absolute) => absolute.endsWith(suffix))
+    candidate = !fs.existsSync(joined) && matches.length === 1 ? matches[0] : joined
+  }
   try {
     return fs.realpathSync.native(candidate)
   } catch {
@@ -416,9 +423,10 @@ async function escalationEditGate(sessionID: string, target: string): Promise<vo
 
 /* ---------- tool "execute.after" (PostToolUse + reader-stop) ---------- */
 
-const ESCALATE_HEADER = /^\W*ESCALATE\W*:?\s*(.*)$/i
-const ESCALATE_ENTRY = /^\s*[-*\d.)]*\s*`?([^\s`:]+):(\d+)(?:-(\d+))?`?\s*[-:]*\s*(.*)$/
+const ESCALATE_HEADER = /^[\W\d_]*ESCALATE\b[*_#\s]*:?[*_\s]*(.*)$/i
+const ESCALATE_ENTRY = /^\s*[-*\d.)]*\s*`?([^\s`:[\]]*[./][^\s`:[\]]*):(\d+)(?:-(\d+))?`?\s*[-:]*\s*(.*)$/
 const ESCALATE_NONE = /^\W*none\b/i
+const ABSOLUTE_PATH = /(?<![\w.])(\/[^\s`:,;()[\]]+)/g
 const MISSING_BLOCK_REASON =
   "Your answer has no ESCALATE block. End it with 'ESCALATE: none', or with 'ESCALATE:' followed by one line per range: '- path:start-end - reason'. Do not repeat the rest of your answer"
 
@@ -429,7 +437,9 @@ function parseEscalate(text: string): ParsedEntry[] | null {
   for (let index = lines.length - 1; index >= 0; index--) {
     const header = ESCALATE_HEADER.exec(lines[index])
     if (!header) continue
-    if (ESCALATE_NONE.test(header[1] ?? "")) return []
+    const rest = header[1] ?? ""
+    if (rest.trim() && !ESCALATE_NONE.test(rest) && !ESCALATE_ENTRY.test(rest)) continue
+    if (ESCALATE_NONE.test(rest)) return []
     const found: ParsedEntry[] = []
     for (const line of [header[1] ?? "", ...lines.slice(index + 1)]) {
       const match = ESCALATE_ENTRY.exec(line)
@@ -471,12 +481,18 @@ function childSessionID(result: any): string | null {
   return typeof candidate === "string" && candidate ? candidate : null
 }
 
-async function storeEscalations(sessionID: string, agentType: string, parsed: ParsedEntry[], cwd: string): Promise<void> {
+async function storeEscalations(
+  sessionID: string,
+  agentType: string,
+  parsed: ParsedEntry[],
+  cwd: string,
+  message: string,
+): Promise<void> {
   if (!parsed.length) return
   const stored = await loadEscalations(sessionID)
   for (const entry of parsed) {
     stored.push({
-      path: resolveSafe(entry.path, cwd),
+      path: resolveSafe(entry.path, cwd, message),
       start: entry.start,
       end: entry.end,
       reason: entry.reason,
@@ -534,8 +550,9 @@ async function enforceReaderBlock(ctx: any, event: any): Promise<void> {
       amended = null
     }
     if (amended) {
-      setResultText(event.result, amended)
-      await storeEscalations(event.sessionID, agent, parseEscalate(amended) ?? [], ctx.location.directory)
+      const combined = text + "\n\n" + amended
+      setResultText(event.result, combined)
+      await storeEscalations(event.sessionID, agent, parseEscalate(amended) ?? [], ctx.location.directory, combined)
       await pruneOldEscalations().catch(() => {})
     } else {
       setResultText(
@@ -547,7 +564,7 @@ async function enforceReaderBlock(ctx: any, event: any): Promise<void> {
     return
   }
 
-  await storeEscalations(event.sessionID, agent, parsed, ctx.location.directory)
+  await storeEscalations(event.sessionID, agent, parsed, ctx.location.directory, text)
   await pruneOldEscalations().catch(() => {})
 }
 
