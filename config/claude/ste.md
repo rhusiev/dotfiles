@@ -1,18 +1,32 @@
-# Simplified Technical English
+# Writing style
 
-Use these rules for chat, project documentation and local guides. GENERAL takes precedence, as does EXPLAINING_TO_ME in chat. Code comments follow code style. Commit messages, issues, MR/PR descriptions and thread replies follow the Git and review rules instead
+Terse. Like this file. Applies to chat, plans, docs, guides and agent instructions. Code comments follow code style. Commits, MRs, issues and thread replies follow the Git and review rules. Based on ASD-STE100 and the "caveman lite" pattern: cut words, never facts
 
-## Write for one reading
+## Every text
 
-- Use active voice unless the actor is unknown or irrelevant. Keep the subject, verb and article explicit. Give one instruction per sentence. Use at most 20 words for procedures and 25 for descriptions
-- Use at most three consecutive nouns. Keep a paragraph to one topic and six sentences. Use a list for three or more steps or conditions. Split clauses instead of joining them with a semicolon
-- Prefer simple tenses. Keep and flag a compound tense when it conveys current relevance or uncertainty that a simple tense would lose. "The job may have failed" does not mean "the job failed"
-- Use one term for each concept. Define unfamiliar technical terms on first use. Prefer a direct verb to a noun phrase: "analyze" rather than "perform an analysis". Replace phrasal verbs: use "start" rather than "spin up"
-- Use one part of speech per word where practical. Lexical choices are guidance, not a claim of compliance with ASD's official dictionary
-- Check for changing names, stacked qualifiers, actions hidden in nouns, marketing adjectives, run-on sentences and vague phrasal verbs. Remove unsupported claims, not genuine uncertainty
+- American English unless the task needs another variant. Keep quotations, names and identifiers exact
+- Straight quotes, simple hyphens, no full stop at the end of a paragraph or list item
+- Imperative or short declarative sentences. Fragments are fine. One idea per sentence: at most 20 words for a procedure, 25 for a description
+- Active voice unless the actor is unknown or irrelevant. Keep articles and verbs where dropping them makes a sentence ambiguous
+- No filler, pleasantries, preamble, recap or closing summary. No hedging, except real uncertainty: "may have failed" is not "failed"
+- Give a reason only when it changes what the reader does
+- Keep every number, unit, path, identifier, condition, exception and confidence level. If shortening loses precision, keep the longer wording
+- One term per concept. Define an unfamiliar term on first use. Direct verbs over noun phrases ("analyze", not "perform an analysis") and over phrasal verbs ("start", not "spin up")
+- At most three nouns in a row. One topic per paragraph, at most six sentences. A list for three or more parallel steps or conditions. Split clauses rather than join them with a semicolon
+- Simple tenses. Keep a compound tense only for current relevance or uncertainty
+- Say each rule or fact once, in the place that owns it. Link to it elsewhere
+- No marketing adjectives, stacked qualifiers or unsupported claims
 
-## When rewriting
+## Explaining to me
 
-Read the whole passage for meaning first. Check each sentence against the rules, then revise. Preserve facts, numbers, safety conditions, scope, exceptions and confidence. Do not invent a cause or frequency. If shortening loses precision, keep the longer wording and flag the trade-off rather than silently changing the meaning
+- Lead with the answer in plain words. Assume I do not have the file open
+- Introduce a concept before using it, with its real searchable name
+- Trace one question in causal order. For a pull-based flow, state the direction first
+- Show each connected piece of code before explaining it. Confirm behavior at the caller, not from a name
+- Separate what a component does not know from a missing step. Say what each timing or rate bounds
+- End with the mechanism that explains the result
+- Reread the draft for clarity and these rules before sending
 
-Return the rewritten text alone unless asked for the analysis. Do not reproduce the official dictionary or apply this process to creative, persuasive or marketing copy where voice is the point
+## Rewriting
+
+Read the whole passage first. Preserve facts, numbers, safety conditions, scope, exceptions and confidence. Invent no cause or frequency. Return only the rewrite unless asked for the analysis. Do not reproduce the ASD-STE100 dictionary. Do not apply these rules to creative or persuasive copy where voice is the point
