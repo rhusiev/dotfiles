@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import fcntl
 import importlib.machinery
@@ -20,6 +21,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest import mock
+
+tempfile.tempdir = str(Path(__file__).resolve().parent)
+TEST_STATE = tempfile.TemporaryDirectory()
+atexit.register(TEST_STATE.cleanup)
+os.environ.setdefault("AGENT_LOCK_DIR", TEST_STATE.name)
 
 
 class ExpiredRunnerScanTest(unittest.TestCase):
@@ -123,6 +129,39 @@ class ExpiredRunnerScanTest(unittest.TestCase):
         ):
             self.lock.clean_expired_runs(self.res)
         kill.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_captured_status_does_not_wait_for_cleanup(self) -> None:
+        ready = self.res.directory / "ready"
+        child = subprocess.Popen([
+            sys.executable, "-c",
+            "import signal, pathlib, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(ready)!r}).touch(); time.sleep(60)",
+        ], start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(ready.exists())
+        self.lock.write_json(self.path, {
+            **self.lock.asdict(self.run), "cmd_pid": child.pid,
+            "cmd_started": self.lock.start_time_live(child.pid),
+        })
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("agent-lock")),
+             "status", "unrelated"],
+            env={**os.environ, "AGENT_LOCK_DIR": self.directory.name},
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(child.poll(), "cleanup should still be in its TERM grace")
+        child.kill()
+        child.wait()
+        deadline = time.monotonic() + 3
+        while self.path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertFalse(self.path.exists())
 
 
@@ -245,7 +284,12 @@ def load_lock_module() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     loader.exec_module(module)
+    if module.state_dir() == (Path.home() / ".local/state/agent-locks").resolve():
+        raise RuntimeError("agent-lock tests refuse the live home state directory")
     return module
+
+
+load_lock_module()
 
 
 class AgentLockConfigTest(unittest.TestCase):

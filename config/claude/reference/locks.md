@@ -34,7 +34,8 @@ lock_rules:
     - "Every command scans all resources for expired runs with dead runners.
        Cleanup uses a nonblocking resource lock and rechecks the current deadline.
        A background worker stops the recorded group without delaying the command.
-       Busy resources are skipped. Failed cleanup reports an error and keeps the record"
+       Busy resources are skipped. Failed cleanup keeps the record and reports
+       errors in the state directory's cleanup.log. The worker closes caller pipes"
     - "Which resources exist and what each one covers is machine-specific. It lives
        in ~/.config/claude/work.md, never in this file"
 
