@@ -21,6 +21,8 @@ lock_rules:
        cleanup keeps the run record and prevents the next command from entering"
     - "Reaping checks a runner's uncached start time before signaling its pid,
        so a cached identity cannot authorize signaling a reused pid"
+    - "Reaping rechecks the recorded group identity before each group signal,
+       including escalation to SIGKILL after the grace period"
     - "A command executes only after its run record is published. A runner that
        dies before publication closes the launch pipe, so the command never executes"
     - "A run retains its record and lock until its whole process group exits,

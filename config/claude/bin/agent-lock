@@ -749,20 +749,29 @@ def signal_group(pgid: int, signum: int) -> bool:
     return True
 
 
-def terminate_group(pgid: int) -> bool:
+def signal_recorded_group(run: RunRecord, signum: int) -> bool:
+    """Recheck recorded group identity before every signal, including probes."""
+    return is_our_group(run) and signal_group(run.cmd_pid, signum)
+
+
+def terminate_group(pgid: int, run: RunRecord | None = None) -> bool:
     """Stop a process group. Return whether every member is gone."""
+    send = (
+        functools.partial(signal_recorded_group, run)
+        if run is not None else functools.partial(signal_group, pgid)
+    )
     deadline = time.monotonic() + KILL_GRACE_S
-    is_alive = signal_group(pgid, signal.SIGTERM)
+    is_alive = send(signal.SIGTERM)
     while is_alive and time.monotonic() < deadline:
         time.sleep(WAIT_POLL_S)
-        is_alive = signal_group(pgid, 0)
+        is_alive = send(0)
     if not is_alive:
         return True
-    signal_group(pgid, signal.SIGKILL)
+    is_alive = send(signal.SIGKILL)
     deadline = time.monotonic() + KILL_GRACE_S
     while is_alive and time.monotonic() < deadline:
         time.sleep(WAIT_POLL_S)
-        is_alive = signal_group(pgid, 0)
+        is_alive = send(0)
     return not is_alive
 
 
@@ -771,7 +780,7 @@ def reap_orphans(res: Resource) -> None:
     for path, run in run_records(res):
         if is_our_group(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
-            if not terminate_group(run.cmd_pid):
+            if not terminate_group(run.cmd_pid, run):
                 say(f"{run.command!r} is still alive - keeping its record")
                 continue
         if is_same_process_live(run.runner_pid, run.runner_started):
@@ -788,7 +797,7 @@ def reap_dead_runners(res: Resource) -> bool:
             continue
         if is_our_group(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
-            if not terminate_group(run.cmd_pid):
+            if not terminate_group(run.cmd_pid, run):
                 cleaned = False
                 continue
         path.unlink(missing_ok=True)

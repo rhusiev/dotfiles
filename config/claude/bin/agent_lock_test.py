@@ -372,6 +372,31 @@ class AgentLockRecoveryTest(unittest.TestCase):
                 lock.reap_orphans(res)
                 kill.assert_not_called()
 
+    def test_reaping_rechecks_group_identity_before_escalation(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            run = lock.RunRecord(
+                123, "old", "owner", "old owner", "old command", 456,
+                "Mon Nov 23 12:00:00 2026", None,
+            )
+            lock.write_json(res.runs / "123.json", lock.asdict(run))
+            old_rows = [(456, 456, run.cmd_started, "old")]
+            new_rows = [(456, 456, "Mon Nov 23 12:01:00 2026", "new")]
+            with (
+                mock.patch.object(
+                    lock, "ps_rows", side_effect=[old_rows, old_rows, new_rows]
+                ),
+                mock.patch.object(lock.os, "killpg") as killpg,
+                mock.patch.object(lock, "is_same_process_live", return_value=False),
+                mock.patch.object(
+                    lock.time, "monotonic", side_effect=[0, 10, 10, 20]
+                ),
+            ):
+                lock.reap_orphans(res)
+                self.assertNotIn(mock.call(456, signal.SIGKILL), killpg.call_args_list)
+
     def test_reused_waiter_pid_does_not_block_the_queue(self) -> None:
         lock = load_lock_module()
         with tempfile.TemporaryDirectory() as directory:
