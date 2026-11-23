@@ -151,6 +151,32 @@ Supported result framing does not establish enforcement for every host or recove
 
 ## Coverage and failures
 
+### Blocking synchronous sleeps
+
+The shared `pre-tool-use.py` hook refuses main-agent synchronous shell calls with blocking sleep patterns
+
+| Pattern or event | Result |
+| --- | --- |
+| Literal `sleep N` longer than 30 s, including `s`, `m`, `h` and `d` suffixes | Deny |
+| `while` or `until` loop with a literal `sleep` command in its `do` body | Deny, at any duration |
+| Claude Bash with `run_in_background: true` or native Copilot bash with `mode: "async"` | Allow through this guard |
+| Nested event with `agent_id` | Exempt |
+| `sleep 30`, unrelated commands, `timeout` duration, or `wait` builtin | Not a target |
+
+Claude Bash is synchronous without `run_in_background: true`. Copilot bash is synchronous when `mode` is absent or `"sync"`
+Copilot's adapter preserves these arguments and identifies native bash with `_copilot_native_bash`
+The guard checks command patterns only. Copilot's `initial_wait` does not affect its decision
+Run refused commands as async/background shells, end the turn, and receive the completion notification
+This enforces the shared rules "Start a long job detached ... Wait on its PID in a background waiter" and "Prefer completion events to polling"
+
+This is a pattern check, not a shell parser
+It recognizes literal numeric sleeps at command boundaries and simple `while`/`until` bodies
+Quoted text can match. Aliases, variables, wrappers, scripts and complex nested syntax can escape detection
+Other gates and host permissions still apply to calls allowed by this guard
+There is no denial-count or age escape for a matching blocking sleep
+
+### Runtime coverage
+
 Claude registrations use `SessionStart`, `PreToolUse` and `PostToolUse`.
 Copilot uses its native lower-camel-case events through `claude-parity.py`.
 The adapter normalizes native tool names, JSON arguments, inclusive view ranges and native results.
@@ -192,6 +218,7 @@ Run the standard-library tests from the checkout:
 python3 -m unittest discover -s config/claude/hooks -p '*_test.py'
 python3 -m unittest discover -s config/claude/bin -p '*_test.py'
 python3 -m unittest discover -s config/codex/hooks -p '*_test.py'
+python3 -m unittest discover -s config/copilot/hooks -p '*_test.py'
 ```
 
 In a disposable session, edit one instruction source from outside that session.
