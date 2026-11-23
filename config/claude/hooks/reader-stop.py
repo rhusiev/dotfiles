@@ -29,8 +29,9 @@ from escalation_state import (  # noqa: E402
 ALLOW = 0
 MISSING_BLOCK_REASON = (
     "Your answer has no ESCALATE block. End it with 'ESCALATE: none', or with "
-    "'ESCALATE:' followed by one line per range: '- path:start-end - reason'. "
-    "Do not repeat the rest of your answer"
+    "'ESCALATE:' followed by one line per range: '- absolute/path:start-end - "
+    "reason'. Only your final message reaches the caller, so resend your complete "
+    "answer with the block as its last section"
 )
 
 
@@ -40,7 +41,8 @@ def main() -> None:
     agent_type = event.get("agent_type")
     if agent_type not in READER_TYPES:
         return
-    entries = parse_block(event.get("last_assistant_message") or "")
+    message = event.get("last_assistant_message") or ""
+    entries = parse_block(message)
     if entries is None:
         if not event.get("stop_hook_active"):
             print(json.dumps({"decision": "block", "reason": MISSING_BLOCK_REASON}))
@@ -52,7 +54,7 @@ def main() -> None:
     stored = load(session_id)
     for entry in entries:
         entry.update(
-            path=resolve(entry["path"], cwd),
+            path=resolve(entry["path"], cwd, message),
             agent_type=agent_type,
             is_announced=False,
             denials=0,
