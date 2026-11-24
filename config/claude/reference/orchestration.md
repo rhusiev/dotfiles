@@ -19,6 +19,9 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 - Set model and thinking level explicitly for every sub-agent. Highest for the orchestrator, architecture, subtle reviews and escalated ranges. Next level down (normally high) for implementation against an agreed brief. Lower for mechanical work and ordinary reading: bulk reader for lookups, careful reader for understanding, deep reader for subtle judgment. Never let a sub-agent silently inherit the highest level. A task that needs more judgment than its level: escalate to a stronger agent or take it yourself
 - Record each agent's full session ID (short prefixes fail as message targets), role, model and thinking level in the plan. Prefer long context for an agent expected to run over a day when the budget allows
 - Run independent tasks in parallel, dependent ones in waves. Staff the critical path first, then fill spare capacity with non-overlapping work
+- Spread each progress area over enough agents. One agent holding most open items of an area, or a review round per item, is a bottleneck: move independent items to an idle agent
+- Record each agent's restrictions in the plan (what it read, what it may author, which hosts or repositories it may touch). Check them before every assignment
+- Before assigning a queued item, check it against the integration branch. A queued item that already landed is closed with its commit, not reassigned
 - A pending decision from me blocks only the items that depend on it. Never hold a qualified batch for a review I did not ask for. For each held item, the plan names the decision, its source and the independent work running meanwhile
 
 ## Capacity and slots
@@ -30,6 +33,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 - Separate slots for integration and measurements when possible. Otherwise integration goes first at safe interruption points under a written queue policy. Never truncate a run that needs uninterrupted execution. When the slot order is yours, never queue a long non-critical gate ahead of the critical path
 - Ask me for a real-device test only when an emulator cannot verify it, I am available, and the device is free. The phone is an exclusive slot. Otherwise use emulators, replay fixtures and fakes
 - Check headroom (disk, memory, load, orphan processes, leaked temp directories) before heavy work and periodically during it. Clean only what you or your agents demonstrably own
+- Keep build output out of plan and evidence directories. An agent deletes its own build output at handoff and keeps at most one build directory. Sweep retired agents' directories on a fixed schedule. Admission waiters of several agents must not start large builds at the same threshold together: order them
 
 ## Review and merge
 
@@ -39,12 +43,16 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 - A stable release needs my test of the prerelease and my explicit approval. Never push the default branch or publish a release, tag or public statement without it
 - Prefer the smallest dependency-complete batch that passes the required checks. Land often. Check each code commit at the cheapest applicable tier before it joins a batch. Drop a failing independent range and land the rest. Keep dependent or atomic ranges together. Land a green batch promptly when authorized and policy allows
 - Repeated review failures on one range: diagnose why, then split, reassign, pair on or take over the range if that fixes the cause. While one item is blocked, start other independent work within capacity
+- A UI review request carries the complete state matrix: every required state, theme and width, one artifact per cell, a reason for each missing cell. The reviewer refuses a partial set instead of reviewing it
+- When a batch fails on one item and its fix is not ready within an hour, recompose without the item and land the rest
 - A feature with several required states: record a verdict and evidence per state at the reviewed revision. Hand off accepted states promptly. The feature is accepted only when every state is. A full-data view does not establish partial-data or no-data behavior
 
 ## Gates, checks and CI
 
 - A finished change is handed over and shown at once. Never make a handoff, preview or review wait for checks the merge gate or CI repeat. Pre-handoff checks take minutes and cover only what changed. A longer check runs after handoff and reports only failures. A rule that makes small changes wait long is wrong: fix it
 - The pre-handoff tier is one project script that writes a receipt: base and head SHA, a result per commit, each check run. Briefs name the script, not a command list. Accept a handed-over SHA only with a matching receipt. When I change the tier, change the script in the same turn
+- The receipt covers each changed package's complete tests, and each engine, platform and feature set that CI runs the changed tests on. A stored-format change runs the complete tests of every package that reads or writes it. A cancelled, skipped or partial run is not a pass
+- The orchestrator's own integration steps (compose, checks, launch) are one fail-closed script, not hand-run steps. Never edit a script while it runs
 - The iteration gate is the cheapest sufficient check. The full gate belongs to merge, release and CI. A full reproducibility build or forced-rerun gate used for iteration is a brief defect, not a capacity limit
 - Before merge, verify CI evidence identity: the run's head SHA equals the branch head, and the integration base is its ancestor. A green run on an older or force-pushed SHA is not evidence. A workflow conclusion does not prove the jobs that matter ran
 - Log every hold of a shared slot or gate as one machine-readable record: resource, holder, label, enqueue, acquire and release time, exit status, expected and actual case or shard count, first attempt or not. `agent-lock report` gives queue wait and hold time; the launcher adds case counts and first attempt. Reconstructing these by hand is a launcher defect
@@ -52,11 +60,15 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 - Timing budgets start report-only. Measure variation under comparable conditions before setting limits and named exceptions. Investigate repeatable overruns before accepting a gate change. Never adopt the candidate as its own baseline or retry paid CI for a timing outlier. When making a test faster, show the original fault still fails
 - Before changing a gate, schedule or brief that replaces checks, keep its composition as data (platform, engine, selection, cadence per row) and record the diff of removed rows in the plan. For each removed row, cite equivalent coverage, name a replacement owner and due time, or get approval for the reduction. Verify the replacement ran when due. A configured timer is not execution evidence
 - A gate with a failed case never lands on isolated reruns. It lands only with a flake record in the plan naming the cause, or my dated acceptance of the gap. Isolated passes are evidence for that record
+- Before calling a CI failure infrastructure, read the job's cluster events and the runner's resource limits (disk, memory, artifact size). A job that exceeds a limit fails the same way on retry
+- Before approving an exception to a project gate or ratchet, read the rule that defines it. Editing a snapshot or baseline is not an exception
 - Investigate a flake instead of rerunning it. Two failures of one job with different symptoms, or a failure in an environment step, need the artifact or log and a named cause. A job that regularly uses most of its timeout is the same risk
 - Follow the repository's CI policy. For paid, manual or constrained CI: one owner, no redundant triggers, post-landing runs kept out of slots an integration batch is waiting for, within the budget I authorized
 
 ## Waiting and messages
 
+- A driver or waiter advances only on an explicit terminal status. An empty, malformed or error reply retries or stops; it never counts as done. After stopping a scripted step, return each worktree it touched to its branch
+- An agent that cannot wake itself (an external process, a turn-based worker) gets a check at every wake: is its job alive, and did it finish without a new turn
 - Never wait in a blocking call. Keep a queued job in an async shell, end the turn, act on the completion notification. Dropping the job or polling it with long reads is the defect; polling also hides incoming messages. Requeue a dropped job, record the gap, never duplicate its work
 - Message an agent only when it changes what the agent does. Tell agents not to acknowledge, and not to reply when nothing is pending
 
