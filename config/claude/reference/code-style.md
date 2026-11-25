@@ -13,6 +13,7 @@
 - Never add a project-wide document-everything requirement, such as a missing-docs lint. Document published or stable APIs, invariants, units, contracts and non-obvious reasons. If an existing requirement mostly yields comments that restate names, propose narrowing it
 - A measured budget (size, memory, time) is exceeded: try several measured reductions over a few hours before asking me to raise it. Never raise it yourself. Prefer reductions that remove code or work. A reduction that adds a custom subsystem reports its line cost next to its saving
 - A change to a stored format, ABI or wire version lists every consumer (other repositories, plugins, SDKs, fixtures) from the project's consumer table, with a check per consumer before landing. Add a missing table
+- A feature branch bumps each contract, stored-format, ABI or wire version at most once before it merges into main or dev. Nobody depends on a feature branch: later changes on that branch fold into the same bump
 - Tie a measurement or test result to its binary: source SHA and binary digest. A result from a build directory another tree or build can change is diagnostic, not evidence
 
 ### Should
