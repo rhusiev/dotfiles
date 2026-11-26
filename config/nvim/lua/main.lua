@@ -1,4 +1,5 @@
 require("sets")
+require("undo_policy")
 
 require("keybindings.keybindings")
 
