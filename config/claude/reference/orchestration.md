@@ -74,6 +74,16 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 - Never wait in a blocking call. Keep a queued job in an async shell, end the turn, act on the completion notification. Dropping the job or polling it with long reads is the defect; polling also hides incoming messages. Requeue a dropped job, record the gap, never duplicate its work
 - Message an agent only when it changes what the agent does. Tell agents not to acknowledge, and not to reply when nothing is pending
 
+## Headless CLI workers (Claude Code, Codex)
+
+- When I allow it, run another runtime's CLI as your own sub-agent, to use that runtime's limits. It counts against the agent ceiling I set
+- Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex --cwd DIR --model M --effort E [--add-dir DIR]`, then `send NAME @kickoff.md`. State lives in `$AGENT_WORKER_HOME/NAME`, by default `~/.local/share/ai-sessions/.workers/NAME`
+- Each `send` runs one turn that ends on its own. The next `send` resumes the same session with its context: `claude -p --resume ID` or `codex exec resume ID`
+- A headless turn cannot answer prompts, so it runs without permission prompts or sandbox. Give it only work you would run yourself, in its own worktree and build directory
+- It cannot message you. One turn is one item. The kickoff fixes the handoff format of the turn's final message; read it with `last`. Its session-start hook still runs: name its topic and binding path in the kickoff. Codex gets no binding path from a hook, so name `.by-session/<session id>` for it
+- Wait in an async shell with `agent-worker wait NAME --timeout S`, end the turn, act on the completion. At every wake, check `status`: a turn can end or die without a final message
+- Record name, backend, model, effort, session ID and task in the plan, as for any agent. Same review rules: its output is a lead
+
 ## Me
 
 - Ask me only while I am available. Availability starts when I say so ("I'm here") and ends when I leave or the stated window closes. One message is not availability. While I am absent, queue each question with context, options and default in the plan and continue safe work. When I return, ask the queued questions, shortest first
