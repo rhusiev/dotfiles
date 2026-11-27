@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Drive one headless Claude Code or Codex CLI worker from a coordinating agent.
+"""Drive one headless Claude Code, Codex or OpenCode CLI worker from a coordinating agent.
 
-init NAME --backend claude|codex --cwd DIR [--model M] [--effort E] [--add-dir DIR ...]
+init NAME --backend claude|codex|opencode --cwd DIR [--model M] [--effort E]
+         [--add-dir DIR ...] [--allow-paid]
 send NAME TEXT|@FILE     start one turn detached (new session, or resume the worker's session)
 status NAME              print the status record and whether a turn is running
 last NAME                print the final message of the latest turn in full
@@ -11,14 +12,20 @@ list                     list the workers and their state
 
 Each turn is one non-interactive CLI run that ends on its own; the next `send` resumes the
 same session with its full context. Claude: `claude -p --output-format stream-json
-[--resume ID]`. Codex: `codex exec [resume ID] --json -o last-N.txt`. State lives in
+[--resume ID]`. Codex: `codex exec [resume ID] --json -o last-N.txt`. OpenCode:
+`opencode run --model M --auto --format json [--session ID] TEXT`. State lives in
 $AGENT_WORKER_HOME (default ~/.local/share/ai-sessions/.workers)/NAME: config.json,
 session_id, turn.pid, prompt-N.txt, out-N.jsonl, err-N.log, last-N.txt.
 
-A headless turn cannot answer permission prompts, so both backends run without them
-(Claude bypassPermissions, Codex without sandbox or approvals). Give the worker only work
-you would run yourself, and its own worktree. Its session-start hook still runs: name the
-binding topic in the kickoff, as for any new session.
+A headless turn cannot answer permission prompts, so all backends run without them
+(Claude bypassPermissions, Codex without sandbox or approvals, OpenCode --auto). Give the
+worker only work you would run yourself, and its own worktree. Its session-start hook still
+runs: name the binding topic in the kickoff, as for any new session.
+
+OpenCode accepts only free models unless `--allow-paid` is given: the model id must end in
+`-free` or `:free`. Its runs go through the background service, so the sessions also appear
+in the user's OpenChamber view. When `opencode` is absent from PATH, the script uses a local
+install or AGENT_WORKER_OPENCODE.
 """
 from __future__ import annotations
 
@@ -36,6 +43,7 @@ ROOT = Path(os.environ.get("AGENT_WORKER_HOME",
                            Path.home() / ".local/share/ai-sessions/.workers"))
 CODEX_APP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
                  "/Contents/MacOS/codex")
+OPENCODE_LOCAL = Path.home() / ".opencode/bin/opencode"
 POLL_S = 5.0
 SESSION_WAIT_S = 90
 
@@ -49,7 +57,22 @@ def binary(backend: str) -> str:
         return found
     if backend == "codex" and CODEX_APP.exists():
         return str(CODEX_APP)
+    if backend == "opencode" and OPENCODE_LOCAL.exists():
+        return str(OPENCODE_LOCAL)
     sys.exit(f"{backend} CLI not found: set AGENT_WORKER_{backend.upper()}")
+
+
+def check_model(cfg: dict) -> None:
+    """Refuse a paid OpenCode model before any turn starts."""
+    if cfg["backend"] != "opencode":
+        return
+    model = cfg.get("model") or ""
+    if not model:
+        sys.exit("an opencode worker needs --model")
+    if cfg.get("allow_paid"):
+        return
+    if not model.endswith(("-free", ":free")):
+        sys.exit(f"refused: {model} is not a free OpenCode model; pass --allow-paid to use it")
 
 
 def read_json(path: Path) -> dict:
@@ -82,8 +105,8 @@ def turn_number(d: Path) -> int:
 
 
 def summarize(d: Path, n: int, backend: str) -> dict:
-    info = {"turn": n, "session_id": None, "usage": None, "error": None, "events": 0,
-            "final": None}
+    info = {"turn": n, "session_id": None, "usage": None, "cost": None, "error": None,
+            "events": 0, "final": None}
     out = d / f"out-{n}.jsonl"
     if not out.exists():
         return info
@@ -103,6 +126,16 @@ def summarize(d: Path, n: int, backend: str) -> dict:
                 if ev.get("is_error") or ev.get("subtype") not in (None, "success"):
                     info["error"] = json.dumps({k: ev.get(k) for k in
                                                 ("subtype", "is_error", "result")})[:2000]
+        elif backend == "opencode":
+            if ev.get("sessionID"):
+                info["session_id"] = ev["sessionID"]
+            part = ev.get("part") or {}
+            if kind == "text" and part.get("text"):
+                info["final"] = part["text"]
+            elif kind == "step_finish":
+                info["cost"] = (info["cost"] or 0) + (part.get("cost") or 0)
+            elif kind == "error":
+                info["error"] = json.dumps(ev)[:2000]
         else:
             if kind == "thread.started":
                 info["session_id"] = ev.get("thread_id")
@@ -110,13 +143,15 @@ def summarize(d: Path, n: int, backend: str) -> dict:
                 info["usage"] = ev.get("usage")
             elif kind in ("turn.failed", "error"):
                 info["error"] = json.dumps(ev)[:2000]
+    if backend == "opencode" and info["final"]:
+        (d / f"last-{n}.txt").write_text(info["final"])
     if backend == "codex":
         last = d / f"last-{n}.txt"
         info["final"] = last.read_text() if last.exists() else None
     return info
 
 
-def turn_command(cfg: dict, d: Path, n: int) -> list[str]:
+def turn_command(cfg: dict, d: Path, n: int, text: str) -> list[str]:
     session = session_of(d)
     if cfg["backend"] == "claude":
         cmd = [binary("claude"), "-p", "--output-format", "stream-json", "--verbose",
@@ -130,6 +165,12 @@ def turn_command(cfg: dict, d: Path, n: int) -> list[str]:
         if session:
             cmd += ["--resume", session]
         return cmd
+    if cfg["backend"] == "opencode":
+        cmd = [binary("opencode"), "run", "--model", cfg["model"], "--auto",
+               "--format", "json", "--title", d.name]
+        if session:
+            cmd += ["--session", session]
+        return [*cmd, text]
     opts = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
             "-o", str(d / f"last-{n}.txt")]
     if cfg.get("effort"):
@@ -153,9 +194,11 @@ def cmd_init(a: argparse.Namespace) -> int:
     d = ROOT / a.name
     if (d / "config.json").exists():
         sys.exit(f"{a.name} exists: pick another name or remove {d}")
-    d.mkdir(parents=True)
     cfg = {"backend": a.backend, "cwd": str(Path(a.cwd).resolve()), "model": a.model,
-           "effort": a.effort, "add_dirs": [str(Path(x).resolve()) for x in a.add_dir]}
+           "effort": a.effort, "add_dirs": [str(Path(x).resolve()) for x in a.add_dir],
+           "allow_paid": a.allow_paid}
+    check_model(cfg)
+    d.mkdir(parents=True)
     (d / "config.json").write_text(json.dumps(cfg, indent=1))
     print(f"initialized {d}")
     return 0
@@ -165,13 +208,14 @@ def cmd_send(a: argparse.Namespace) -> int:
     d, cfg = worker(a.name)
     if turn_pid(d):
         sys.exit(f"{a.name}: a turn is still running; wait or stop it first")
+    check_model(cfg)
     text = Path(a.text[1:]).read_text() if a.text.startswith("@") else a.text
     n = turn_number(d) + 1
     prompt = d / f"prompt-{n}.txt"
     prompt.write_text(text)
     with open(prompt, "rb") as stdin, open(d / f"out-{n}.jsonl", "wb") as out, \
             open(d / f"err-{n}.log", "wb") as err:
-        proc = subprocess.Popen(turn_command(cfg, d, n), cwd=cfg["cwd"], stdin=stdin,
+        proc = subprocess.Popen(turn_command(cfg, d, n, text), cwd=cfg["cwd"], stdin=stdin,
                                 stdout=out, stderr=err, start_new_session=True)
     (d / "turn.pid").write_text(str(proc.pid))
     if not session_of(d):
@@ -213,13 +257,17 @@ def cmd_last(a: argparse.Namespace) -> int:
 
 
 def cmd_wait(a: argparse.Namespace) -> int:
-    d, _ = worker(a.name)
+    d, cfg = worker(a.name)
     deadline = time.time() + a.timeout
     while turn_pid(d) and time.time() < deadline:
         time.sleep(POLL_S)
     if turn_pid(d):
         print(f"{a.name}: still running after {a.timeout:.0f} s")
         return 1
+    n = turn_number(d)
+    session = summarize(d, n, cfg["backend"])["session_id"] if n else None
+    if session and not session_of(d):
+        (d / "session_id").write_text(session)
     return cmd_last(a)
 
 
@@ -247,11 +295,13 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init")
     i.add_argument("name")
-    i.add_argument("--backend", choices=("claude", "codex"), required=True)
+    i.add_argument("--backend", choices=("claude", "codex", "opencode"), required=True)
     i.add_argument("--cwd", required=True)
     i.add_argument("--model", default="")
     i.add_argument("--effort", default="high")
     i.add_argument("--add-dir", action="append", default=[])
+    i.add_argument("--allow-paid", action="store_true",
+                   help="allow an OpenCode model that is not free")
     s = sub.add_parser("send")
     s.add_argument("name")
     s.add_argument("text")

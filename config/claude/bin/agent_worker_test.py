@@ -1,0 +1,192 @@
+"""Test the OpenCode backend of agent-worker against a fake CLI."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType
+import unittest
+from unittest import mock
+
+FAKE_OPENCODE = '''#!/usr/bin/env python3
+"""Fake `opencode run`: JSON lines on stdout, argv log for resume checks."""
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_OPENCODE_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+session = "ses_fixture_1"
+if "--session" in args:
+    session = args[args.index("--session") + 1]
+message = args[-1]
+
+
+def emit(kind, **extra):
+    print(json.dumps({"type": kind, "sessionID": session, **extra}), flush=True)
+
+
+emit("step_start", part={"type": "step-start"})
+if "FAIL" in message:
+    emit("error", error="fixture failure")
+else:
+    reply = "READY" if "--session" not in args else "READY from " + session
+    emit("text", part={"type": "text", "text": reply})
+emit("step_finish", part={"type": "step-finish", "cost": 0})
+'''
+
+
+class AgentWorkerTest(unittest.TestCase):
+    """Drive the script's CLI against a disposable fake opencode binary."""
+
+    def setUp(self) -> None:
+        """Isolate the worker state, the binary and the argv log."""
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.fake = self.base / "opencode"
+        self.fake.write_text(FAKE_OPENCODE)
+        self.fake.chmod(0o755)
+        self.log = self.base / "opencode-args.jsonl"
+        self.workers = self.base / "workers"
+        self.cwd = self.base / "work"
+        self.cwd.mkdir()
+        self.module = load_worker_module()
+        self.module.ROOT = self.workers
+        self.module.POLL_S = 0.05
+        self.module.SESSION_WAIT_S = 20
+        self.environment = mock.patch.dict(os.environ, {
+            "AGENT_WORKER_OPENCODE": str(self.fake),
+            "FAKE_OPENCODE_LOG": str(self.log),
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        """Run the real parser and return its code, stdout and stderr."""
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with (
+            mock.patch.object(sys, "argv", ["agent-worker", *argv]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                code = self.module.main()
+            except SystemExit as exit:
+                if isinstance(exit.code, int):
+                    code = exit.code
+                else:
+                    print(exit.code, file=err)
+                    code = 1
+        return code, out.getvalue(), err.getvalue()
+
+    def init(self, model: str = "opencode/free-model-free",
+             *extra: str) -> tuple[int, str, str]:
+        """Initialize the worker under test with the given model."""
+        return self.run_cli("init", "oc", "--backend", "opencode", "--cwd", str(self.cwd),
+                            "--model", model, *extra)
+
+    def wait(self) -> tuple[int, str, str]:
+        """Wait for the current turn and return its final text."""
+        return self.run_cli("wait", "oc", "--timeout", "10")
+
+    def calls(self) -> list[list[str]]:
+        """Return the argv of every fake opencode invocation."""
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_paid_model_is_refused_without_allow_paid(self) -> None:
+        """A paid model id stops init before any state is written."""
+        code, _, error = self.init("opencode/paid-model")
+        self.assertNotEqual(code, 0)
+        self.assertIn("not a free OpenCode model", error)
+        self.assertFalse((self.workers / "oc" / "config.json").exists())
+
+    def test_allow_paid_permits_the_same_model(self) -> None:
+        """The explicit flag records the exception in the config."""
+        code, _, error = self.init("opencode/paid-model", "--allow-paid")
+        self.assertEqual(code, 0, error)
+        cfg = json.loads((self.workers / "oc" / "config.json").read_text())
+        self.assertTrue(cfg["allow_paid"])
+
+    def test_paid_model_in_an_edited_config_is_refused_before_launch(self) -> None:
+        """A hand-edited config cannot bypass the free-model rule."""
+        self.assertEqual(self.init()[0], 0)
+        path = self.workers / "oc" / "config.json"
+        cfg = json.loads(path.read_text())
+        cfg.update(model="opencode/paid-model", allow_paid=False)
+        path.write_text(json.dumps(cfg))
+        code, _, error = self.run_cli("send", "oc", "hello")
+        self.assertNotEqual(code, 0)
+        self.assertIn("not a free OpenCode model", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_two_turns_resume_the_session_and_keep_the_final_text(self) -> None:
+        """The second turn passes --session and the state keeps the reply."""
+        self.assertEqual(self.init()[0], 0)
+        self.assertEqual(self.run_cli("send", "oc", "Reply READY. No tools.")[0], 0)
+        code, text, error = self.wait()
+        self.assertEqual(code, 0, error)
+        self.assertIn("READY", text)
+        d = self.workers / "oc"
+        self.assertEqual((d / "session_id").read_text().strip(), "ses_fixture_1")
+        self.assertEqual((d / "last-1.txt").read_text(), "READY")
+        self.assertEqual((d / "prompt-1.txt").read_text(), "Reply READY. No tools.")
+        status = json.loads(self.run_cli("status", "oc")[1])
+        self.assertFalse(status["running"])
+        self.assertEqual(status["session"], "ses_fixture_1")
+        self.assertEqual(status["cost"], 0)
+        self.assertEqual(self.run_cli("send", "oc", "Which word did you reply?")[0], 0)
+        code, text, error = self.wait()
+        self.assertEqual(code, 0, error)
+        self.assertIn("READY from ses_fixture_1", text)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--session", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--model") + 1],
+                         "opencode/free-model-free")
+        self.assertEqual(calls[1][calls[1].index("--session") + 1], "ses_fixture_1")
+        self.assertEqual(calls[1][-1], "Which word did you reply?")
+
+    def test_error_line_is_reported(self) -> None:
+        """An error event surfaces through last with the stderr tail."""
+        self.assertEqual(self.init()[0], 0)
+        self.assertEqual(self.run_cli("send", "oc", "FAIL")[0], 0)
+        code, text, error = self.wait()
+        self.assertEqual(code, 0, error)
+        self.assertIn("ERROR", text)
+        self.assertIn("fixture failure", text)
+
+    def test_help_names_opencode_and_the_paid_flag(self) -> None:
+        """The documented interface shows the third backend and its exception."""
+        code, text, error = self.run_cli("--help")
+        self.assertEqual(code, 0, error)
+        self.assertIn("opencode", text)
+        self.assertIn("--allow-paid", text)
+
+
+def load_worker_module() -> ModuleType:
+    """Load the extensionless script as a module so its CLI can be tested."""
+    name = "agent_worker_under_test"
+    path = Path(__file__).with_name("agent-worker")
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+if __name__ == "__main__":
+    unittest.main()
