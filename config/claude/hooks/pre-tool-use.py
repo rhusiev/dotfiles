@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse tool calls until this session has read its plan from disk.
+"""Require the session plan read, refuse blocking waits and unchecked pushes.
 
 An instruction can be overlooked; a wall cannot. SessionStart arms a gate
 whenever a plan is bound, and this hook denies tool calls until one of them
@@ -16,6 +16,7 @@ parallel batch count once, so a single batch cannot spend every denial
 from __future__ import annotations
 
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,106 @@ from plan_state import (  # noqa: E402
 from plan_state import gate_path as gate_file  # noqa: E402
 
 ALLOW = 0
+MAX_SYNC_SLEEP_S = 30
+SLEEP_PREFIX = r"(?:^|[;&|()\n])\s*(?:/[\w./-]+/)?sleep"
+SLEEP_INVOCATION = re.compile(SLEEP_PREFIX + r"(?:\s|$)")
+SLEEP_COMMAND = re.compile(
+    SLEEP_PREFIX + r"\s+"
+    r"(?P<duration>\d+(?:\.\d+)?)(?P<unit>[smhd]?)(?=$|[\s;&|()])",
+)
+POLLING_LOOP = re.compile(
+    r"\b(?:while|until)\b.*?\bdo\b(?P<body>.*?)\bdone\b", re.DOTALL,
+)
+SLEEP_UNITS_S = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+MAX_READ_WAIT_S = 60
+MAX_SYNC_INITIAL_WAIT_S = 300
+QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+GIT_PUSH = re.compile(r"\bgit(?:\s+-[Cc]\s+\S+)*\s+push\b")
+UNCHECKED_SEPARATOR = re.compile(r";|\|\||\n")
+
+
+def has_blocking_sleep(event: dict) -> bool:
+    """Check literal shell patterns, not shell syntax or execution semantics."""
+    if event.get("tool_name") != "Bash":
+        return False
+    args = event.get("tool_input") or {}
+    if event.get("_copilot_native_bash"):
+        if args.get("mode") == "async":
+            return False
+    elif args.get("run_in_background") is True:
+        return False
+    command = args.get("command", "")
+    for loop in POLLING_LOOP.finditer(command):
+        if SLEEP_INVOCATION.search(loop["body"]):
+            return True
+    return any(
+        float(match["duration"]) * SLEEP_UNITS_S[match["unit"]] > MAX_SYNC_SLEEP_S
+        for match in SLEEP_COMMAND.finditer(command)
+    )
+
+
+def has_long_wait(event: dict) -> bool:
+    """A Copilot read_bash or synchronous bash call that blocks for minutes."""
+    args = event.get("tool_input") or {}
+    if event.get("tool_name") == "read_bash":
+        return _seconds(args.get("delay")) > MAX_READ_WAIT_S
+    if event.get("_copilot_native_bash") and args.get("mode") != "async":
+        return _seconds(args.get("initial_wait")) > MAX_SYNC_INITIAL_WAIT_S
+    return False
+
+
+def _seconds(value: object) -> float:
+    """A numeric wait argument, or zero when it is absent or malformed."""
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def long_wait_reason() -> str:
+    """Explain how to wait for a job without hiding incoming messages."""
+    return (
+        f"BLOCKED: read_bash delays above {MAX_READ_WAIT_S} s and synchronous "
+        f"bash initial_wait above {MAX_SYNC_INITIAL_WAIT_S} s block this agent and "
+        "hide incoming messages. Keep the job in an async shell, end the turn, and "
+        "act on the completion notification. A quick status check may use a short "
+        "read_bash delay. Shared rule: \"Never wait in a blocking call\"."
+    )
+
+
+def has_unchecked_push(event: dict) -> bool:
+    """A git push that runs even when an earlier command in the call failed."""
+    if event.get("tool_name") != "Bash":
+        return False
+    command = QUOTED.sub("''", (event.get("tool_input") or {}).get("command", ""))
+    push = GIT_PUSH.search(command)
+    return bool(push and UNCHECKED_SEPARATOR.search(command[: push.start()]))
+
+
+def unchecked_push_reason() -> str:
+    """Explain how to push only after a passing check."""
+    return (
+        "BLOCKED: this git push follows ';', '||' or a newline, so it runs even if "
+        "an earlier check fails. Run the check, read its result, then push in its "
+        "own call, or join the steps with '&&'. Shared rule: \"Never chain a push "
+        "after a check\"."
+    )
+
+
+def blocking_sleep_reason(event: dict) -> str:
+    """Explain how to receive completion without blocking the main agent."""
+    option = (
+        'mode: "async"' if event.get("_copilot_native_bash")
+        else "run_in_background: true"
+    )
+    return (
+        "BLOCKED: synchronous shell calls cannot sleep longer than 30 s "
+        "or poll in a while/until loop containing sleep. "
+        f"Run it as an async/background shell with {option}, end the turn, "
+        "and get the completion notification. Shared rule: "
+        '"Start a long job detached ... Wait on its PID in a background waiter"; '
+        '"Prefer completion events to polling".'
+    )
 
 
 def mentions(payload: object, needle: str) -> bool:
@@ -95,7 +196,16 @@ def denial_reason(gate: dict) -> str:
 def main() -> None:
     """Allow or deny one tool call, failing open on anything unexpected."""
     event = json.load(sys.stdin)
+    if has_unchecked_push(event):
+        deny(unchecked_push_reason())
+        return
     if event.get("agent_id"):
+        return
+    if has_long_wait(event):
+        deny(long_wait_reason())
+        return
+    if has_blocking_sleep(event):
+        deny(blocking_sleep_reason(event))
         return
     session_id = event.get("session_id", "")
     gate = load_gate(session_id)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import fcntl
 import importlib.machinery
@@ -20,6 +21,482 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest import mock
+
+tempfile.tempdir = str(Path(__file__).resolve().parent)
+TEST_STATE = tempfile.TemporaryDirectory()
+atexit.register(TEST_STATE.cleanup)
+os.environ.setdefault("AGENT_LOCK_DIR", TEST_STATE.name)
+
+
+class ExpiredRunnerScanTest(unittest.TestCase):
+    """Check opportunistic cleanup without delaying unrelated callers."""
+
+    def setUp(self) -> None:
+        self.lock = load_lock_module()
+        self.directory = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.directory.cleanup)
+        self.res = self.lock.Resource("other", Path(self.directory.name))
+        self.res.runs.mkdir()
+        self.path = self.res.runs / "123.json"
+        self.run = self.lock.RunRecord(
+            123, "old runner", "owner", "owner", "command", 456,
+            "old command", time.time() - 10,
+        )
+        self.lock.write_json(self.path, self.lock.asdict(self.run))
+
+    def test_empty_and_unexpired_scan_has_no_process_cost(self) -> None:
+        self.lock.write_json(
+            self.path, {**self.lock.asdict(self.run), "deadline": time.time() + 60}
+        )
+        with mock.patch.object(self.lock, "subprocess") as subprocess_mock:
+            self.lock.scan_expired_runs(self.res.directory)
+            self.path.unlink()
+            self.lock.scan_expired_runs(self.res.directory)
+        subprocess_mock.run.assert_not_called()
+
+    def test_import_rejects_live_state_directory(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", "import agent_lock_test"],
+            cwd=Path(__file__).resolve().parent,
+            env={**os.environ, "AGENT_LOCK_DIR":
+                 str(Path.home() / ".local/state/agent-locks")},
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refuse the live home state directory", result.stderr)
+
+    def test_busy_resource_is_skipped(self) -> None:
+        fd = self.lock.try_lock(self.res.lock)
+        try:
+            with mock.patch.object(self.lock, "is_same_process_live") as same:
+                self.lock.scan_expired_runs(self.res.directory)
+            same.assert_not_called()
+            self.assertTrue(self.path.exists())
+        finally:
+            os.close(fd)
+
+    def test_expired_empty_run_is_cleaned_without_a_worker(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "is_our_group", return_value=False),
+            mock.patch.object(self.lock, "token_processes", return_value={}),
+            mock.patch.object(self.lock.os, "fork") as fork,
+        ):
+            self.lock.scan_expired_runs(self.res.directory)
+        fork.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_live_runner_and_extended_deadline_are_not_cleaned(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=True),
+            mock.patch.object(self.lock.os, "fork") as fork,
+        ):
+            self.lock.scan_expired_runs(self.res.directory)
+        fork.assert_not_called()
+        with (
+            mock.patch.object(self.lock, "current_deadline",
+                              return_value=time.time() + 60),
+            mock.patch.object(self.lock, "terminate_group") as terminate,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        terminate.assert_not_called()
+        self.assertTrue(self.path.exists())
+
+    def test_failed_cleanup_keeps_record_and_reports_error(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "terminate_group", return_value=False),
+            mock.patch.object(self.lock, "say") as say,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        self.assertTrue(self.path.exists())
+        say.assert_called()
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "terminate_group",
+                              side_effect=OSError("failed")),
+            mock.patch.object(self.lock, "say") as say,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        self.assertTrue(self.path.exists())
+        say.assert_called()
+
+    def test_unrelated_status_cleans_expired_dead_runner(self) -> None:
+        lock = self.lock
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        lock.write_json(self.path, {
+            **lock.asdict(self.run), "cmd_pid": child.pid,
+            "cmd_started": lock.start_time_live(child.pid),
+        })
+        with (
+            mock.patch.object(lock, "state_dir", return_value=self.res.directory),
+            mock.patch.object(sys, "argv", ["agent-lock", "status", "unrelated"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(lock.main(), 0)
+        deadline = time.monotonic() + 15
+        while self.path.exists() and time.monotonic() < deadline:
+            child.poll()
+            time.sleep(0.02)
+        self.assertFalse(self.path.exists())
+        self.assertIsNotNone(child.poll())
+
+    def test_reused_command_pid_is_not_signaled(self) -> None:
+        with (
+            mock.patch.object(self.lock, "is_same_process_live", return_value=False),
+            mock.patch.object(self.lock, "ps_rows",
+                              return_value=[(456, 456, "new command", "other")]),
+            mock.patch.object(self.lock.os, "killpg") as kill,
+        ):
+            self.lock.clean_expired_runs(self.res)
+        kill.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_captured_status_does_not_wait_for_cleanup(self) -> None:
+        ready = self.res.directory / "ready"
+        child = subprocess.Popen([
+            sys.executable, "-c",
+            "import signal, pathlib, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(ready)!r}).touch(); time.sleep(60)",
+        ], start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(ready.exists())
+        self.lock.write_json(self.path, {
+            **self.lock.asdict(self.run), "cmd_pid": child.pid,
+            "cmd_started": self.lock.start_time_live(child.pid),
+        })
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("agent-lock")),
+             "status", "unrelated"],
+            env={**os.environ, "AGENT_LOCK_DIR": self.directory.name},
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(child.poll(), "cleanup should still be in its TERM grace")
+        child.kill()
+        child.wait()
+        deadline = time.monotonic() + 3
+        while self.path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.path.exists())
+
+    def test_worker_with_target_token_completes_cleanup(self) -> None:
+        ready = self.res.directory / "ready"
+        command = (
+            "import signal,pathlib,time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(ready)!r}).touch(); time.sleep(60)"
+        )
+        gate = (
+            "import os,sys; token=os.read(0,64).decode(); "
+            "os.execve(sys.executable,[sys.executable,'-c',sys.argv[1]],"
+            "{**os.environ,'AGENT_LOCK_RUN':token})"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", gate, command], stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        run = self.lock.RunRecord(
+            123, "dead", "owner", "owner", "command", child.pid,
+            self.lock.start_time_live(child.pid), time.time() - 1,
+        )
+        token = self.lock.run_token(run)
+        child.stdin.write(token.encode())
+        child.stdin.close()
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(ready.exists())
+        self.lock.write_json(self.path, self.lock.asdict(run))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("agent-lock")),
+             "status", "unrelated"],
+            env={**os.environ, "AGENT_LOCK_DIR": self.directory.name,
+                 "AGENT_LOCK_RUN": token},
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 10
+        while self.path.exists() and time.monotonic() < deadline:
+            child.poll()
+            time.sleep(0.01)
+        log = self.res.directory / "cleanup.log"
+        self.assertFalse(self.path.exists(),
+                         log.read_text() if log.exists() else "no cleanup log")
+        self.assertIsNotNone(child.poll())
+
+    def test_cleanup_helpers_do_not_inherit_run_token(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"AGENT_LOCK_RUN": "target"}),
+            mock.patch.object(self.lock.subprocess, "run", return_value=
+                              subprocess.CompletedProcess([], 0, "")) as run,
+        ):
+            self.lock.ps_rows("-A")
+            self.lock.process_info_live(os.getpid())
+            self.lock.token_processes(self.run)
+        self.assertEqual(run.call_count, 3)
+        for call in run.call_args_list:
+            self.assertFalse("AGENT_LOCK_RUN" in call.kwargs["env"],
+                             "identity helper inherited the run token")
+
+    def test_vanished_environment_candidate_is_not_a_cleanup_failure(self) -> None:
+        libc = mock.Mock()
+        libc.sysctl.return_value = -1
+        with (
+            mock.patch.object(self.lock.ctypes, "CDLL", return_value=libc),
+            mock.patch.object(self.lock.ctypes, "get_errno", return_value=22),
+        ):
+            for identity in ((None, ""), ("started", "Z")):
+                with self.subTest(identity=identity), mock.patch.object(
+                    self.lock, "process_info_live", return_value=identity,
+                ):
+                    self.assertEqual(self.lock.process_environment(123), [])
+            with mock.patch.object(self.lock, "process_info_live",
+                                   return_value=("started", "S")):
+                with self.assertRaises(self.lock.IdentityError):
+                    self.lock.process_environment(123)
+
+    def test_cleanup_never_signals_own_pid_or_group(self) -> None:
+        run = self.lock.RunRecord(
+            os.getpid(), "self", "owner", "owner", "command", os.getpgrp(), "", None,
+        )
+        with (
+            mock.patch.object(self.lock, "is_our_group", return_value=True),
+            mock.patch.object(self.lock.os, "killpg") as killpg,
+            mock.patch.object(self.lock, "token_processes",
+                              return_value={os.getpid(): "self",
+                                            os.getppid(): "same group"}),
+            mock.patch.object(self.lock.os, "getpgid", return_value=os.getpgrp()),
+            mock.patch.object(self.lock, "is_same_process_live", return_value=True),
+            mock.patch.object(self.lock.os, "kill") as kill,
+        ):
+            self.assertFalse(self.lock.signal_recorded_group(run, signal.SIGTERM))
+            self.assertFalse(self.lock.signal_group(os.getpgrp(), signal.SIGKILL))
+            self.assertFalse(self.lock.signal_token_processes(run, signal.SIGTERM))
+            self.lock.write_json(self.path, self.lock.asdict(run))
+            self.lock.reap_orphans(self.res)
+        killpg.assert_not_called()
+        kill.assert_not_called()
+
+
+class DetachedRunTest(unittest.TestCase):
+    """Check descendants that leave the recorded process group."""
+
+    def setUp(self) -> None:
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+
+    def escaped_run(self, double_fork: bool = False, timeout: float = 0,
+                    orphan: bool = False) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("escaped", Path(directory))
+            pid_path = Path(directory) / "escaped.pid"
+            code = (
+                "import os, pathlib, signal, time\n"
+                "if os.fork() == 0:\n"
+                " os.setsid()\n"
+                + (" if os.fork(): os._exit(0)\n" if double_fork else "")
+                + " fd = os.open(os.devnull, os.O_RDWR)\n"
+                " for stream in (0, 1, 2): os.dup2(fd, stream)\n"
+                " signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f" pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+                " time.sleep(60)\n"
+                " os._exit(0)\n"
+                f"while not pathlib.Path({str(pid_path)!r}).exists(): time.sleep(.01)\n"
+                + ("time.sleep(60)\n" if timeout or orphan else "")
+            )
+            owner = lock.Owner(os.getpid(), lock.start_time_live(os.getpid()), "test")
+            proc = None
+            try:
+                with (
+                    mock.patch.object(lock, "KILL_GRACE_S", 1),
+                    mock.patch.object(lock, "WAIT_POLL_S", 0.01),
+                    mock.patch.object(lock, "RUN_TICK_S", 0.02),
+                ):
+                    if orphan:
+                        proc = subprocess.Popen(
+                            [sys.executable, str(Path(__file__).with_name("agent-lock")),
+                             "run", res.name, "--", sys.executable, "-c", code],
+                            env={**os.environ, "AGENT_LOCK_DIR": directory},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        deadline = time.monotonic() + 3
+                        while not pid_path.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(pid_path.exists())
+                        path, run = lock.run_records(res)[0]
+                        proc.kill()
+                        proc.wait(timeout=3)
+                        self.assertTrue(lock.terminate_group(run.cmd_pid))
+                        self.assertFalse(lock.signal_recorded_group(run, 0))
+                        lock.write_json(path, {
+                            **lock.read_json(path),
+                            "deadline": time.time() - 1,
+                        })
+                        lock.scan_expired_runs(res.directory)
+                        deadline = time.monotonic() + 8
+                        while path.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        log = res.directory / "cleanup.log"
+                        self.assertFalse(path.exists(),
+                                         log.read_text() if log.exists() else "no log")
+                    else:
+                        result = lock.run_command(
+                            res, owner, [sys.executable, "-c", code], timeout, False,
+                        )
+                        self.assertEqual(result, lock.EXIT_TIMED_OUT if timeout else 0)
+                    self.assertTrue(pid_path.exists(),
+                                    "detached descendant did not start")
+                    pid = int(pid_path.read_text())
+                    started, state = lock.process_info_live(pid)
+                    self.assertTrue(started is None or state.startswith("Z"),
+                                    "detached descendant survived cleanup")
+                    self.assertEqual(lock.run_records(res), [])
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for _, run in lock.run_records(res):
+                    lock.terminate_group(run.cmd_pid, run)
+                if pid_path.exists():
+                    pid = int(pid_path.read_text())
+                    started, state = lock.process_info_live(pid)
+                    if started and not state.startswith("Z"):
+                        if lock.is_same_process_live(pid, started):
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(pid, signal.SIGKILL)
+
+    def test_setsid_descendant_stopped_at_run_end(self) -> None:
+        self.escaped_run()
+
+    def test_setsid_descendant_stopped_at_deadline(self) -> None:
+        self.escaped_run(timeout=1)
+
+    def test_double_fork_descendant_stopped_at_run_end(self) -> None:
+        self.escaped_run(double_fork=True)
+
+    def test_orphan_scan_stops_token_holder_after_group_exit(self) -> None:
+        self.escaped_run(orphan=True)
+
+    def test_reused_token_pid_is_not_signaled(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(1, "runner", "owner", "owner", "cmd", 2, "start", None)
+        with (
+            mock.patch.object(lock, "token_processes",
+                              side_effect=[{123: "old"}, {123: "new"}]),
+            mock.patch.object(lock.os, "kill") as kill,
+        ):
+            self.assertFalse(lock.signal_token_processes(run, signal.SIGKILL))
+        kill.assert_not_called()
+
+    def test_token_is_rechecked_before_each_signal(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(1, "runner", "owner", "owner", "cmd", 2, "start", None)
+        with (
+            mock.patch.object(lock, "token_processes", side_effect=[{123: "old"}, {}]),
+            mock.patch.object(lock.os, "kill") as kill,
+        ):
+            self.assertFalse(lock.signal_token_processes(run, signal.SIGTERM))
+        kill.assert_not_called()
+
+    def test_only_exact_environment_entry_authorizes_signal(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(os.getpid(), "runner", "owner", "owner", "cmd",
+                             2, "start", None)
+        entry = f"AGENT_LOCK_RUN={lock.run_token(run)}"
+        with tempfile.TemporaryDirectory() as directory:
+            children = []
+            try:
+                for kind in ("argv", "other", "exact"):
+                    ready = Path(directory) / kind
+                    code = (
+                        "import pathlib,time; "
+                        f"pathlib.Path({str(ready)!r}).touch(); time.sleep(60)"
+                    )
+                    env = {key: value for key, value in os.environ.items()
+                           if key != "AGENT_LOCK_RUN"}
+                    if kind == "other":
+                        env["OTHER"] = f"prefix {entry} suffix"
+                    if kind == "exact":
+                        env["AGENT_LOCK_RUN"] = lock.run_token(run)
+                    argv = [sys.executable, "-c", code]
+                    if kind == "argv":
+                        argv.extend(["", entry])
+                    children.append(subprocess.Popen(argv, env=env,
+                                                     start_new_session=True))
+                    deadline = time.monotonic() + 3
+                    while not ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(ready.exists())
+                self.assertTrue(lock.signal_token_processes(run, signal.SIGTERM))
+                children[2].wait(timeout=3)
+                self.assertEqual([child.poll() for child in children[:2]], [None, None],
+                                 "argv or OTHER value authorized a signal")
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+
+    def test_token_environment_parser_ignores_substrings_and_zombies(self) -> None:
+        lock = load_lock_module()
+        run = lock.RunRecord(1, "runner", "owner", "owner", "cmd", 2, "start", None)
+        token = lock.run_token(run)
+        started = "Mon Nov 23 12:00:00 2026"
+        output = (
+            f" 10 {started} S /path with spaces ARG=a=b "
+            f"AGENT_LOCK_RUN={token} X=two words\n"
+            f" 11 {started} Z python AGENT_LOCK_RUN={token}\n"
+            f" 12 {started} S python NOT_AGENT_LOCK_RUN={token}\n"
+            f" 13 {started} S python AGENT_LOCK_RUN={token}suffix\n"
+            f" continuation {started} S python AGENT_LOCK_RUN={token}\n"
+        )
+        with (
+            mock.patch.object(lock.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 0, output)),
+            mock.patch.object(lock, "process_environment",
+                              return_value=[f"AGENT_LOCK_RUN={token}".encode()]),
+        ):
+            self.assertEqual(lock.token_processes(run), {10: started})
+
+    def test_old_format_record_without_token_environment_is_reaped(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("old", Path(directory))
+            res.runs.mkdir()
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                start_new_session=True,
+            )
+            try:
+                run = lock.RunRecord(1, "dead", "owner", "owner", "cmd", proc.pid,
+                                     lock.start_time_live(proc.pid), time.time() - 1)
+                path = res.runs / "1.json"
+                lock.write_json(path, lock.asdict(run))
+                self.assertNotIn("token", lock.read_json(path))
+                with mock.patch.object(
+                    lock, "token_processes", wraps=lock.token_processes,
+                ) as tokens:
+                    lock.clean_expired_runs(res)
+                tokens.assert_called()
+                proc.wait(timeout=3)
+                self.assertFalse(path.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
 
 
 class AgentLockTest(unittest.TestCase):
@@ -51,11 +528,18 @@ class AgentLockTest(unittest.TestCase):
             resource = lock.Resource("test", Path(directory))
             owner = lock.Owner(os.getpid(), "test", "test")
             pid_path = Path(directory) / "child.pid"
+            marker = Path(directory) / "executed"
             child_code = (
                 "import os, pathlib, time; "
-                f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid())); "
+                f"pathlib.Path({str(marker)!r}).write_text('x'); "
                 f"time.sleep({self.CHILD_SLEEP_S})"
             )
+            popen = lock.subprocess.Popen
+
+            def capture_child(*args, **kwargs):
+                proc = popen(*args, **kwargs)
+                pid_path.write_text(str(proc.pid))
+                return proc
 
             def fail_write(_path: Path, _data: dict[str, object]) -> None:
                 deadline = time.monotonic() + self.CHILD_START_WAIT_S
@@ -65,7 +549,12 @@ class AgentLockTest(unittest.TestCase):
                 raise OSError("forced record failure")
 
             try:
-                with mock.patch.object(lock, "write_json", side_effect=fail_write):
+                with (
+                    mock.patch.object(
+                        lock.subprocess, "Popen", side_effect=capture_child
+                    ),
+                    mock.patch.object(lock, "write_json", side_effect=fail_write),
+                ):
                     with self.assertRaisesRegex(OSError, "forced record failure"):
                         lock.start_run(
                             resource, owner, [sys.executable, "-c", child_code], 0
@@ -73,11 +562,50 @@ class AgentLockTest(unittest.TestCase):
                 child_pid = int(pid_path.read_text())
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
+                self.assertFalse(marker.exists(), "unrecorded command executed")
             finally:
                 if pid_path.exists():
                     child_pid = int(pid_path.read_text())
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(child_pid, signal.SIGKILL)
+
+    def test_record_failure_closes_the_gate_before_waiting(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            owner = lock.Owner(os.getpid(), "test", "test")
+            marker = Path(directory) / "executed"
+            children = []
+            original = lock.subprocess.Popen
+
+            def capture(*args, **kwargs):
+                proc = original(*args, **kwargs)
+                children.append(proc)
+                wait = proc.wait
+                proc.wait = lambda timeout=None: wait(
+                    timeout=1 if timeout is None else timeout
+                )
+                return proc
+
+            try:
+                with (
+                    mock.patch.object(lock.subprocess, "Popen", side_effect=capture),
+                    mock.patch.object(
+                        lock, "write_json", side_effect=OSError("record failed")
+                    ),
+                    mock.patch.object(lock, "terminate_group", return_value=False),
+                ):
+                    with self.assertRaisesRegex(OSError, "record failed"):
+                        lock.start_run(
+                            res, owner,
+                            [sys.executable, "-c",
+                             f"import pathlib; pathlib.Path({str(marker)!r}).touch()"],
+                            0,
+                        )
+                self.assertFalse(marker.exists())
+            finally:
+                for proc in children:
+                    proc.wait(timeout=3)
 
 
 def load_lock_module() -> ModuleType:
@@ -90,7 +618,12 @@ def load_lock_module() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     loader.exec_module(module)
+    if module.state_dir() == (Path.home() / ".local/state/agent-locks").resolve():
+        raise RuntimeError("agent-lock tests refuse the live home state directory")
     return module
+
+
+load_lock_module()
 
 
 class AgentLockConfigTest(unittest.TestCase):
@@ -300,6 +833,263 @@ class AgentLockRecoveryTest(unittest.TestCase):
                     lock.reap_dead_runners(res)
             terminate.assert_called_once()
             self.assertFalse(dead.exists())
+
+    def test_failed_cleanup_blocks_claim_even_without_a_runner_lock(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            path = self._run_record(lock, res, "")
+            with (
+                mock.patch.object(lock, "is_our_group", return_value=True),
+                mock.patch.object(lock, "terminate_group", return_value=False),
+                mock.patch.object(lock, "CLAIM_TIMEOUT_S", 0),
+            ):
+                with self.assertRaises(lock.BusyError):
+                    lock.claim(res)
+            self.assertTrue(path.exists())
+
+    def test_dead_runner_cleanup_failure_keeps_record(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            path = self._run_record(lock, res, "")
+            with (
+                mock.patch.object(lock, "is_our_group", return_value=True),
+                mock.patch.object(lock, "terminate_group", return_value=False),
+            ):
+                lock.reap_dead_runners(res)
+            self.assertTrue(path.exists())
+
+    def test_failed_cleanup_in_another_slot_blocks_group_admission(self) -> None:
+        for index in (None, 4):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
+                lock = load_lock_module()
+                state = Path(directory)
+                (state / "res.limit").write_text("2")
+                group = lock.load_group(state, "res")
+                orphan = lock.Resource("res", state, index)
+                orphan.lock.touch()
+                orphan.runs.mkdir()
+                path = self._run_record(lock, orphan, "")
+                owner = lock.Owner(
+                    os.getpid(), lock.start_time_live(os.getpid()), "test"
+                )
+                waiter, ticket = lock.register_waiter(group, owner, 0)
+                taken = None
+                try:
+                    with (
+                        mock.patch.object(lock, "is_our_group", return_value=True),
+                        mock.patch.object(
+                            lock, "terminate_group", return_value=False
+                        ),
+                    ):
+                        taken = lock.take_head_slot(group, waiter)
+                    self.assertIsNone(taken)
+                    self.assertTrue(path.exists())
+                finally:
+                    if taken is not None:
+                        os.close(taken[1])
+
+    def test_unrecorded_old_lease_runner_blocks_group_admission(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "res.limit").write_text("2")
+            group = lock.load_group(state, "res")
+            owner = lock.Owner(
+                os.getpid(), lock.start_time_live(os.getpid()), "test"
+            )
+            waiter, ticket = lock.register_waiter(group, owner, 0)
+            barrier = os.open(
+                lock.Resource("res", state).runs_lock,
+                os.O_RDWR | os.O_CREAT, 0o644,
+            )
+            taken = None
+            try:
+                fcntl.flock(barrier, fcntl.LOCK_SH)
+                taken = lock.take_head_slot(group, waiter)
+                self.assertIsNone(taken)
+                os.close(barrier)
+                barrier = None
+                taken = lock.take_head_slot(group, waiter)
+                self.assertIsNotNone(taken)
+            finally:
+                if barrier is not None:
+                    os.close(barrier)
+                if taken is not None:
+                    os.close(taken[1])
+
+    def test_failed_cleanup_prevents_a_new_lease_command(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            owner = lock.Owner(os.getpid(), "test", "test")
+            args = argparse.Namespace(command=["true"], timeout=0)
+            with (
+                mock.patch.object(lock, "lease_of", return_value=object()),
+                mock.patch.object(lock, "reap_dead_runners", return_value=False),
+                mock.patch.object(lock, "run_command") as run,
+            ):
+                with self.assertRaises(lock.BusyError):
+                    lock.run_under_lease(res, owner, args)
+                run.assert_not_called()
+
+    def test_reaping_rechecks_runner_identity_before_sigkill(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            self._run_record(lock, res, "old")
+            with (
+                mock.patch.object(lock, "process_info", return_value=("old", "S")),
+                mock.patch.object(lock, "start_time_live", return_value="new"),
+                mock.patch.object(lock, "is_our_group", return_value=False),
+                mock.patch.object(lock.os, "kill") as kill,
+            ):
+                lock.reap_orphans(res)
+                kill.assert_not_called()
+
+    def test_reaping_rechecks_group_identity_before_escalation(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            run = lock.RunRecord(
+                123, "old", "owner", "old owner", "old command", 456,
+                "Mon Nov 23 12:00:00 2026", None,
+            )
+            lock.write_json(res.runs / "123.json", lock.asdict(run))
+            old_rows = [(456, 456, run.cmd_started, "old")]
+            new_rows = [(456, 456, "Mon Nov 23 12:01:00 2026", "new")]
+            with (
+                mock.patch.object(
+                    lock, "ps_rows", side_effect=[old_rows, old_rows, new_rows]
+                ),
+                mock.patch.object(lock.os, "killpg") as killpg,
+                mock.patch.object(lock, "is_same_process_live", return_value=False),
+                mock.patch.object(
+                    lock.time, "monotonic", side_effect=[0, 10, 10, 20]
+                ),
+            ):
+                lock.reap_orphans(res)
+                self.assertNotIn(mock.call(456, signal.SIGKILL), killpg.call_args_list)
+
+    def test_runner_never_probes_or_signals_a_reused_group(self) -> None:
+        for mode in ("probe", "deadline", "forward", "cleanup"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                lock = load_lock_module()
+                res = lock.Resource("res", Path(directory))
+                res.runs.mkdir()
+                run = lock.RunRecord(
+                    123, "runner", "owner", "test", "command", 456,
+                    "Mon Nov 23 12:00:00 2026", time.time() - 1,
+                )
+                path = res.runs / "123.json"
+                lock.write_json(path, lock.asdict(run))
+                proc = mock.Mock(pid=456)
+                reused = mode != "deadline"
+                handlers = {}
+                foreign_signals = []
+
+                def rows(*args, **kwargs):
+                    started = (
+                        "Mon Nov 23 12:01:00 2026" if reused else run.cmd_started
+                    )
+                    return [(456, 456, started, "command")]
+
+                def send(pgid, signum):
+                    if reused:
+                        foreign_signals.append(signum)
+
+                def sleep(seconds):
+                    nonlocal reused
+                    reused = True
+
+                def wait(timeout=None):
+                    proc.returncode = 0
+                    if mode == "forward":
+                        handlers[signal.SIGTERM](signal.SIGTERM, None)
+                    if mode in ("forward", "cleanup"):
+                        raise RuntimeError("injected stop")
+                    return 0
+
+                proc.wait.side_effect = wait
+                with (
+                    mock.patch.object(lock, "start_run", return_value=(proc, path)),
+                    mock.patch.object(lock, "ps_rows", side_effect=rows),
+                    mock.patch.object(lock.os, "killpg", side_effect=send),
+                    mock.patch.object(
+                        lock.signal, "signal",
+                        side_effect=lambda signum, handler: handlers.update(
+                            {signum: handler}
+                        ),
+                    ),
+                    mock.patch.object(lock.time, "sleep", side_effect=sleep),
+                    mock.patch.object(lock, "KILL_GRACE_S", 0),
+                ):
+                    if mode in ("forward", "cleanup"):
+                        with self.assertRaisesRegex(RuntimeError, "injected stop"):
+                            lock.run_command(
+                                res, lock.Owner(123, "runner", "test"), ["true"], 1,
+                                False,
+                            )
+                    else:
+                        code = lock.run_command(
+                            res, lock.Owner(123, "runner", "test"), ["true"], 1,
+                            False,
+                        )
+                        self.assertEqual(code, 0 if mode == "probe" else 124)
+                self.assertEqual(foreign_signals, [])
+
+    def test_reused_waiter_pid_does_not_block_the_queue(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            group = lock.ResourceGroup("res", Path(directory), 1)
+            group.queue.mkdir()
+            stale = lock.Waiter(1, 10, 123, "old", "stale")
+            current = lock.Waiter(2, 0, os.getpid(), "current", "current")
+            for waiter in (stale, current):
+                lock.write_json(lock.waiter_path(group, waiter), lock.asdict(waiter))
+            with (
+                mock.patch.object(
+                    lock, "process_info",
+                    side_effect=lambda pid: ("old" if pid == 123 else "current", "S"),
+                ),
+                mock.patch.object(
+                    lock, "process_info_live",
+                    side_effect=lambda pid: ("new" if pid == 123 else "current", "S"),
+                ),
+                mock.patch.object(
+                    lock, "start_time_live",
+                    side_effect=lambda pid: "new" if pid == 123 else "current",
+                ),
+            ):
+                taken = lock.take_head_slot(group, current)
+            try:
+                self.assertIsNotNone(taken)
+                self.assertFalse(lock.waiter_path(group, stale).exists())
+            finally:
+                if taken is not None:
+                    os.close(taken[1])
+
+    def test_cached_zombie_does_not_prune_a_reused_live_waiter(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            group = lock.ResourceGroup("res", Path(directory), 1)
+            group.queue.mkdir()
+            waiter = lock.Waiter(1, 0, os.getpid(), "current", "current")
+            path = lock.waiter_path(group, waiter)
+            lock.write_json(path, lock.asdict(waiter))
+            with (
+                mock.patch.object(lock, "process_info", return_value=("old", "Z")),
+                mock.patch.object(
+                    lock, "process_info_live", return_value=("current", "S")
+                ),
+            ):
+                self.assertEqual(lock.live_waiters(group), [waiter])
+            self.assertTrue(path.exists())
 
     def test_acquire_slot_notices_a_lease_created_while_waiting(
         self: AgentLockRecoveryTest,
@@ -515,14 +1305,324 @@ class AgentLockRecoveryTest(unittest.TestCase):
                 os.close(fd)
 
 
+class AgentLockCompatibilityTest(unittest.TestCase):
+    """Exercise records written with the pre-upgrade field layout."""
+
+    def test_old_running_lease_and_run_records_remain_authoritative(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            res = lock.Resource("res", state)
+            pid = os.getpid()
+            started = lock.start_time_live(pid)
+            owner = lock.Owner(pid, started, "old owner")
+            fd = lock.try_lock(res.lock)
+            try:
+                res.record.write_text(json.dumps({
+                    "pid": pid, "started": started, "mode": "lease",
+                    "owner_key": owner.key, "owner_pid": pid,
+                    "owner_label": "old owner", "purpose": "fixture", "since": 1,
+                }))
+                res.runs.mkdir()
+                path = res.runs / f"{pid}.json"
+                path.write_text(json.dumps({
+                    "runner_pid": pid, "runner_started": started,
+                    "owner_key": owner.key, "owner_label": "old owner",
+                    "command": "old command", "cmd_pid": pid,
+                    "cmd_started": started, "deadline": time.time() + 30,
+                }))
+                self.assertEqual(
+                    lock.find_lease(lock.ResourceGroup("res", state, 1), owner), res
+                )
+                self.assertEqual(len(lock.live_runs(res, owner)), 1)
+                with mock.patch.object(lock, "terminate_group") as terminate:
+                    self.assertTrue(lock.reap_dead_runners(res))
+                    terminate.assert_not_called()
+                self.assertTrue(path.exists())
+                self.assertEqual(lock.extend_slot(res, owner, 5), 1)
+                self.assertEqual(len(lock.live_runs(res, owner)), 1)
+            finally:
+                os.close(fd)
+
+    def test_old_waiter_fixture_keeps_priority_and_blocks_a_new_caller(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            group = lock.ResourceGroup("res", Path(directory), 1)
+            group.queue.mkdir()
+            pid = os.getpid()
+            started = lock.start_time_live(pid)
+            fixture = {
+                "sequence": 1, "priority": 10, "pid": pid,
+                "started": started, "owner_label": "old waiter",
+            }
+            (group.queue / f"{1:020d}-{pid}.json").write_text(json.dumps(fixture))
+            current = lock.Waiter(2, 0, pid, started, "new waiter")
+            lock.write_json(lock.waiter_path(group, current), lock.asdict(current))
+            self.assertIsNone(lock.take_head_slot(group, current))
+            self.assertEqual(lock.live_waiters(group)[0].owner_label, "old waiter")
+
+    def test_reused_group_leader_is_not_signaled(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            res = lock.Resource("res", Path(directory))
+            res.runs.mkdir()
+            run = lock.RunRecord(
+                123, "old", "owner", "old owner", "old command", 456,
+                "Mon Nov 23 12:00:00 2026", None,
+            )
+            path = res.runs / "123.json"
+            lock.write_json(path, lock.asdict(run))
+            with (
+                mock.patch.object(
+                    lock, "ps_rows",
+                    return_value=[(456, 456, "Mon Nov 23 12:01:00 2026", "new")],
+                ),
+                mock.patch.object(lock, "is_same_process_live", return_value=False),
+                mock.patch.object(lock, "terminate_group") as terminate,
+            ):
+                lock.reap_orphans(res)
+                terminate.assert_not_called()
+            self.assertFalse(path.exists())
+
+
 class AgentLockSemaphoreTest(unittest.TestCase):
     """Exercise the lock through its command line with a private state dir."""
 
     LOCK_PATH = Path(__file__).with_name("agent-lock")
     POLL_S = 0.05
-    START_TIMEOUT_S = 6
+    # Upper bound only: a loaded Mac with on-access scanning took 4-7.5 s to start a run
+    START_TIMEOUT_S = 20
     QUIET_S = 1
     CHILD_SLEEP_S = 8
+
+    def test_direct_child_exit_keeps_descendants_recorded_and_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            descendant = state / "descendant"
+            release = state / "exit"
+            second_marker = state / "second"
+            child_code = (
+                "import pathlib,time; "
+                f"marker = pathlib.Path({str(descendant)!r}); marker.touch(); "
+                f"release = pathlib.Path({str(release)!r})\n"
+                "while not release.exists(): time.sleep(.01)\n"
+            )
+            code = (
+                "import subprocess,sys; "
+                f"subprocess.Popen([sys.executable, '-c', {child_code!r}])"
+            )
+            first = self._start_code(state, "res", code)
+            second = None
+            try:
+                self.assertTrue(
+                    self._wait_for(descendant.exists, self.START_TIMEOUT_S)
+                )
+                record = state / "res.runs" / f"{first.pid}.json"
+                lock = load_lock_module()
+                run = lock.run_records(lock.Resource("res", state))[0][1]
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: not lock.start_time_live(run.cmd_pid),
+                        self.START_TIMEOUT_S,
+                    ),
+                    "the direct child must exit before checking exclusion",
+                )
+                self.assertIsNone(first.poll())
+                self.assertTrue(record.exists())
+                second = self._start(state, "res", second_marker, sleep_s=.1)
+                self.assertFalse(
+                    self._wait_for(second_marker.exists, self.QUIET_S)
+                )
+                release.touch()
+                self.assertEqual(first.wait(timeout=self.START_TIMEOUT_S), 0)
+                self.assertTrue(
+                    self._wait_for(second_marker.exists, self.START_TIMEOUT_S)
+                )
+                self.assertFalse(record.exists())
+            finally:
+                release.touch()
+                self._stop([p for p in (first, second) if p is not None])
+
+    def test_limit_increase_counts_the_legacy_mutex_holder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            first_marker = state / "first"
+            second_marker = state / "second"
+            first = self._start(state, "res", first_marker)
+            second = None
+            try:
+                self.assertTrue(
+                    self._wait_for(first_marker.exists, self.START_TIMEOUT_S)
+                )
+                (state / "res.limit").write_text("2")
+                second = self._start(state, "res", second_marker)
+                self.assertTrue(
+                    self._wait_for(second_marker.exists, self.START_TIMEOUT_S)
+                )
+                blocked = self._cli(
+                    state, "run", "res", "--wait", "0s", "--",
+                    sys.executable, "-c", "pass",
+                )
+                self.assertEqual(blocked.returncode, 75)
+            finally:
+                self._stop([p for p in (first, second) if p is not None])
+
+    def test_limit_change_reaps_orphans_in_legacy_and_out_of_range_slots(self) -> None:
+        for index in (None, 4):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
+                lock = load_lock_module()
+                state = Path(directory)
+                fds = []
+                first = second = None
+                run = None
+                first_marker = state / "first"
+                second_marker = state / "second"
+                try:
+                    if index is not None:
+                        (state / "res.limit").write_text("5")
+                        fds = [
+                            lock.try_lock(lock.Resource("res", state, i).lock)
+                            for i in range(index)
+                        ]
+                    first = self._start(
+                        state, "res", first_marker, sleep_s=30
+                    )
+                    self.assertTrue(
+                        self._wait_for(first_marker.exists, self.START_TIMEOUT_S)
+                    )
+                    orphan = lock.Resource("res", state, index)
+                    run = lock.run_records(orphan)[0][1]
+                    first.kill()
+                    first.wait()
+                    for fd in fds:
+                        os.close(fd)
+                    fds.clear()
+                    self.assertTrue(lock.signal_recorded_group(run, 0))
+                    (state / "res.limit").write_text(
+                        "2" if index is None else "1"
+                    )
+                    code = (
+                        "import agent_lock_test, pathlib; "
+                        "lock = agent_lock_test.load_lock_module(); "
+                        f"run = lock.RunRecord(**{lock.asdict(run)!r}); "
+                        f"pathlib.Path({str(second_marker)!r}).write_text("
+                        "'overlap' if lock.signal_recorded_group(run, 0) else 'safe')"
+                    )
+                    second = self._start_code(state, "res", code)
+                    self.assertTrue(
+                        self._wait_for(second_marker.exists, self.START_TIMEOUT_S)
+                    )
+                    self.assertEqual(second_marker.read_text(), "safe")
+                    self.assertEqual(lock.run_records(orphan), [])
+                finally:
+                    self._stop([p for p in (first, second) if p is not None])
+                    if run is not None:
+                        lock.terminate_group(run.cmd_pid, run)
+                    for fd in fds:
+                        os.close(fd)
+
+    def test_limit_increase_preserves_the_legacy_mutex_lease(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            self.assertEqual(self._cli(state, "acquire", "res").returncode, 0)
+            res = lock.Resource("res", state)
+            original = lock.read_holder(res)
+            try:
+                (state / "res.limit").write_text("2")
+                group = lock.load_group(state, "res")
+                owner = lock.Owner(
+                    original.owner_pid,
+                    original.owner_key.split("@", 1)[1],
+                    original.owner_label,
+                )
+                self.assertEqual(lock.find_lease(group, owner), res)
+                result = self._cli(
+                    state, "run", "res", "--wait", "0s", "--",
+                    sys.executable, "-c", "pass",
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(lock.read_holder(res), original)
+                self.assertEqual(self._cli(state, "release", "res").returncode, 0)
+                self.assertFalse(lock.is_locked(res))
+            finally:
+                lock.stop_holder(original)
+
+    def test_queued_caller_rereads_a_lowered_limit(self) -> None:
+        lock = load_lock_module()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "res.limit").write_text("3")
+            fds = [lock.try_lock(lock.Resource("res", state, i).lock)
+                   for i in range(3)]
+            runner = None
+            marker = state / "entered"
+            try:
+                runner = self._start(state, "res", marker, sleep_s=.1)
+                self.assertTrue(self._wait_for(
+                    lambda: bool(list((state / "res.queue").glob("*.json"))),
+                    self.START_TIMEOUT_S,
+                ))
+                (state / "res.limit").write_text("2")
+                os.close(fds.pop())
+                self.assertFalse(self._wait_for(marker.exists, self.QUIET_S))
+                os.close(fds.pop())
+                self.assertTrue(self._wait_for(marker.exists, self.START_TIMEOUT_S))
+            finally:
+                if runner is not None:
+                    self._stop([runner])
+                for fd in fds:
+                    os.close(fd)
+
+    def test_runner_death_before_publication_never_executes_command(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            child = state / "child"
+            marker = state / "executed"
+            code = (
+                "import agent_lock_test, os, pathlib, time; "
+                "lock = agent_lock_test.load_lock_module(); "
+                f"state = pathlib.Path({str(state)!r}); "
+                "\n"
+                "def blocked(path, data):\n"
+                "    (state / 'child').write_text(str(data['cmd_pid']))\n"
+                "    time.sleep(30)\n"
+                "lock.write_json = blocked\n"
+                "lock.start_run(lock.Resource('res', state), "
+                "lock.Owner(os.getpid(), 'test', 'test'), "
+                f"[{sys.executable!r}, '-c', "
+                f"\"import pathlib; pathlib.Path({str(marker)!r}).touch()\"], 0)\n"
+            )
+            runner = subprocess.Popen(
+                [sys.executable, "-c", code], cwd=self.LOCK_PATH.parent
+            )
+            child_pid = None
+            try:
+                self.assertTrue(
+                    self._wait_for(child.exists, self.START_TIMEOUT_S)
+                )
+                child_pid = int(child.read_text())
+                runner.kill()
+                runner.wait()
+                lock = load_lock_module()
+
+                def child_gone():
+                    rows = subprocess.run(
+                        ["ps", "-p", str(child_pid), "-o", "stat="],
+                        capture_output=True, text=True,
+                    ).stdout.strip()
+                    return not rows or rows.startswith("Z")
+
+                self.assertTrue(
+                    self._wait_for(child_gone, self.START_TIMEOUT_S)
+                )
+                self.assertFalse(marker.exists())
+                self.assertEqual(lock.run_records(lock.Resource("res", state)), [])
+            finally:
+                self._stop([runner])
+                if child_pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child_pid, signal.SIGKILL)
 
     def _wait_for(self: AgentLockSemaphoreTest, predicate, timeout_s: float) -> bool:
         deadline = time.monotonic() + timeout_s
@@ -814,6 +1914,13 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                         lambda: first_marker.exists(), self.START_TIMEOUT_S
                     )
                 )
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: (state / "res.runs" / f"{first.pid}.json").exists(),
+                        self.START_TIMEOUT_S,
+                    ),
+                    "the run record must precede the command",
+                )
                 child_pid = int(pid_path.read_text())
                 first.kill()
                 first.wait()
@@ -1061,6 +2168,57 @@ class AgentLockSemaphoreTest(unittest.TestCase):
             result = self._cli(state, "break", "res", "--slot", "0")
             self.assertEqual(result.returncode, 2)
             self.assertFalse((state / "res.0.lock").exists())
+
+
+class HoldLogTest(unittest.TestCase):
+    """Every run leaves one hold record that the report summarizes."""
+
+    LOCK_PATH = Path(__file__).with_name("agent-lock")
+
+    def _cli(self, state: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(self.LOCK_PATH), *arguments],
+            env={**os.environ, "AGENT_LOCK_DIR": state},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_run_records_hold_and_report_summarizes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            self._cli(state, "run", "gate", "--purpose", "unit tests", "--",
+                      sys.executable, "-c", "raise SystemExit(3)")
+
+            holds = [
+                json.loads(line)
+                for line in (Path(state) / "holds.jsonl").read_text().splitlines()
+            ]
+            report = self._cli(state, "report", "gate").stdout
+
+        self.assertEqual(len(holds), 1)
+        hold = holds[0]
+        self.assertEqual((hold["resource"], hold["label"], hold["exit"]),
+                         ("gate", "unit tests", 3))
+        self.assertLessEqual(hold["enqueued"], hold["acquired"])
+        self.assertLessEqual(hold["acquired"], hold["released"])
+        self.assertIn("gate", report)
+        self.assertIn("1 runs (0 gave up waiting)", report)
+        self.assertIn("'unit tests'", report)
+
+    def test_summary_counts_a_run_that_never_started(self) -> None:
+        lock = load_lock_module()
+        holds = [
+            {"resource": "gate", "holder": "a", "label": "x", "enqueued": 0.0,
+             "acquired": None, "released": 40.0},
+            {"resource": "gate", "holder": "a", "label": "long", "enqueued": 0.0,
+             "acquired": 10.0, "released": 70.0},
+        ]
+
+        [row] = lock.summarize_holds(holds)
+
+        self.assertEqual((row["runs"], row["busy"]), (2, 1))
+        self.assertEqual((row["wait_s"], row["held_s"]), (50.0, 60.0))
+        self.assertEqual(row["longest"], "long")
 
 
 if __name__ == "__main__":

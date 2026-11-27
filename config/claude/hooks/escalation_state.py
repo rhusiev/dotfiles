@@ -21,13 +21,17 @@ READER_TYPES = frozenset({"bulk-reader", "careful-reader", "deep-reader"})
 STATE_MAX_AGE_S = 30 * 86400
 EDIT_MAX_DENIALS = 2
 
-_HEADER = re.compile(r"^\W*ESCALATE\W*:?\s*(?P<rest>.*)$", re.IGNORECASE)
+_HEADER = re.compile(
+    r"^[\W\d_]*ESCALATE\b[*_#\s]*:?[*_\s]*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
 _ENTRY = re.compile(
-    r"^\s*[-*\d.)]*\s*`?(?P<path>[^\s`:]+):"
+    r"^\s*[-*\d.)]*\s*`?(?P<path>[^\s`:\[\]]*[./][^\s`:\[\]]*):"
     r"(?P<ranges>\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)`?"
     r"\s*[-:]*\s*(?P<reason>.*)$",
 )
 _NONE = re.compile(r"^\W*none\b", re.IGNORECASE)
+_ABSOLUTE = re.compile(r"(?<![\w.])(/[^\s`:,;()\[\]]+)")
 
 
 def parse_block(message: str) -> list[dict] | None:
@@ -40,9 +44,14 @@ def parse_block(message: str) -> list[dict] | None:
     lines = message.splitlines()
     for index in range(len(lines) - 1, -1, -1):
         header = _HEADER.match(lines[index])
-        if header:
+        if header and _is_block_start(header.group("rest")):
             return _entries(header.group("rest"), lines[index + 1 :])
     return None
+
+
+def _is_block_start(rest: str) -> bool:
+    """Whether the text after ESCALATE opens a block, not a prose sentence."""
+    return not rest.strip() or bool(_NONE.match(rest) or _ENTRY.match(rest))
 
 
 def _entries(rest: str, following: list[str]) -> list[dict]:
@@ -68,12 +77,24 @@ def _entries(rest: str, following: list[str]) -> list[dict]:
     return entries
 
 
-def resolve(path: str, cwd: str) -> str:
-    """Absolute form of a path as the tools would see it."""
+def resolve(path: str, cwd: str, mentioned: str = "") -> str:
+    """Absolute form of a path as the tools would see it.
+
+    A relative path that does not exist under cwd is matched against the
+    absolute paths named in ``mentioned`` (the reader's message), because
+    readers often shorten a path they quoted in full elsewhere
+    """
     candidate = Path(path).expanduser()
-    if not candidate.is_absolute():
-        candidate = Path(cwd or ".") / candidate
-    return str(candidate.resolve())
+    if candidate.is_absolute():
+        return str(candidate.resolve())
+    joined = Path(cwd or ".") / candidate
+    if not joined.exists():
+        suffix = "/" + str(candidate).removeprefix("./")
+        known = {match.rstrip(".") for match in _ABSOLUTE.findall(mentioned)}
+        matches = {absolute for absolute in known if absolute.endswith(suffix)}
+        if len(matches) == 1:
+            return str(Path(matches.pop()).resolve())
+    return str(joined.resolve())
 
 
 def state_path(session_id: str) -> Path:

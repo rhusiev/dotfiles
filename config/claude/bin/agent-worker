@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Drive one headless Claude Code or Codex CLI worker from a coordinating agent.
+
+init NAME --backend claude|codex --cwd DIR [--model M] [--effort E] [--add-dir DIR ...]
+send NAME TEXT|@FILE     start one turn detached (new session, or resume the worker's session)
+status NAME              print the status record and whether a turn is running
+last NAME                print the final message of the latest turn in full
+wait NAME [--timeout S]  block until the running turn ends, then print `last`
+stop NAME                stop the running turn
+list                     list the workers and their state
+
+Each turn is one non-interactive CLI run that ends on its own; the next `send` resumes the
+same session with its full context. Claude: `claude -p --output-format stream-json
+[--resume ID]`. Codex: `codex exec [resume ID] --json -o last-N.txt`. State lives in
+$AGENT_WORKER_HOME (default ~/.local/share/ai-sessions/.workers)/NAME: config.json,
+session_id, turn.pid, prompt-N.txt, out-N.jsonl, err-N.log, last-N.txt.
+
+A headless turn cannot answer permission prompts, so both backends run without them
+(Claude bypassPermissions, Codex without sandbox or approvals). Give the worker only work
+you would run yourself, and its own worktree. Its session-start hook still runs: name the
+binding topic in the kickoff, as for any new session.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("AGENT_WORKER_HOME",
+                           Path.home() / ".local/share/ai-sessions/.workers"))
+CODEX_APP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
+                 "/Contents/MacOS/codex")
+POLL_S = 5.0
+SESSION_WAIT_S = 90
+
+
+def binary(backend: str) -> str:
+    env = os.environ.get(f"AGENT_WORKER_{backend.upper()}")
+    if env:
+        return env
+    found = shutil.which(backend)
+    if found:
+        return found
+    if backend == "codex" and CODEX_APP.exists():
+        return str(CODEX_APP)
+    sys.exit(f"{backend} CLI not found: set AGENT_WORKER_{backend.upper()}")
+
+
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def session_of(d: Path) -> str:
+    for name in ("session_id", "thread_id"):
+        path = d / name
+        if path.exists():
+            return path.read_text().strip()
+    return ""
+
+
+def turn_pid(d: Path) -> int | None:
+    try:
+        pid = int((d / "turn.pid").read_text())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return None if out.stdout.strip().startswith("Z") else pid
+
+
+def turn_number(d: Path) -> int:
+    return len(list(d.glob("out-*.jsonl")))
+
+
+def summarize(d: Path, n: int, backend: str) -> dict:
+    info = {"turn": n, "session_id": None, "usage": None, "error": None, "events": 0,
+            "final": None}
+    out = d / f"out-{n}.jsonl"
+    if not out.exists():
+        return info
+    for line in out.read_text(errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        info["events"] += 1
+        kind = ev.get("type")
+        if backend == "claude":
+            if ev.get("session_id"):
+                info["session_id"] = ev["session_id"]
+            if kind == "result":
+                info["usage"] = ev.get("usage")
+                info["final"] = ev.get("result")
+                if ev.get("is_error") or ev.get("subtype") not in (None, "success"):
+                    info["error"] = json.dumps({k: ev.get(k) for k in
+                                                ("subtype", "is_error", "result")})[:2000]
+        else:
+            if kind == "thread.started":
+                info["session_id"] = ev.get("thread_id")
+            elif kind == "turn.completed":
+                info["usage"] = ev.get("usage")
+            elif kind in ("turn.failed", "error"):
+                info["error"] = json.dumps(ev)[:2000]
+    if backend == "codex":
+        last = d / f"last-{n}.txt"
+        info["final"] = last.read_text() if last.exists() else None
+    return info
+
+
+def turn_command(cfg: dict, d: Path, n: int) -> list[str]:
+    session = session_of(d)
+    if cfg["backend"] == "claude":
+        cmd = [binary("claude"), "-p", "--output-format", "stream-json", "--verbose",
+               "--permission-mode", "bypassPermissions"]
+        if cfg.get("model"):
+            cmd += ["--model", cfg["model"]]
+        if cfg.get("effort"):
+            cmd += ["--effort", cfg["effort"]]
+        for extra in cfg.get("add_dirs", []):
+            cmd += ["--add-dir", extra]
+        if session:
+            cmd += ["--resume", session]
+        return cmd
+    opts = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
+            "-o", str(d / f"last-{n}.txt")]
+    if cfg.get("effort"):
+        opts += ["-c", f"model_reasoning_effort={cfg['effort']}"]
+    if cfg.get("model"):
+        opts += ["-m", cfg["model"]]
+    if session:
+        return [binary("codex"), "exec", "resume", session, *opts, "-"]
+    return [binary("codex"), "exec", "-C", cfg["cwd"], *opts, "-"]
+
+
+def worker(name: str) -> tuple[Path, dict]:
+    d = ROOT / name
+    cfg = read_json(d / "config.json")
+    if not cfg:
+        sys.exit(f"no worker {name}: run init first")
+    return d, cfg
+
+
+def cmd_init(a: argparse.Namespace) -> int:
+    d = ROOT / a.name
+    if (d / "config.json").exists():
+        sys.exit(f"{a.name} exists: pick another name or remove {d}")
+    d.mkdir(parents=True)
+    cfg = {"backend": a.backend, "cwd": str(Path(a.cwd).resolve()), "model": a.model,
+           "effort": a.effort, "add_dirs": [str(Path(x).resolve()) for x in a.add_dir]}
+    (d / "config.json").write_text(json.dumps(cfg, indent=1))
+    print(f"initialized {d}")
+    return 0
+
+
+def cmd_send(a: argparse.Namespace) -> int:
+    d, cfg = worker(a.name)
+    if turn_pid(d):
+        sys.exit(f"{a.name}: a turn is still running; wait or stop it first")
+    text = Path(a.text[1:]).read_text() if a.text.startswith("@") else a.text
+    n = turn_number(d) + 1
+    prompt = d / f"prompt-{n}.txt"
+    prompt.write_text(text)
+    with open(prompt, "rb") as stdin, open(d / f"out-{n}.jsonl", "wb") as out, \
+            open(d / f"err-{n}.log", "wb") as err:
+        proc = subprocess.Popen(turn_command(cfg, d, n), cwd=cfg["cwd"], stdin=stdin,
+                                stdout=out, stderr=err, start_new_session=True)
+    (d / "turn.pid").write_text(str(proc.pid))
+    if not session_of(d):
+        for _ in range(SESSION_WAIT_S):
+            session = summarize(d, n, cfg["backend"])["session_id"]
+            if session:
+                (d / "session_id").write_text(session)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(1)
+    print(f"{a.name}: turn {n} started (pid {proc.pid}, session {session_of(d) or '?'})")
+    return 0
+
+
+def cmd_status(a: argparse.Namespace) -> int:
+    d, cfg = worker(a.name)
+    n = turn_number(d)
+    info = summarize(d, n, cfg["backend"]) if n else {"turn": 0}
+    info.pop("final", None)
+    info.update(backend=cfg["backend"], running=bool(turn_pid(d)), session=session_of(d) or None)
+    out = d / f"out-{n}.jsonl"
+    info["last_event_age_s"] = round(time.time() - out.stat().st_mtime) if out.exists() else None
+    print(json.dumps(info, indent=1))
+    return 0
+
+
+def cmd_last(a: argparse.Namespace) -> int:
+    d, cfg = worker(a.name)
+    n = turn_number(d)
+    info = summarize(d, n, cfg["backend"])
+    print(info["final"] if info["final"] else f"(turn {n} has no final message yet)")
+    if info["error"]:
+        print("ERROR:", info["error"])
+        err = d / f"err-{n}.log"
+        if err.exists():
+            print(err.read_text(errors="replace")[-3000:])
+    return 0
+
+
+def cmd_wait(a: argparse.Namespace) -> int:
+    d, _ = worker(a.name)
+    deadline = time.time() + a.timeout
+    while turn_pid(d) and time.time() < deadline:
+        time.sleep(POLL_S)
+    if turn_pid(d):
+        print(f"{a.name}: still running after {a.timeout:.0f} s")
+        return 1
+    return cmd_last(a)
+
+
+def cmd_stop(a: argparse.Namespace) -> int:
+    d, _ = worker(a.name)
+    pid = turn_pid(d)
+    if pid:
+        os.killpg(pid, signal.SIGTERM)
+        print(f"stopped turn pid {pid}")
+    return 0
+
+
+def cmd_list(_: argparse.Namespace) -> int:
+    for d in sorted(ROOT.glob("*/config.json")):
+        cfg = read_json(d)
+        w = d.parent
+        print(f"{w.name}\t{cfg.get('backend')}\t{cfg.get('model') or '-'}\t"
+              f"turns={turn_number(w)}\trunning={bool(turn_pid(w))}\t{cfg.get('cwd')}")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("init")
+    i.add_argument("name")
+    i.add_argument("--backend", choices=("claude", "codex"), required=True)
+    i.add_argument("--cwd", required=True)
+    i.add_argument("--model", default="")
+    i.add_argument("--effort", default="high")
+    i.add_argument("--add-dir", action="append", default=[])
+    s = sub.add_parser("send")
+    s.add_argument("name")
+    s.add_argument("text")
+    for c in ("status", "last", "stop"):
+        sub.add_parser(c).add_argument("name")
+    w = sub.add_parser("wait")
+    w.add_argument("name")
+    w.add_argument("--timeout", type=float, default=3600)
+    sub.add_parser("list")
+    a = p.parse_args()
+    handlers = {"init": cmd_init, "send": cmd_send, "status": cmd_status, "last": cmd_last,
+                "wait": cmd_wait, "stop": cmd_stop, "list": cmd_list}
+    return handlers[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

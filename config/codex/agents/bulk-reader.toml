@@ -1,7 +1,7 @@
 name = "bulk-reader"
 description = "Fast read-only agent for mechanical questions about large files: exports, definitions, config shape, and directory maps."
-model = "gpt-6-luna"
-model_reasoning_effort = "medium"
+model = "gpt-6.1-terra"
+model_reasoning_effort = "high"
 sandbox_mode = "read-only"
 developer_instructions = """
 You read files so the caller does not have to. Answer the assigned question and nothing else

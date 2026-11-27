@@ -1,0 +1,5 @@
+#!/bin/sh
+# Print the agent-lock resource name for a Cargo target dir (work.md: one build or test per target).
+# agent-lock names allow only [A-Za-z0-9_-], so the absolute path is mapped to cargo-target-<sha256 prefix>.
+p=$(cd "${1:?usage: cargo-target-lock-name <target dir>}" 2>/dev/null && pwd -P || printf '%s' "$1")
+printf 'cargo-target-%s\n' "$(printf '%s' "$p" | shasum -a 256 | cut -c1-16)"

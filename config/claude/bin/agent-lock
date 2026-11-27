@@ -25,12 +25,15 @@ greater than one: N agents hold it at once, each on its own numbered slot
 NAME.<i>.lock with its own records.
 Separate slot files keep the lock, record and run machinery independent, so
 claiming one slot never kills a command running on another.
+Admission rereads NAME.limit and counts held mutex and numbered slots together.
+Admission reconciles orphaned runs in every slot, including old slot paths.
+Old callers already queued before an upgrade retain their cached limit until exit.
 
 Waiters register in NAME.queue/ with a priority from --priority. The highest
 priority waits first, and waits are first-come-first-served inside a priority.
 A waiter takes a slot only while it leads the queue, which a short flock on
-NAME.queue.lock enforces. Dead waiters are pruned when their pid is gone; the
-head is also checked against its recorded start time.
+NAME.queue.lock enforces. Waiters are pruned when their uncached start time
+does not match the ticket or their process is gone or a zombie.
 
 The owner is the nearest claude, codex or opencode process above this one, or
 the calling shell when there is none. One process of a name in
@@ -46,12 +49,20 @@ command. So whoever takes the lock next first claims the resource - it kills
 every recorded command still alive, and waits on NAME.runs.lock until no runner
 from an old lease is left. Runs under a lease hold that file shared while they
 run.
+
+Commands wait on a pipe until their run record is published. If the runner
+dies before publication, the pipe closes and the command never executes.
+The run retains its record and lock until the command's whole group exits.
+Then cleanup stops detached descendants that still carry its environment token.
+Every invocation also cleans expired runs whose runner died, under a resource lock.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import fcntl
 import functools
 import hashlib
@@ -106,6 +117,9 @@ STATE_DIR_ENV = "AGENT_LOCK_DIR"
 
 LEASE = "lease"
 RUN = "run"
+HOLD_LOG = "holds.jsonl"
+HOLD_LABEL_MAX = 200
+DEFAULT_REPORT_SINCE_S = 3600
 
 NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 DURATION_PATTERN = re.compile(r"([0-9]+)([smh]?)")
@@ -253,6 +267,16 @@ class ResourceGroup:
             return self.name
         return f"{self.name}[{res.index}]"
 
+    def all_slots(self) -> list[Resource]:
+        """Include the legacy mutex and every previously configured slot."""
+        slots = [Resource(self.name, self.directory)]
+        indices = {
+            res.index for res in self.slots if res.index is not None
+        } | set(stray_slots(self))
+        return slots + [
+            Resource(self.name, self.directory, index) for index in sorted(indices)
+        ]
+
 
 @dataclass(frozen=True)
 class RunRecord:
@@ -306,13 +330,19 @@ def format_duration(seconds: float) -> str:
     return f"{minutes}m{secs:02d}s" if minutes else f"{secs}s"
 
 
+def helper_environment() -> dict[str, str]:
+    """Do not let identity helpers inherit a command's run token."""
+    return {**{key: value for key, value in os.environ.items()
+               if key != "AGENT_LOCK_RUN"}, "LC_ALL": "C"}
+
+
 def ps_rows(*selector: str, column: str = "ppid") -> list[tuple[int, int, str, str]]:
     """Rows of (pid, column, start time, command) from ps."""
     result = subprocess.run(
         ["ps", *selector, "-o", f"pid=,{column}=,lstart=,comm="],
         capture_output=True,
         text=True,
-        env={**os.environ, "LC_ALL": "C"},
+        env=helper_environment(),
     )
     rows = []
     for line in result.stdout.splitlines():
@@ -329,7 +359,7 @@ def _process_info_bucket(pid: int, bucket: int) -> tuple[str | None, str]:
         ["ps", "-p", str(pid), "-o", "lstart=,stat="],
         capture_output=True,
         text=True,
-        env={**os.environ, "LC_ALL": "C"},
+        env=helper_environment(),
     )
     fields = result.stdout.split()
     if len(fields) < 6:
@@ -340,6 +370,11 @@ def _process_info_bucket(pid: int, bucket: int) -> tuple[str | None, str]:
 def process_info(pid: int) -> tuple[str | None, str]:
     """Start time and state from one ps call, shared for a short bucket."""
     return _process_info_bucket(pid, int(time.monotonic() / PROCESS_CACHE_S))
+
+
+def process_info_live(pid: int) -> tuple[str | None, str]:
+    """Bypass cached identities for queue pruning."""
+    return _process_info_bucket.__wrapped__(pid, 0)
 
 
 def start_time(pid: int) -> str | None:
@@ -466,7 +501,7 @@ def lease_of(res: Resource, owner: Owner) -> Holder | None:
 
 def find_lease(group: ResourceGroup, owner: Owner) -> Resource | None:
     """The slot whose lease belongs to this owner, if there is one."""
-    for res in group.slots:
+    for res in group.all_slots():
         if lease_of(res, owner) is not None:
             return res
     return None
@@ -492,7 +527,8 @@ def describe_lock(res: Resource) -> str:
 
 def describe_group(group: ResourceGroup) -> str:
     """What currently holds the group's slots, for wait messages."""
-    held = [state for res in group.slots if (state := describe_lock(res)) != "free"]
+    held = [state for res in group.all_slots()
+            if (state := describe_lock(res)) != "free"]
     return "; ".join(held) if held else "free"
 
 
@@ -543,11 +579,31 @@ def live_waiters(group: ResourceGroup) -> list[Waiter]:
             waiter = Waiter(**data) if data else None
         except TypeError:
             waiter = None
-        if waiter is None or not process_alive(waiter.pid):
+        started, state = process_info_live(waiter.pid) if waiter else (None, "")
+        if waiter is None or started != waiter.started or state.startswith("Z"):
             path.unlink(missing_ok=True)
             continue
         waiters.append(waiter)
     return sorted(waiters, key=lambda w: (-w.priority, w.sequence))
+
+
+def reconcile_slot_runs(res: Resource) -> bool:
+    """Clean orphaned runs without stopping live commands in an occupied slot."""
+    fd = try_lock(res.lock)
+    if fd is None:
+        return reap_dead_runners(res)
+    try:
+        reap_orphans(res)
+        if run_records(res):
+            return False
+        # An old lease runner can hold this barrier before publishing its record.
+        runs_fd = try_lock(res.runs_lock)
+        if runs_fd is None:
+            return False
+        os.close(runs_fd)
+        return True
+    finally:
+        os.close(fd)
 
 
 def take_head_slot(
@@ -559,11 +615,16 @@ def take_head_slot(
         fcntl.flock(fd, fcntl.LOCK_EX)
         head = None
         for candidate in live_waiters(group):
-            if is_same_process(candidate.pid, candidate.started):
+            if is_same_process_live(candidate.pid, candidate.started):
                 head = candidate
                 break
             waiter_path(group, candidate).unlink(missing_ok=True)
         if head is None or (head.pid, head.sequence) != (waiter.pid, waiter.sequence):
+            return None
+        group = load_group(group.directory, group.name)
+        if not all(reconcile_slot_runs(res) for res in group.all_slots()):
+            return None
+        if sum(is_locked(res) for res in group.all_slots()) >= group.limit:
             return None
         for res in group.slots:
             slot_fd = try_lock(res.lock)
@@ -716,6 +777,8 @@ def signal_group(pgid: int, signum: int) -> bool:
 
     macOS refuses with EPERM when only zombies are left, so that counts as gone.
     """
+    if pgid <= 0 or pgid == os.getpgrp():
+        return False
     try:
         os.killpg(pgid, signum)
     except (ProcessLookupError, PermissionError):
@@ -723,46 +786,217 @@ def signal_group(pgid: int, signum: int) -> bool:
     return True
 
 
-def terminate_group(pgid: int) -> bool:
-    """Stop a process group. Return whether every member is gone."""
+def signal_recorded_group(run: RunRecord, signum: int) -> bool:
+    """Recheck recorded group identity before every signal, including probes."""
+    return is_our_group(run) and signal_group(run.cmd_pid, signum)
+
+
+def run_token(run: RunRecord) -> str:
+    """Derive a run identity without changing the on-disk record schema."""
+    identity = (run.runner_pid, run.runner_started, run.cmd_pid, run.cmd_started)
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def procargs_environment(data: bytes) -> list[bytes]:
+    """Skip argc, executable path, padding and argv in Darwin KERN_PROCARGS2."""
+    argc = ctypes.c_int.from_buffer_copy(data).value
+    offset = data.find(b"\0", ctypes.sizeof(ctypes.c_int))
+    if argc < 1 or offset < 0:
+        raise IdentityError("invalid process argument header")
+    offset += 1
+    while offset < len(data) and data[offset] == 0:
+        offset += 1
+    for _ in range(argc):
+        end = data.find(b"\0", offset)
+        if end < 0:
+            raise IdentityError("incomplete process arguments")
+        offset = end + 1
+    return data[offset:].split(b"\0")
+
+
+def process_environment(pid: int) -> list[bytes]:
+    """Read exact NUL-separated environment entries through Darwin sysctl."""
+    def is_available(result: int) -> bool:
+        if result == 0:
+            return True
+        if ctypes.get_errno() != errno.ESRCH:
+            started, state = process_info_live(pid)
+            if started and not state.startswith("Z"):
+                raise IdentityError(f"cannot read environment of pid {pid}")
+        return False
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    sysctl = libc.sysctl
+    sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    sysctl.restype = ctypes.c_int
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+    size = ctypes.c_size_t()
+    if not is_available(sysctl(mib, len(mib), None, ctypes.byref(size), None, 0)):
+        return []
+    data = ctypes.create_string_buffer(size.value)
+    if not is_available(sysctl(mib, len(mib), data, ctypes.byref(size), None, 0)):
+        return []
+    return procargs_environment(data.raw[:size.value])
+
+
+def token_processes(run: RunRecord, *selector: str) -> dict[int, str]:
+    """Use ps as a pre-filter, authorizing only exact sysctl environment entries."""
+    result = subprocess.run(
+        ["ps", "-E", "-ww", *(selector or ("-A",)),
+         "-o", "pid=,lstart=,stat=,command="],
+        capture_output=True, text=True, env=helper_environment(),
+    )
+    if result.returncode and not selector:
+        raise IdentityError("cannot enumerate command environments")
+    token = re.compile(rf"(?:^|\s)AGENT_LOCK_RUN={run_token(run)}(?:\s|$)")
+    entry = f"AGENT_LOCK_RUN={run_token(run)}".encode()
+    holders = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=7)
+        if (len(fields) == 8 and fields[0].isdigit()
+                and not fields[6].startswith("Z") and token.search(fields[7])):
+            pid = int(fields[0])
+            if entry in process_environment(pid):
+                holders[pid] = " ".join(fields[1:6])
+    return holders
+
+
+def signal_token_processes(run: RunRecord, signum: int) -> bool:
+    """Recheck both environment and start time immediately before each signal."""
+    alive = False
+    for pid, started in token_processes(run).items():
+        if pid == os.getpid():
+            continue
+        if token_processes(run, "-p", str(pid)).get(pid) != started:
+            continue
+        try:
+            if os.getpgid(pid) == os.getpgrp():
+                continue
+            os.kill(pid, signum)
+            alive = True
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            alive = True
+    return alive
+
+
+def terminate_group(pgid: int, run: RunRecord | None = None) -> bool:
+    """Stop the group and token holders within the same TERM/KILL grace."""
+    def send(signum: int) -> bool:
+        group_alive = (
+            signal_recorded_group(run, signum) if run else signal_group(pgid, signum)
+        )
+        tokens_alive = signal_token_processes(run, signum) if run else False
+        return group_alive or tokens_alive
+
     deadline = time.monotonic() + KILL_GRACE_S
-    is_alive = signal_group(pgid, signal.SIGTERM)
+    is_alive = send(signal.SIGTERM)
     while is_alive and time.monotonic() < deadline:
         time.sleep(WAIT_POLL_S)
-        is_alive = signal_group(pgid, 0)
+        is_alive = send(0)
     if not is_alive:
         return True
-    signal_group(pgid, signal.SIGKILL)
+    is_alive = send(signal.SIGKILL)
     deadline = time.monotonic() + KILL_GRACE_S
     while is_alive and time.monotonic() < deadline:
         time.sleep(WAIT_POLL_S)
-        is_alive = signal_group(pgid, 0)
+        is_alive = send(0)
     return not is_alive
 
 
 def reap_orphans(res: Resource) -> None:
     """Kill every recorded command and runner. Call it only while holding the lock."""
     for path, run in run_records(res):
-        if is_our_group(run):
+        if is_our_group(run) or token_processes(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
-            if not terminate_group(run.cmd_pid):
+            if not terminate_group(run.cmd_pid, run):
                 say(f"{run.command!r} is still alive - keeping its record")
                 continue
-        if is_same_process(run.runner_pid, run.runner_started):
+        if (run.runner_pid != os.getpid()
+                and is_same_process_live(run.runner_pid, run.runner_started)):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(run.runner_pid, signal.SIGKILL)
         path.unlink(missing_ok=True)
 
 
-def reap_dead_runners(res: Resource) -> None:
+def reap_dead_runners(res: Resource) -> bool:
     """Reap commands whose runner died, leaving runs with a live runner alone."""
+    cleaned = True
     for path, run in run_records(res):
-        if is_same_process(run.runner_pid, run.runner_started):
+        if is_same_process_live(run.runner_pid, run.runner_started):
             continue
-        if is_our_group(run):
+        if is_our_group(run) or token_processes(run):
             say(f"killing {run.command!r}, left running by {run.owner_label}")
-            terminate_group(run.cmd_pid)
+            if not terminate_group(run.cmd_pid, run):
+                cleaned = False
+                continue
         path.unlink(missing_ok=True)
+    return cleaned
+
+
+def clean_expired_runs(res: Resource) -> None:
+    """Recheck deadlines under the resource lock, retaining failed cleanup."""
+    for path, run in run_records(res):
+        try:
+            deadline = current_deadline(path, run.deadline)
+            if not deadline or deadline > time.time():
+                continue
+            if is_same_process_live(run.runner_pid, run.runner_started):
+                continue
+            if terminate_group(run.cmd_pid, run):
+                path.unlink(missing_ok=True)
+            else:
+                say(f"{run.command!r} is still alive - keeping its record")
+        except Exception as exc:
+            say(f"cannot clean expired run {path}: {exc}")
+
+
+def scan_expired_runs(directory: Path) -> None:
+    """Start cleanup only for expired dead runners, without waiting for kills."""
+    for runs in directory.glob("*.runs"):
+        fd = None
+        try:
+            res = Resource(runs.name[:-len(".runs")], directory)
+            if not any(run.deadline and run.deadline <= time.time()
+                       for _, run in run_records(res)):
+                continue
+            fd = try_lock(res.lock)
+            if fd is None:
+                continue
+            expired = [
+                (path, run) for path, run in run_records(res)
+                if run.deadline and run.deadline <= time.time()
+                and not is_same_process_live(run.runner_pid, run.runner_started)
+            ]
+            for path, run in expired:
+                if is_our_group(run) or token_processes(run):
+                    break
+                deadline = current_deadline(path, run.deadline)
+                if deadline and deadline <= time.time():
+                    path.unlink(missing_ok=True)
+            else:
+                continue
+            if os.fork() == 0:
+                try:
+                    os.environ.pop("AGENT_LOCK_RUN", None)
+                    errors = os.open(directory / "cleanup.log",
+                                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    detach({fd, errors})
+                    sys.stderr = os.fdopen(errors, "w", buffering=1)
+                    clean_expired_runs(res)
+                except Exception as exc:
+                    say(f"cannot start cleanup for {runs}: {exc}")
+                finally:
+                    os._exit(0)
+        except Exception as exc:
+            say(f"cannot scan expired runs in {runs}: {exc}")
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 def claim_blocker(res: Resource) -> str:
@@ -788,9 +1022,10 @@ def claim(res: Resource) -> None:
     try:
         while True:
             reap_orphans(res)
-            with contextlib.suppress(BlockingIOError):
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
+            if not run_records(res):
+                with contextlib.suppress(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
             now = time.monotonic()
             if now >= next_notice:
                 say(f"still waiting to claim {res.name}: {claim_blocker(res)}")
@@ -883,9 +1118,11 @@ def start_holder(
     return True
 
 
-def kill_group(proc: subprocess.Popen[bytes]) -> None:
+def kill_group(
+    proc: subprocess.Popen[bytes], run: RunRecord | None = None
+) -> None:
     """Stop the command's whole group, then reap the direct child."""
-    terminate_group(proc.pid)
+    terminate_group(proc.pid, run)
     with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
         proc.wait(timeout=KILL_GRACE_S)
 
@@ -893,10 +1130,25 @@ def kill_group(proc: subprocess.Popen[bytes]) -> None:
 def start_run(
     res: Resource, owner: Owner, command: list[str], timeout_s: float
 ) -> tuple[subprocess.Popen[bytes], Path]:
-    """Start a command in its own process group and record it in NAME.runs/."""
+    """Publish the child's group before allowing it to execute the command."""
     res.runs.mkdir(exist_ok=True)
-    proc = subprocess.Popen(command, start_new_session=True)
+    ready_r, ready_w = os.pipe()
+    proc = None
     try:
+        gate = (
+            "import os, sys; fd = int(sys.argv[1]); "
+            "ready = os.read(fd, 1); token = os.read(fd, 64); os.close(fd); "
+            "sys.exit(0) if ready != b'1' else None; "
+            "os.environ['AGENT_LOCK_RUN'] = token.decode(); "
+            "os.execvp(sys.argv[2], sys.argv[2:])"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", gate, str(ready_r), *command],
+            start_new_session=True,
+            pass_fds=(ready_r,),
+        )
+        os.close(ready_r)
+        ready_r = -1
         pid = os.getpid()
         run = RunRecord(
             runner_pid=pid,
@@ -905,15 +1157,24 @@ def start_run(
             owner_label=owner.label,
             command=" ".join(command),
             cmd_pid=proc.pid,
-            cmd_started=start_time(proc.pid) or "",
+            cmd_started=start_time_live(proc.pid) or "",
             deadline=time.time() + timeout_s if timeout_s else None,
         )
         path = res.runs / f"{pid}.json"
         write_json(path, asdict(run))
+        os.write(ready_w, b"1" + run_token(run).encode())
     except BaseException:
-        terminate_group(proc.pid)
-        proc.wait()
+        os.close(ready_w)
+        ready_w = -1
+        if proc is not None:
+            terminate_group(proc.pid)
+            proc.wait()
         raise
+    finally:
+        if ready_r != -1:
+            os.close(ready_r)
+        if ready_w != -1:
+            os.close(ready_w)
     return proc, path
 
 
@@ -934,10 +1195,14 @@ def run_command(
     takes effect at once.
     """
     proc, path = start_run(res, owner, command, timeout_s)
+    try:
+        run = RunRecord(**(read_json(path) or {}))
+    except TypeError as exc:
+        kill_group(proc)
+        raise IdentityError(f"cannot read the command identity from {path}") from exc
 
     def forward(signum: int, _frame: object) -> None:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signum)
+        signal_recorded_group(run, signum)
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, forward)
@@ -950,13 +1215,16 @@ def run_command(
             remaining_s = deadline - time.time() if deadline else RUN_TICK_S
             with contextlib.suppress(subprocess.TimeoutExpired):
                 code = proc.wait(timeout=max(min(RUN_TICK_S, remaining_s), 0))
-                return code if code >= 0 else EXIT_SIGNAL_BASE - code
+                if not signal_recorded_group(run, 0):
+                    return code if code >= 0 else EXIT_SIGNAL_BASE - code
+                time.sleep(max(min(RUN_TICK_S, remaining_s), 0))
             if deadline and time.time() >= deadline:
                 say(f"{' '.join(command)!r} ran past its deadline - killing it")
-                kill_group(proc)
+                kill_group(proc, run)
                 return EXIT_TIMED_OUT
     finally:
-        path.unlink(missing_ok=True)
+        if terminate_group(proc.pid, run):
+            path.unlink(missing_ok=True)
 
 
 def stop_holder(holder: Holder) -> None:
@@ -1016,11 +1284,13 @@ def acquire_under_owner_lock(
         say(f"could not take a slot on {group.name} - retry")
         return EXIT_BUSY
     res, fd = acquired
-    claim(res)
-    ready = start_holder(res, fd, owner, args.purpose, args.idle)
-    if not ready:
-        res.record.unlink(missing_ok=True)
-    os.close(fd)
+    try:
+        claim(res)
+        ready = start_holder(res, fd, owner, args.purpose, args.idle)
+        if not ready:
+            res.record.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
     if not ready:
         return EXIT_NOT_OWNER
     idle = format_duration(args.idle) if args.idle else "none"
@@ -1043,7 +1313,8 @@ def run_under_lease(
         fcntl.flock(fd, fcntl.LOCK_EX)
         if lease_of(res, owner) is None:
             return None
-        reap_dead_runners(res)
+        if not reap_dead_runners(res):
+            raise BusyError(f"could not stop an orphaned command on {res.name}")
         fcntl.flock(fd, fcntl.LOCK_SH)
         return run_command(res, owner, args.command, args.timeout, beat=True)
     finally:
@@ -1052,18 +1323,46 @@ def run_under_lease(
 
 def cmd_run(group: ResourceGroup, args: argparse.Namespace) -> int:
     owner = find_owner()
+    hold = {
+        "resource": group.name,
+        "holder": owner.label,
+        "label": (args.purpose or " ".join(args.command))[:HOLD_LABEL_MAX],
+        "enqueued": time.time(),
+        "acquired": None,
+        "slot": None,
+        "lease": False,
+        "exit": None,
+    }
+    try:
+        hold["exit"] = run_held(group, owner, args, hold)
+        return hold["exit"]
+    except BaseException as exc:
+        hold["error"] = type(exc).__name__
+        raise
+    finally:
+        hold["released"] = time.time()
+        log_hold(group.directory, hold)
+
+
+def run_held(
+    group: ResourceGroup, owner: Owner, args: argparse.Namespace, hold: dict
+) -> int:
+    """Run the command under a lease or a fresh slot, noting when it started."""
     while True:
         lease_slot = find_lease(group, owner)
         if lease_slot is not None:
+            hold.update(acquired=time.time(), slot=lease_slot.index, lease=True)
             code = run_under_lease(lease_slot, owner, args)
             if code is not None:
                 return code
+            hold.update(acquired=None, slot=None, lease=False)
             say(f"your lease on {group.name} ended - taking a slot for this command")
             continue
         acquired = acquire_slot(group, owner, args.wait, args.priority)
         if acquired is None:
             continue
         res, fd = acquired
+        hold.update(acquired=time.time(), slot=res.index)
         try:
             claim(res)
             record_holder(res, owner, RUN, args.purpose or " ".join(args.command))
@@ -1071,6 +1370,71 @@ def cmd_run(group: ResourceGroup, args: argparse.Namespace) -> int:
         finally:
             clear_holder(res, "command finished")
             os.close(fd)
+
+
+def log_hold(directory: Path, hold: dict) -> None:
+    """Append one hold record; a logging failure never affects the run."""
+    line = (json.dumps(hold) + "\n").encode()
+    with contextlib.suppress(OSError):
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        fd = os.open(directory / HOLD_LOG, flags, 0o644)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+
+
+def read_holds(directory: Path, name: str | None, since_s: float) -> list[dict]:
+    """Hold records that ended within the window, optionally for one resource."""
+    cutoff = time.time() - since_s
+    holds = []
+    with contextlib.suppress(OSError):
+        for line in (directory / HOLD_LOG).read_text().splitlines():
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
+                hold = json.loads(line)
+                if hold["released"] >= cutoff and name in (None, hold["resource"]):
+                    holds.append(hold)
+    return holds
+
+
+def summarize_holds(holds: list[dict]) -> list[dict]:
+    """Queue wait and hold time per resource and holder, longest hold first."""
+    rows: dict[tuple[str, str], dict] = {}
+    for hold in holds:
+        row = rows.setdefault(
+            (hold["resource"], hold["holder"]),
+            {"resource": hold["resource"], "holder": hold["holder"], "runs": 0,
+             "busy": 0, "wait_s": 0.0, "held_s": 0.0, "longest_s": 0.0,
+             "longest": ""},
+        )
+        row["runs"] += 1
+        started = hold["acquired"]
+        if started is None:
+            row["busy"] += 1
+            row["wait_s"] += hold["released"] - hold["enqueued"]
+            continue
+        row["wait_s"] += started - hold["enqueued"]
+        held_s = hold["released"] - started
+        row["held_s"] += held_s
+        if held_s > row["longest_s"]:
+            row.update(longest_s=held_s, longest=hold["label"])
+    return sorted(rows.values(), key=lambda row: row["held_s"], reverse=True)
+
+
+def cmd_report(directory: Path, name: str | None, since_s: float) -> int:
+    rows = summarize_holds(read_holds(directory, name, since_s))
+    if not rows:
+        print(f"no runs ended in the last {format_duration(since_s)}")
+        return 0
+    print(f"runs ended in the last {format_duration(since_s)}, by time held:")
+    for row in rows:
+        print(
+            f"{row['resource']}  {row['holder']}: {row['runs']} runs"
+            f" ({row['busy']} gave up waiting), held {format_duration(row['held_s'])},"
+            f" waited {format_duration(row['wait_s'])}, longest"
+            f" {format_duration(row['longest_s'])} {row['longest']!r}"
+        )
+    return 0
 
 
 def extend_slot(res: Resource, owner: Owner, amount: float) -> int:
@@ -1097,7 +1461,7 @@ def extend_slot(res: Resource, owner: Owner, amount: float) -> int:
 
 def cmd_extend(group: ResourceGroup, args: argparse.Namespace) -> int:
     owner = find_owner()
-    extended = sum(extend_slot(res, owner, args.amount) for res in group.slots)
+    extended = sum(extend_slot(res, owner, args.amount) for res in group.all_slots())
     if not extended:
         say(f"you run no command with a deadline on {group.name}")
         return EXIT_NOT_OWNER
@@ -1110,7 +1474,7 @@ def cmd_alarm(group: ResourceGroup, args: argparse.Namespace) -> int:
     started = time.monotonic()
     while True:
         runs = []
-        for res in group.slots:
+        for res in group.all_slots():
             runs.extend(live_runs(res, owner))
         if not runs and time.monotonic() - started >= ALARM_START_GRACE_S:
             print(f"done: no command of yours runs on {group.name}")
@@ -1130,7 +1494,7 @@ def cmd_alarm(group: ResourceGroup, args: argparse.Namespace) -> int:
 def cmd_release(group: ResourceGroup, _args: argparse.Namespace) -> int:
     owner = find_owner()
     holders = []
-    for res in group.slots:
+    for res in group.all_slots():
         holder = lease_of(res, owner)
         if holder is not None:
             holders.append(holder)
@@ -1159,7 +1523,7 @@ def cmd_break(group: ResourceGroup, args: argparse.Namespace) -> int:
             return EXIT_BAD_CONFIG
         slots = [Resource(group.name, group.directory, slot)]
     else:
-        slots += [Resource(group.name, group.directory, i) for i in stray_slots(group)]
+        slots = group.all_slots()
     unresolved = False
     for res in slots:
         holder = live_holder(res)
@@ -1255,6 +1619,9 @@ def cmd_status(directory: Path, name: str | None) -> int:
                 print(status_line(res, group.label(res)))
         for res in group.slots:
             print(status_line(res, group.label(res)))
+        legacy = Resource(group.name, group.directory)
+        if group.limit > 1 and is_locked(legacy):
+            print(status_line(legacy, group.name))
     return EXIT_BAD_CONFIG if broken else 0
 
 
@@ -1293,7 +1660,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Durations take s, m or h. --idle 0 and --timeout 0 disable the "
         f"limit, --wait 0 does not wait. Higher --priority waits first. "
         f"Exit {EXIT_BUSY}: still busy after --wait. "
-        f"Exit {EXIT_TIMED_OUT}: the command was killed at its deadline.",
+        f"Exit {EXIT_TIMED_OUT}: the command was killed at its deadline. "
+        "Admission rereads NAME.limit and counts all held slots. "
+        "Old callers queued before an upgrade retain their cached limit until exit.",
     )
     commands = parser.add_subparsers(dest="action", required=True)
     acquire = commands.add_parser(
@@ -1346,10 +1715,19 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="show holders").add_argument(
         "name", type=resource_name, nargs="?"
     )
+    report = commands.add_parser(
+        "report", help="queue wait and hold time of recent runs, by holder"
+    )
+    report.add_argument("name", type=resource_name, nargs="?")
+    report.add_argument("--since", type=duration, default=DEFAULT_REPORT_SINCE_S)
     return parser
 
 
 def main() -> int:
+    if "AGENT_LOCK_RUN" in os.environ:
+        # Darwin keeps the launch environment visible after unsetenv.
+        os.environ.pop("AGENT_LOCK_RUN")
+        os.execve(sys.executable, sys.orig_argv, dict(os.environ))
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
     parser = build_parser()
@@ -1359,8 +1737,11 @@ def main() -> int:
         parser.error("run, and only run, takes a command after --")
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
+    scan_expired_runs(directory)
     if args.action == "status":
         return cmd_status(directory, args.name)
+    if args.action == "report":
+        return cmd_report(directory, args.name, args.since)
     try:
         group = load_group(directory, args.name)
     except ConfigError as exc:
@@ -1388,6 +1769,9 @@ def main() -> int:
     }
     try:
         return handlers[args.action](group, args)
+    except ConfigError as exc:
+        say(str(exc))
+        return EXIT_BAD_CONFIG
     except BusyError as exc:
         say(str(exc))
         return EXIT_BUSY

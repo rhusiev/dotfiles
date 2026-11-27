@@ -1,8 +1,8 @@
 ---
 name: bulk-reader
 description: Cheap reader for mechanical questions about large files - exports, definitions, config shapes, and directory maps. Use careful-reader when the question needs understanding of behavior.
-model: gpt-6-luna
-reasoning-effort: medium
+model: gpt-6.1-terra
+reasoning-effort: high
 tools: ["read", "search"]
 ---
 

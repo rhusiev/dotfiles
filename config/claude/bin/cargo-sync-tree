@@ -1,0 +1,27 @@
+#!/bin/bash
+# Run in a worktree before each cargo command when several worktrees share one
+# CARGO_TARGET_DIR. Cargo judges freshness by source mtimes and artifact names do not
+# depend on the worktree path, so a crate last built from another worktree can look
+# fresh here. Touching every file that differs from the last built tree forces those
+# crates to rebuild. Usage: cargo-sync-tree && cargo build ...
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+target=${CARGO_TARGET_DIR:-$root/target}
+mkdir -p "$target"
+marker="$target/.pt-built-tree"
+cur=$(git rev-parse HEAD)
+last=$(cat "$marker" 2>/dev/null || true)
+if [ -z "$last" ] || ! git cat-file -e "$last^{commit}" 2>/dev/null; then
+  git ls-files -z | xargs -0 touch
+elif [ "$last" != "$cur" ]; then
+  git diff -z --name-only "$last" "$cur" | while IFS= read -r -d '' f; do
+    if [ -e "$f" ]; then touch "$f"; fi
+  done
+fi
+git diff -z --name-only HEAD | while IFS= read -r -d '' f; do
+  if [ -e "$f" ]; then touch "$f"; fi
+done
+echo "$cur" > "$marker"
+echo "cargo-sync-tree: built tree $cur (was ${last:-none})"
