@@ -1,0 +1,88 @@
+#!/bin/sh
+# Add a Flatpak launcher to the split-tunnel list, with the document portal workaround.
+set -eu
+
+if [ "$#" -lt 1 ]; then
+    echo "usage: novpn-split-add-flatpak APP_ID [SHORTCUT]" >&2
+    echo "   APP_ID:   flatpak id, e.g. com.spotify.Client" >&2
+    echo "   SHORTCUT: optional KDE key, e.g. Meta+N" >&2
+    exit 2
+fi
+
+arg=$1
+shortcut=${2:-}
+case $arg in
+    *.desktop) id=$arg ;;
+    *) id=$arg.desktop ;;
+esac
+
+cfgdir=${XDG_CONFIG_HOME:-$HOME/.config}/novpn-split
+sources=$cfgdir/sources
+cfg=$cfgdir/apps.conf
+mkdir -p "$sources"
+[ -f "$cfg" ] || : > "$cfg"
+
+out=$sources/$id
+src=
+if [ -f "$out" ]; then
+    src=$out
+else
+  for d in /var/lib/flatpak/exports/share/applications \
+         "$HOME/.local/share/flatpak/exports/share/applications" \
+         "$HOME/.local/share/applications"; do
+    f=$d/$id
+    [ -f "$f" ] || continue
+    grep -qxF '# novpn-split generated' "$f" && continue
+    src=$f
+    break
+  done
+fi
+[ -n "$src" ] || { echo "no Flatpak desktop file for $id" >&2; exit 1; }
+
+if [ ! -f "$out" ]; then
+    cp "$src" "$out"
+    echo "source: $out"
+else
+    echo "source kept: $out"
+fi
+
+if grep -q 'Exec=.*flatpak run' "$out"; then
+    if ! grep -q 'flatpak run --no-documents-portal' "$out"; then
+        sed -i 's|flatpak run |flatpak run --no-documents-portal |g' "$out"
+        echo "added --no-documents-portal"
+    fi
+else
+    echo "warning: no flatpak run in Exec; check $out" >&2
+fi
+
+if [ -n "$shortcut" ]; then
+    # A new desktop ID gets a fresh, unwrapped shortcut command from KDE.
+    # Editing the existing ID in place keeps the old command cached in Plasma.
+    base=${id%.desktop}
+    link="$HOME/.local/share/applications/$base-novpn.desktop"
+    name=$(sed -n 's/^Name=//p' "$out" | head -1)
+    [ -n "$name" ] || name=$base
+    execline=$(sed -n 's/^Exec=//p' "$out" | head -1)
+    execline=${execline#"$HOME/.local/bin/novpn-exec "}
+    awk -v name="$name" -v execline="$execline" -v sc="$shortcut" '
+        BEGIN {
+            print "[Desktop Entry]"
+            print "# novpn-split shortcut"
+            print "Version=1.0"
+            print "Name=" name
+            print "Exec=/home/rad1an/.local/bin/novpn-exec " execline
+            print "Type=Application"
+            print "NoDisplay=true"
+            print "X-KDE-GlobalAccel-CommandShortcut=true"
+            print "X-KDE-Shortcuts=" sc
+        }
+    ' > "$link"
+    sed -i '/^X-KDE-Shortcuts=/d; /^X-KDE-GlobalAccel-CommandShortcut=/d' "$out"
+    echo "shortcut: $shortcut (via $link)"
+    echo "note: log out and back in once if the old key still launches without bypass"
+fi
+
+grep -qxF "$id" "$cfg" || printf '%s\n' "$id" >> "$cfg"
+
+"$HOME/.local/bin/novpn-split-apply"
+echo "done. Fully quit and relaunch the app."

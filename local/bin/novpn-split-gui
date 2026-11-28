@@ -1,0 +1,53 @@
+#!/bin/sh
+# Graphical editor for the split-tunnel app list.
+set -eu
+
+cfgdir=${XDG_CONFIG_HOME:-$HOME/.config}/novpn-split
+cfg=$cfgdir/apps.conf
+mkdir -p "$cfgdir"
+[ -f "$cfg" ] || : > "$cfg"
+
+tmp=$(mktemp)
+tmpu=$(mktemp)
+trap 'rm -f "$tmp" "$tmpu"' EXIT
+
+for d in "${XDG_CONFIG_HOME:-$HOME/.config}/novpn-split/sources" \
+         /usr/share/applications /usr/local/share/applications \
+         /var/lib/flatpak/exports/share/applications \
+         "$HOME/.local/share/flatpak/exports/share/applications" \
+         "$HOME/.local/share/applications"; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.desktop; do
+        [ -f "$f" ] || continue
+        id=${f##*/}
+        case $id in novpn-split.desktop) continue ;; esac
+        grep -qxF '# novpn-split generated' "$f" && continue
+        grep -qxF '# novpn-split shortcut' "$f" && continue
+        grep -q '^Type=Application' "$f" || continue
+        name=$(sed -n 's/^Name=//p' "$f" | head -1)
+        [ -n "$name" ] || continue
+        if grep -qxF "$id" "$cfg"; then state=on; else state=off; fi
+        printf '%s\t%s\t%s\n' "$id" "$name" "$state" >> "$tmp"
+    done
+done
+
+awk -F '\t' '!seen[$1]++' "$tmp" > "$tmpu"
+
+set --
+while IFS='	' read -r id name state; do
+    set -- "$@" "$id" "$name" "$state"
+done < "$tmpu"
+
+if ! choice=$(kdialog --separate-output --checklist \
+    "Select apps whose traffic bypasses the WireGuard VPN:" "$@"); then
+    exit 0
+fi
+
+{
+    echo '# One desktop file ID per line.'
+    echo '# Launchers for listed apps run with the novpn group and bypass the WireGuard VPN.'
+    printf '%s\n' "$choice"
+} > "$cfg"
+
+"$HOME/.local/bin/novpn-split-apply"
+kdialog --msgbox "Split-tunnel launchers updated."

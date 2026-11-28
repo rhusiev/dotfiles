@@ -7,8 +7,11 @@ set -uo pipefail
 STAGE=/hdd/backup-staging
 BUNDLES="$STAGE/GitBundles"
 ARCHIVE="$STAGE/Archive"
+CONFIG_DIR=/hdd/drive/Backups/backup-config
 REPOS_FILE="$STAGE/repos.txt"
+[[ -f "$REPOS_FILE" ]] || REPOS_FILE="$CONFIG_DIR/repos.txt"
 PATHS_FILE="$STAGE/encrypted-paths.txt"
+[[ -f "$PATHS_FILE" ]] || PATHS_FILE="$CONFIG_DIR/encrypted-paths.txt"
 RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/recipient"
 GUIDES_SOURCE="/home/rad1an/.local/share/ai-guides"
 GUIDES_RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/ai-guides-recipient"

@@ -11,6 +11,7 @@ application/xhtml_xml=dev.heppen.webapps.Discord9018.desktop;dev.heppen.webapps.
 text/html=dev.heppen.webapps.Discord9018.desktop;dev.heppen.webapps.Telegram9587.desktop;net.mullvad.MullvadBrowser.desktop;
 text/vbscript=wine-extension-vbs.desktop;
 text/xml=dev.heppen.webapps.Discord9018.desktop;dev.heppen.webapps.Telegram9587.desktop;net.mullvad.MullvadBrowser.desktop;
+x-scheme-handler/claude-cli=claude-code-url-handler.desktop;
 x-scheme-handler/devpod=dev-pod-desktop-handler.desktop;
 x-scheme-handler/http=net.mullvad.MullvadBrowser.desktop;
 x-scheme-handler/https=net.mullvad.MullvadBrowser.desktop;

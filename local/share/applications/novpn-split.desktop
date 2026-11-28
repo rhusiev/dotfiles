@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Name=Split Tunnel Apps
+Comment=Choose apps that bypass the WireGuard VPN
+Exec=/home/rad1an/.local/bin/novpn-split-gui
+Icon=preferences-system-network
+Terminal=false
+Type=Application
+Categories=Settings;Network;

@@ -1,4 +1,8 @@
-local/bin
+local/bin/*
+!local/bin/novpn-exec
+!local/bin/novpn-split-apply
+!local/bin/novpn-split-gui
+!local/bin/novpn-split-add-flatpak
 local/state
 local/lib
 local/etc

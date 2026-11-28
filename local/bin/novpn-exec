@@ -1,0 +1,28 @@
+#!/bin/sh
+# Run COMMAND with the novpn group; traffic from that group bypasses the VPN.
+set -eu
+
+quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+if [ "$#" -eq 0 ]; then
+    echo "usage: novpn-exec COMMAND [ARGS...]" >&2
+    exit 2
+fi
+
+cmd=$1
+shift
+case $cmd in
+    */*) ;;
+    *) cmd=$(command -v -- "$cmd") || exit 127 ;;
+esac
+
+str="exec $(quote "$cmd")"
+for arg do
+    str="$str $(quote "$arg")"
+done
+
+exec /usr/bin/sg novpn -c "$str"

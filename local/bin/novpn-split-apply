@@ -1,0 +1,65 @@
+#!/bin/sh
+# Rebuild GUI launchers for apps listed in apps.conf so they bypass the VPN.
+set -eu
+
+cfg=${XDG_CONFIG_HOME:-$HOME/.config}/novpn-split/apps.conf
+dest="$HOME/.local/share/applications"
+wrap="$HOME/.local/bin/novpn-exec"
+marker='# novpn-split generated'
+
+[ -f "$cfg" ] || { echo "missing $cfg" >&2; exit 1; }
+mkdir -p "$dest"
+
+find_desktop() {
+    id=$1
+    src=${XDG_CONFIG_HOME:-$HOME/.config}/novpn-split/sources/$id
+    if [ -f "$src" ]; then
+        printf '%s\n' "$src"
+        return 0
+    fi
+    for d in /usr/share/applications /usr/local/share/applications \
+             /var/lib/flatpak/exports/share/applications \
+             "$HOME/.local/share/flatpak/exports/share/applications" \
+             "$HOME/.local/share/applications"; do
+        f=$d/$id
+        [ -f "$f" ] || continue
+        grep -qxF "$marker" "$f" && continue
+        printf '%s\n' "$f"
+        return 0
+    done
+    return 1
+}
+
+selected=$(sed 's/#.*//' "$cfg" | awk 'NF {print $1}')
+
+for f in "$dest"/*.desktop; do
+    [ -f "$f" ] || continue
+    grep -qxF "$marker" "$f" || continue
+    id=${f##*/}
+    printf '%s\n' "$selected" | grep -qxF "$id" && continue
+    rm -f "$f"
+    base=${id%.desktop}
+    link="$dest/$base-novpn.desktop"
+    if [ -f "$link" ] && grep -qxF '# novpn-split shortcut' "$link"; then
+        rm -f "$link"
+    fi
+done
+
+printf '%s\n' "$selected" | while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    if ! src=$(find_desktop "$id"); then
+        echo "not found: $id" >&2
+        continue
+    fi
+    out="$dest/$id"
+    awk -v wrap="$wrap" -v marker="$marker" '
+        NR == 1 { print; print marker; next }
+        /^Exec=/ { print "Exec=" wrap " " substr($0, 6); next }
+        { print }
+    ' "$src" > "$out.tmp"
+    mv "$out.tmp" "$out"
+    echo "bypass: $id"
+done
+
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$dest" >/dev/null 2>&1 || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --nosignal >/dev/null 2>&1 || true
