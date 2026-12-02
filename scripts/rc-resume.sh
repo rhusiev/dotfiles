@@ -7,6 +7,8 @@
 #   rc-resume.sh list [hours]   conversations, newest first; [hours] limits by last change.
 #                               Worker sessions started by scripts are left out
 #   rc-resume.sh <uuid>...      resume these local session UUIDs
+#   rc-resume.sh hide <uuid>... leave these out of the list, e.g. sessions archived
+#                               on claude.ai; this laptop cannot see that state
 #
 # Attach with `tmux attach -t rc-<first 8 of uuid>`. Stop with `tmux kill-session`.
 set -euo pipefail
@@ -14,6 +16,7 @@ set -euo pipefail
 CLAUDE="${CLAUDE:-$HOME/.local/bin/claude}"
 PROJECTS="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}/projects"
 PREVIEW_CHARS=70
+HIDDEN="${XDG_STATE_HOME:-$HOME/.local/state}/rc-resume/hidden"
 
 transcript_of() {
     local matches=("$PROJECTS"/*/"$1".jsonl)
@@ -51,6 +54,7 @@ list_recent() {
         | sort -rn | while read -r _ file; do
             is_worker "$file" && continue
             uuid="$(basename "$file" .jsonl)"
+            grep -qxF "$uuid" "$HIDDEN" 2>/dev/null && continue
             label="$(title_of "$file")"
             [[ -n "$label" ]] || label="$(first_prompt_of "$file")"
             [[ -n "$label" ]] || continue
@@ -76,7 +80,8 @@ resume_one() {
 }
 
 case "${1:-}" in
-    ""|-h|--help) sed -n '7,10p' "$0" ;;
+    ""|-h|--help) sed -n '7,12p' "$0" ;;
     list) list_recent "${2:-}" ;;
+    hide) shift; mkdir -p "$(dirname "$HIDDEN")"; printf '%s\n' "$@" >> "$HIDDEN" ;;
     *) status=0; for uuid in "$@"; do resume_one "$uuid" || status=1; done; exit "$status" ;;
 esac
