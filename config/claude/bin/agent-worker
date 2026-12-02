@@ -4,11 +4,16 @@
 init NAME --backend claude|codex|opencode --cwd DIR [--model M] [--effort E]
          [--add-dir DIR ...] [--allow-paid]
 send NAME TEXT|@FILE     start one turn detached (new session, or resume the worker's session)
+run NAME TEXT|@FILE      send, then wait: run it in an async shell so its exit notifies you
 status NAME              print the status record and whether a turn is running
 last NAME                print the final message of the latest turn in full
 wait NAME [--timeout S]  block until the running turn ends, then print `last`
 stop NAME                stop the running turn
 list                     list the workers and their state
+unread                   list ended turns whose result `last`, `wait` or `run` never printed
+
+`send` refuses while the previous turn's result is unread (`--force` overrides), so a
+finished turn cannot be skipped silently.
 
 Each turn is one non-interactive CLI run that ends on its own; the next `send` resumes the
 same session with its full context. Claude: `claude -p --output-format stream-json
@@ -102,6 +107,13 @@ def turn_pid(d: Path) -> int | None:
 
 def turn_number(d: Path) -> int:
     return len(list(d.glob("out-*.jsonl")))
+
+
+def unread_turn(d: Path) -> int | None:
+    n = turn_number(d)
+    if n and not turn_pid(d) and not (d / f"read-{n}").exists():
+        return n
+    return None
 
 
 def summarize(d: Path, n: int, backend: str) -> dict:
@@ -208,6 +220,9 @@ def cmd_send(a: argparse.Namespace) -> int:
     d, cfg = worker(a.name)
     if turn_pid(d):
         sys.exit(f"{a.name}: a turn is still running; wait or stop it first")
+    unread = unread_turn(d)
+    if unread and not a.force:
+        sys.exit(f"{a.name}: turn {unread} ended unread; run `last {a.name}` first or pass --force")
     check_model(cfg)
     text = Path(a.text[1:]).read_text() if a.text.startswith("@") else a.text
     n = turn_number(d) + 1
@@ -248,6 +263,8 @@ def cmd_last(a: argparse.Namespace) -> int:
     n = turn_number(d)
     info = summarize(d, n, cfg["backend"])
     print(info["final"] if info["final"] else f"(turn {n} has no final message yet)")
+    if n and not turn_pid(d):
+        (d / f"read-{n}").touch()
     if info["error"]:
         print("ERROR:", info["error"])
         err = d / f"err-{n}.log"
@@ -271,6 +288,19 @@ def cmd_wait(a: argparse.Namespace) -> int:
     return cmd_last(a)
 
 
+def cmd_run(a: argparse.Namespace) -> int:
+    rc = cmd_send(a)
+    return rc if rc else cmd_wait(a)
+
+
+def cmd_unread(_: argparse.Namespace) -> int:
+    for d in sorted(ROOT.glob("*/config.json")):
+        n = unread_turn(d.parent)
+        if n:
+            print(f"{d.parent.name}\tturn {n} ended unread")
+    return 0
+
+
 def cmd_stop(a: argparse.Namespace) -> int:
     d, _ = worker(a.name)
     pid = turn_pid(d)
@@ -285,7 +315,8 @@ def cmd_list(_: argparse.Namespace) -> int:
         cfg = read_json(d)
         w = d.parent
         print(f"{w.name}\t{cfg.get('backend')}\t{cfg.get('model') or '-'}\t"
-              f"turns={turn_number(w)}\trunning={bool(turn_pid(w))}\t{cfg.get('cwd')}")
+              f"turns={turn_number(w)}\trunning={bool(turn_pid(w))}\t"
+              f"unread={bool(unread_turn(w))}\t{cfg.get('cwd')}")
     return 0
 
 
@@ -302,18 +333,23 @@ def main() -> int:
     i.add_argument("--add-dir", action="append", default=[])
     i.add_argument("--allow-paid", action="store_true",
                    help="allow an OpenCode model that is not free")
-    s = sub.add_parser("send")
-    s.add_argument("name")
-    s.add_argument("text")
+    for c in ("send", "run"):
+        s = sub.add_parser(c)
+        s.add_argument("name")
+        s.add_argument("text")
+        s.add_argument("--force", action="store_true")
+    sub.choices["run"].add_argument("--timeout", type=float, default=43200)
     for c in ("status", "last", "stop"):
         sub.add_parser(c).add_argument("name")
     w = sub.add_parser("wait")
     w.add_argument("name")
     w.add_argument("--timeout", type=float, default=3600)
     sub.add_parser("list")
+    sub.add_parser("unread")
     a = p.parse_args()
     handlers = {"init": cmd_init, "send": cmd_send, "status": cmd_status, "last": cmd_last,
-                "wait": cmd_wait, "stop": cmd_stop, "list": cmd_list}
+                "wait": cmd_wait, "stop": cmd_stop, "list": cmd_list,
+                "run": cmd_run, "unread": cmd_unread}
     return handlers[a.cmd](a)
 
 

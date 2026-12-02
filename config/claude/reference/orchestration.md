@@ -83,7 +83,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 - OpenCode runs on the background service, so its sessions appear in my session UI. I can watch a turn there, but the worker still cannot message you
 - A headless turn cannot answer prompts, so it runs without permission prompts or sandbox. Give it only work you would run yourself, in its own worktree and build directory
 - It cannot message you. One turn is one item. The kickoff fixes the handoff format of the turn's final message; read it with `last`. Its session-start hook still runs: name its topic and binding path in the kickoff. Codex gets no binding path from a hook, so name `.by-session/<session id>` for it
-- Wait in an async shell with `agent-worker wait NAME --timeout S`, end the turn, act on the completion. At every wake, check `status`: a turn can end or die without a final message
+- Start each turn with `agent-worker run NAME @prompt.md` in an async shell, never a bare `send`: its exit is the completion event. End the turn and act on that event. `send` refuses while the previous result is unread. At every wake, run `agent-worker unread` and check `status`: a turn can end or die without a final message
 - Record name, backend, model, effort, session ID and task in the plan, as for any agent. Same review rules: its output is a lead
 
 ## Me
