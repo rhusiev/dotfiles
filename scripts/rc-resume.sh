@@ -4,7 +4,7 @@
 # claude.ai/code as a new session that holds the old conversation and title.
 # Run it by hand: the list also shows sessions that are still alive.
 #
-#   rc-resume.sh list [hours]   transcripts changed in the last hours (default 48)
+#   rc-resume.sh list [hours]   conversations, newest first; [hours] limits by last change
 #   rc-resume.sh <uuid>...      resume these local session UUIDs
 #
 # Attach with `tmux attach -t rc-<first 8 of uuid>`. Stop with `tmux kill-session`.
@@ -12,7 +12,6 @@ set -euo pipefail
 
 CLAUDE="${CLAUDE:-$HOME/.local/bin/claude}"
 PROJECTS="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}/projects"
-DEFAULT_HOURS=48
 PREVIEW_CHARS=70
 
 transcript_of() {
@@ -36,12 +35,15 @@ first_prompt_of() {
 }
 
 list_recent() {
-    local minutes=$(( ${1:-$DEFAULT_HOURS} * 60 )) file uuid label state
-    find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -mmin -"$minutes" -printf '%T@ %p\n' \
+    local age=() file uuid label state
+    [[ -n "${1:-}" ]] && age=(-mmin -"$(( $1 * 60 ))")
+    # Subagent transcripts sit one level deeper and are left out
+    find "$PROJECTS" -mindepth 2 -maxdepth 2 -name '*.jsonl' "${age[@]}" -printf '%T@ %p\n' \
         | sort -rn | while read -r _ file; do
             uuid="$(basename "$file" .jsonl)"
             label="$(title_of "$file")"
             [[ -n "$label" ]] || label="$(first_prompt_of "$file")"
+            [[ -n "$label" ]] || continue
             state="$(date -r "$file" '+%m-%d %H:%M')"
             tmux has-session -t "rc-${uuid:0:8}" 2>/dev/null && state="resumed"
             printf '%s  %-11s  %s  %s\n' "$uuid" "$state" "$(cwd_of "$file")" "$label"
