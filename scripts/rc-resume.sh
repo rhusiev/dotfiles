@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Bring lost Remote Control sessions back: resume each local transcript in a
+# detached tmux session with Remote Control on. Each one shows up in
+# claude.ai/code as a new session that holds the old conversation.
+#
+#   rc-resume.sh list [hours]   transcripts changed in the last hours (default 48)
+#   rc-resume.sh <uuid>...      resume these local session UUIDs
+#
+# Attach with `tmux attach -t rc-<first 8 of uuid>`. Stop with `tmux kill-session`.
+set -euo pipefail
+
+CLAUDE="${CLAUDE:-$HOME/.local/bin/claude}"
+PROJECTS="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}/projects"
+DEFAULT_HOURS=48
+PREVIEW_CHARS=70
+
+transcript_of() {
+    local matches=("$PROJECTS"/*/"$1".jsonl)
+    [[ -f "${matches[0]}" ]] || { echo "no transcript for $1" >&2; return 1; }
+    printf '%s\n' "${matches[0]}"
+}
+
+cwd_of() {
+    jq -r 'select(.cwd) | .cwd' "$1" | head -1
+}
+
+first_prompt_of() {
+    jq -r 'select(.type == "user" and (.message.content | type) == "string")
+        | .message.content' "$1" 2>/dev/null | head -1 | tr '\n' ' ' | cut -c1-"$PREVIEW_CHARS"
+}
+
+list_recent() {
+    local minutes=$(( ${1:-$DEFAULT_HOURS} * 60 )) file
+    find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -mmin -"$minutes" -printf '%T@ %p\n' \
+        | sort -rn | while read -r _ file; do
+            printf '%s  %s  %s\n' "$(basename "$file" .jsonl)" \
+                "$(cwd_of "$file")" "$(first_prompt_of "$file")"
+        done
+}
+
+resume_one() {
+    local uuid="$1" file cwd name
+    file="$(transcript_of "$uuid")" || return 1
+    cwd="$(cwd_of "$file")"
+    name="rc-${uuid:0:8}"
+    if tmux has-session -t "$name" 2>/dev/null; then
+        echo "SKIP $uuid: tmux session $name already runs"
+        return 0
+    fi
+    tmux new-session -d -s "$name" -c "$cwd" "$CLAUDE" --resume "$uuid" --remote-control
+    echo "RESUMED $uuid in $cwd as tmux $name"
+}
+
+case "${1:-}" in
+    ""|-h|--help) sed -n '6,9p' "$0" ;;
+    list) list_recent "${2:-}" ;;
+    *) status=0; for uuid in "$@"; do resume_one "$uuid" || status=1; done; exit "$status" ;;
+esac
