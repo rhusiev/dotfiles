@@ -15,10 +15,10 @@ the bundle's recipient and decrypts. It needs no key files from
 the next seal needs only that directory.
 
 Usage:
-  backup-key.py setup
-  backup-key.py seal   [source] [bundle]
-  backup-key.py open   [bundle] [outdir]
-  backup-key.py test
+  key.py setup
+  key.py seal   [source] [bundle]
+  key.py open   [bundle] [outdir]
+  key.py test
 """
 
 import binascii
@@ -41,7 +41,7 @@ RECIPIENT_NAME = "codes-recipient.txt"
 OUTDIR = str(Path(tempfile.gettempdir()) / "codes-unlock")
 CONFIG = Path.home() / ".config" / "backup"
 RECIPIENT = CONFIG / RECIPIENT_NAME
-PROMPT_SCRIPT = str(Path(__file__).resolve().parent / "backup-prompt.py")
+PROMPT_SCRIPT = str(Path(__file__).resolve().parent / "prompt.py")
 AGE = os.environ.get("AGE", "/usr/bin/age")
 AGE_KEYGEN = os.environ.get("AGE_KEYGEN", "/usr/bin/age-keygen")
 # age encodes a hybrid post-quantum identity as Bech32 of a 32-byte seed
@@ -329,7 +329,7 @@ def _read_bundle(bundle: str) -> tuple[str, bytes]:
             if missing:
                 raise SystemExit(
                     f"bundle is missing members: {', '.join(missing)}. "
-                    "A GPG bundle needs the backup-key.py from before the age switch"
+                    "A GPG bundle needs the key.py from before the age switch"
                 )
             recipient = tar.extractfile(RECIPIENT_NAME).read().decode().strip()
             encrypted = tar.extractfile(INNER_NAME).read()
@@ -505,4 +505,4 @@ if __name__ == "__main__":
     elif mode == "test":
         do_test()
     else:
-        raise SystemExit("usage: backup-key.py setup|seal|open|test")
+        raise SystemExit("usage: key.py setup|seal|open|test")

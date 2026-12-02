@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Reattach git history to working trees that a sync client restored without
-# their .git directories. Reads MANIFEST.tsv written by backup-stage.sh.
+# their .git directories. Reads MANIFEST.tsv written by stage.sh.
 #
-# Usage: restore-git-from-bundles.sh [bundles-dir] [drive-root]
+# Usage: restore-git.sh [bundles-dir] [drive-root]
 #
 # An existing working tree keeps its files: local edits show up as
 # uncommitted changes. A missing one is checked out from the bundle.

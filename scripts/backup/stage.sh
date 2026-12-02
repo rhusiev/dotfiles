@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stage a third backup: git bundles plus encrypted archives, inside the
 # Nextcloud and Syncthing tree. Nextcloud skips .git directories, so the
-# bundles carry the history. restore-git-from-bundles.sh puts it back.
+# bundles carry the history. restore-git.sh puts it back.
 # Run manually or from backup-stage.timer. Copying to a flash drive stays a
 # deliberate manual step.
 set -uo pipefail
@@ -15,7 +15,7 @@ CONFIG_DIR="$DRIVE_ROOT/Backups/backup-config"
 EXCLUDE_FILE="$CONFIG_DIR/repos-exclude.txt"
 PATHS_FILE="$CONFIG_DIR/encrypted-paths.txt"
 GUIDES_SOURCE="/home/rad1an/.local/share/ai-guides"
-# Exported for backup-browsers.sh. The matching identity is in Bitwarden only
+# Exported for browsers.sh. The matching identity is in Bitwarden only
 export AGE="${AGE:-/usr/bin/age}"
 export AGE_RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/age-recipient"
 
@@ -128,9 +128,7 @@ else
         failed=1
     fi
 fi
-if [[ -x /home/rad1an/dotfiles/scripts/backup-browsers.sh ]]; then
-    /home/rad1an/dotfiles/scripts/backup-browsers.sh || failed=1
-fi
+"$(dirname "$0")/browsers.sh" || failed=1
 
 ( cd "$STAGE" && find GitBundles Archive -type f -print0 \
     | sort -z | xargs -0 -r sha256sum ) > "$STAGE/SHA256SUMS"

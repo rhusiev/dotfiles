@@ -41,15 +41,17 @@ from PyQt5.QtWidgets import (
 
 STATUS_DIR = "/hdd/backup-staging/status"
 NAMES = ("conspectus", "dotfiles", "stage")
-SCRIPTS = {
-    "conspectus": "/home/rad1an/dotfiles/scripts/backup-conspectus.sh",
-    "dotfiles": "/home/rad1an/dotfiles/scripts/backup-dotfiles.sh",
-    "stage": "/home/rad1an/dotfiles/scripts/backup-stage.sh",
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMMANDS = {
+    "conspectus": [os.path.join(HERE, "sync-repo.sh"), "conspectus"],
+    "dotfiles": [os.path.join(HERE, "sync-repo.sh"), "dotfiles"],
+    "stage": [os.path.join(HERE, "stage.sh")],
 }
-RUNNER = "/home/rad1an/dotfiles/scripts/run-backup.sh"
+RUNNER = os.path.join(HERE, "run.sh")
+KEY_SCRIPT = os.path.join(HERE, "codes", "key.py")
 BUNDLE = "/hdd/drive/Backups/codes-backup.tar"
 UNLOCK_DIR = "/tmp/codes-unlock"
-FLASH_SCRIPT = "/home/rad1an/dotfiles/scripts/copy-backups-to-drive.sh"
+FLASH_SCRIPT = os.path.join(HERE, "to-flash.sh")
 FLASH_CONFIG = os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
     "backup", "flash-drives.json",
@@ -639,7 +641,7 @@ class Tray(QObject):
             )
 
     def run_backup(self, name):
-        subprocess.Popen([RUNNER, name, SCRIPTS[name]])
+        subprocess.Popen([RUNNER, name, *COMMANDS[name]])
 
     def run_update(self):
         env = os.environ.copy()
@@ -659,7 +661,7 @@ class Tray(QObject):
         subprocess.Popen(
             [
                 "/usr/bin/python3",
-                "/home/rad1an/dotfiles/scripts/backup-key.py",
+                KEY_SCRIPT,
                 "open",
             ]
         )
@@ -668,7 +670,7 @@ class Tray(QObject):
         subprocess.Popen(
             [
                 "/usr/bin/python3",
-                "/home/rad1an/dotfiles/scripts/backup-key.py",
+                KEY_SCRIPT,
                 "seal",
             ]
         )

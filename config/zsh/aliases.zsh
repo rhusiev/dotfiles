@@ -139,8 +139,8 @@ j-analyze() {
 }
 
 alias glog="git log --graph --oneline"
-alias gu="~/dotfiles/scripts/backup-conspectus.sh; ~/dotfiles/scripts/backup-dotfiles.sh"
-alias cs="~/dotfiles/scripts/backup-conspectus.sh"
+alias gu="~/dotfiles/scripts/backup/sync-repo.sh conspectus && ~/dotfiles/scripts/backup/sync-repo.sh dotfiles"
+alias cs="~/dotfiles/scripts/backup/sync-repo.sh conspectus"
 alias ґіт="git"
 
 d() {

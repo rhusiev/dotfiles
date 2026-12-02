@@ -15,3 +15,4 @@ config/git/credentials
 *.bak
 config/zsh/.zcompcache/
 /local/share/fish/generated_completions/[Hh][Ee][Aa][Dd].fish
+__pycache__/
