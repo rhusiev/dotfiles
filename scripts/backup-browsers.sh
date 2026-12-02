@@ -4,9 +4,10 @@
 set -uo pipefail
 
 ARCHIVE_DIR=/hdd/drive/Backups/staged/Archive
-OUT="$ARCHIVE_DIR/browser-profiles.tar.gz.gpg"
+OUT="$ARCHIVE_DIR/browser-profiles.tar.gz.age"
 MANIFEST=/hdd/backup-staging/browser-profiles.paths
-RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/recipient"
+AGE="${AGE:-/usr/bin/age}"
+AGE_RECIPIENT_FILE="${AGE_RECIPIENT_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/backup/age-recipient}"
 
 MULLVAD_ROOT="/home/rad1an/.var/app/net.mullvad.MullvadBrowser/.mullvad-browser/.mullvad/mullvadbrowser"
 ZEN_ROOT="/home/rad1an/.var/app/app.zen_browser.zen/.zen"
@@ -57,17 +58,8 @@ if [[ $missing -gt 0 ]]; then
     echo "ABORT: $missing whitelisted items missing"
     exit 1
 fi
-if [[ ! -f "$RECIPIENT_FILE" ]]; then
-    echo "ABORT: no recipient in $RECIPIENT_FILE"
-    exit 1
-fi
-
-recipients=()
-while IFS= read -r recipient; do
-    [[ -n "$recipient" && "$recipient" != \#* ]] && recipients+=(--recipient "$recipient")
-done < "$RECIPIENT_FILE"
-if [[ ${#recipients[@]} -eq 0 ]]; then
-    echo "ABORT: no valid recipients"
+if [[ ! -x "$AGE" || ! -s "$AGE_RECIPIENT_FILE" ]]; then
+    echo "ABORT: need $AGE and $AGE_RECIPIENT_FILE"
     exit 1
 fi
 
@@ -81,13 +73,14 @@ done
 TAR_FILES_CHANGED=1
 tar -C / -cf - "${exclude_args[@]}" -T "$MANIFEST" 2>/dev/null \
     | gzip -6 \
-    | gpg --batch --yes --trust-model always --encrypt \
-        "${recipients[@]}" -o "$OUT" 2>/dev/null
+    | "$AGE" -R "$AGE_RECIPIENT_FILE" -o "$OUT.tmp"
 statuses=("${PIPESTATUS[@]}")
 if [[ ${statuses[0]} -gt $TAR_FILES_CHANGED || ${statuses[1]} -ne 0 || ${statuses[2]} -ne 0 ]]; then
-    echo "FAILED browser archive (tar ${statuses[0]}, gzip ${statuses[1]}, gpg ${statuses[2]})"
+    echo "FAILED browser archive (tar ${statuses[0]}, gzip ${statuses[1]}, age ${statuses[2]})"
+    rm -f "$OUT.tmp"
     exit 1
 fi
+mv "$OUT.tmp" "$OUT"
 [[ ${statuses[0]} -eq $TAR_FILES_CHANGED ]] && echo "WARN some browser files changed while archived"
 echo "ENCRYPTED $OUT"
 ls -lh "$OUT"

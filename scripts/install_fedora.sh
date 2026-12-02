@@ -92,7 +92,7 @@ if $PACKAGES; then
     sudo dnf install -y tealdeer trash-cli bat lsd
     sudo dnf install -y yt-dlp neovim ranger tmux #zoxide
     sudo dnf install -y wl-clipboard libqalculate qalculate
-    sudo dnf install -y ripgrep fd fzf tidy
+    sudo dnf install -y ripgrep fd fzf tidy age
     sudo dnf install -y cmake pypy3 nodejs python-devel # deno
     sudo dnf install -y steam vlc
     sudo dnf install -y tesseract-common tesseract-langpack-ukr v4l2loopback

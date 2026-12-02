@@ -14,9 +14,10 @@ ARCHIVE="$STAGE/Archive"
 CONFIG_DIR="$DRIVE_ROOT/Backups/backup-config"
 EXCLUDE_FILE="$CONFIG_DIR/repos-exclude.txt"
 PATHS_FILE="$CONFIG_DIR/encrypted-paths.txt"
-RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/recipient"
 GUIDES_SOURCE="/home/rad1an/.local/share/ai-guides"
-GUIDES_RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/ai-guides-recipient"
+# Exported for backup-browsers.sh. The matching identity is in Bitwarden only
+export AGE="${AGE:-/usr/bin/age}"
+export AGE_RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/age-recipient"
 
 mkdir -p "$BUNDLES" "$ARCHIVE"
 
@@ -90,56 +91,43 @@ stage_bundles() {
 
 stage_bundles
 
-encrypt_paths() {
-    local source_root="$1"; shift
-    local paths_file="$1"; shift
-    local output="$1"; shift
-    local recipients=()
-    local recipient
-    for recipient in "$@"; do
-        recipients+=(--recipient "$recipient")
-    done
-    [[ ${#recipients[@]} -gt 0 ]] || return 1
-    local files=()
+failed=0
+
+# tar from source_root, encrypt to the post-quantum age recipient
+encrypt_tar() {
+    local source_root="$1" output="$2"; shift 2
+    tar -C "$source_root" -cf - "$@" 2>/dev/null \
+        | "$AGE" -R "$AGE_RECIPIENT_FILE" -o "$output.tmp" \
+        && mv "$output.tmp" "$output"
+}
+
+read_paths() {
     local line
     while IFS= read -r line; do
         [[ -z "$line" || "$line" == \#* ]] && continue
-        files+=("$line")
-    done < "$paths_file"
-    [[ ${#files[@]} -gt 0 ]] || return 1
-    tar -C "$source_root" -cf - "${files[@]}" 2>/dev/null \
-        | gpg --batch --yes --trust-model always --encrypt \
-            "${recipients[@]}" -o "$output" 2>/dev/null
+        printf '%s\n' "$line"
+    done < "$PATHS_FILE"
 }
 
-if [[ -f "$RECIPIENT_FILE" && -f "$PATHS_FILE" ]]; then
-    recipients=()
-    while IFS= read -r recipient; do
-        [[ -n "$recipient" && "$recipient" != \#* ]] && recipients+=("$recipient")
-    done < "$RECIPIENT_FILE"
-    if encrypt_paths / "$PATHS_FILE" "$ARCHIVE/sensitive.tar.gpg" "${recipients[@]}"; then
-        echo "ENCRYPTED $ARCHIVE/sensitive.tar.gpg"
-    else
-        echo "SKIP encrypted archive: recipient or paths invalid"
-    fi
+if [[ ! -x "$AGE" || ! -s "$AGE_RECIPIENT_FILE" ]]; then
+    echo "FAILED encryption: need $AGE and $AGE_RECIPIENT_FILE"
+    failed=1
 else
-    echo "SKIP encrypted archive: need $RECIPIENT_FILE and $PATHS_FILE"
-fi
-
-if [[ -d "$GUIDES_SOURCE" && -f "$GUIDES_RECIPIENT_FILE" ]]; then
-    recipient="$(<"$GUIDES_RECIPIENT_FILE")"
-    if [[ -n "$recipient" ]] && tar -C "$(dirname "$GUIDES_SOURCE")" -cf - "$(basename "$GUIDES_SOURCE")" 2>/dev/null \
-        | gpg --batch --yes --trust-model always --encrypt \
-            --recipient "$recipient" -o "$ARCHIVE/ai-guides.tar.gpg" 2>/dev/null; then
-        echo "ENCRYPTED $ARCHIVE/ai-guides.tar.gpg"
+    mapfile -t sensitive_paths < <(read_paths)
+    if encrypt_tar / "$ARCHIVE/sensitive.tar.age" "${sensitive_paths[@]}"; then
+        echo "ENCRYPTED $ARCHIVE/sensitive.tar.age"
     else
-        echo "SKIP guides archive: recipient or source invalid"
+        echo "FAILED sensitive archive"
+        failed=1
     fi
-else
-    echo "SKIP guides archive: need $GUIDES_SOURCE and $GUIDES_RECIPIENT_FILE"
+    if encrypt_tar "$(dirname "$GUIDES_SOURCE")" "$ARCHIVE/ai-guides.tar.age" \
+        "$(basename "$GUIDES_SOURCE")"; then
+        echo "ENCRYPTED $ARCHIVE/ai-guides.tar.age"
+    else
+        echo "FAILED guides archive"
+        failed=1
+    fi
 fi
-
-failed=0
 if [[ -x /home/rad1an/dotfiles/scripts/backup-browsers.sh ]]; then
     /home/rad1an/dotfiles/scripts/backup-browsers.sh || failed=1
 fi
