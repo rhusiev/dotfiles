@@ -4,7 +4,8 @@
 # claude.ai/code as a new session that holds the old conversation and title.
 # Run it by hand: the list also shows sessions that are still alive.
 #
-#   rc-resume.sh list [hours]   conversations, newest first; [hours] limits by last change
+#   rc-resume.sh list [hours]   conversations, newest first; [hours] limits by last change.
+#                               Worker sessions started by scripts are left out
 #   rc-resume.sh <uuid>...      resume these local session UUIDs
 #
 # Attach with `tmux attach -t rc-<first 8 of uuid>`. Stop with `tmux kill-session`.
@@ -29,6 +30,14 @@ title_of() {
     jq -r 'select(.type == "custom-title") | .customTitle' "$1" | tail -1
 }
 
+# A worker started by a script gets its prompts from the SDK, never from a person
+is_worker() {
+    local sources
+    sources="$(jq -r 'select(.type == "user") | "\(.promptSource) \(.origin.kind)"' "$1" 2>/dev/null \
+        | sort -u)" || true
+    grep -q '^sdk ' <<< "$sources" && ! grep -q -e ' human$' -e '^typed ' <<< "$sources"
+}
+
 first_prompt_of() {
     jq -r 'select(.type == "user" and (.message.content | type) == "string")
         | .message.content' "$1" 2>/dev/null | head -1 | tr '\n' ' ' | cut -c1-"$PREVIEW_CHARS" || true
@@ -40,6 +49,7 @@ list_recent() {
     # Subagent transcripts sit one level deeper and are left out
     find "$PROJECTS" -mindepth 2 -maxdepth 2 -name '*.jsonl' "${age[@]}" -printf '%T@ %p\n' \
         | sort -rn | while read -r _ file; do
+            is_worker "$file" && continue
             uuid="$(basename "$file" .jsonl)"
             label="$(title_of "$file")"
             [[ -n "$label" ]] || label="$(first_prompt_of "$file")"

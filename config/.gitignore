@@ -84,3 +84,6 @@
 !/zsh
 !/systemd
 /systemd/user/*.wants/
+!/backup
+/backup/*
+!/backup/*-recipient.txt
