@@ -61,6 +61,8 @@ mkv2p4() {
     ffmpeg -i $name.mkv -c copy $name.mp4
 }
 
+fakewatch () { while true; do DATE=$(date); RESULT=$(${@}); clear; echo "$DATE"; echo "$RESULT"; sleep 5; done; }
+
 alias bat="bat --theme ansi"
 alias ls="lsd -1 -L"
 alias ll="ls -l"

@@ -36,11 +36,25 @@ Use `HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew uninstall macis
 ## AI agents
 Claude, Codex and Copilot share `config/claude/CLAUDE.md` (= `config/codex/AGENTS.md`) and the hooks in `config/claude/hooks`.
 OpenCode loads the same file through `~/.config/opencode/AGENTS.md` and uses its own plan-gate plugin in `config/opencode/plugins`. Its config, agents and plugin source are tracked, while `config/opencode/service.json` and the installed `node_modules` stay local
-Copilot's portable mappings, adapters and reader agents live in `config/copilot`
+Copilot's portable mappings, adapters and custom agents live in `config/copilot`
 Codex's default active configuration is `~/.codex`, not `~/.config/codex`
 On Linux, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can select other directories
 On macOS, `scripts/move_macos.sh` links the default Claude and Codex directories to `~/.config`
 Per-session plans live in `~/.local/share/ai-sessions`, long-lived per-subject guides in `~/.local/share/ai-guides`
+
+### Task agents
+
+| Agent | Claude Code | Codex | Copilot |
+| --- | --- | --- | --- |
+| `implementer` | Sonnet 5.5 medium | GPT-6.2 Sol medium | MAI Code 2 medium |
+| `design-specialist` | Opus 5.5 low | Use Claude Code or Copilot | Opus 5.5 low |
+| `standard-code-reviewer` | Sonnet 5.5 medium | GPT-6.2 Sol medium | GPT-6.2 Sol medium |
+| `complex-code-reviewer` | Sonnet 5.5 high | GPT-6.2 Sol high | Gemini 4 Neon medium |
+| `hard-problem-solver` | Opus 5.5 high | GPT-6.2 Astra high | GPT-6.2 Astra high |
+
+Use the matching role instead of raising effort on a general worker. Copilot can also use Sonnet 5.5 or GPT-6.2 Sol medium for implementation and ordinary review. For complex review, it can also use Sonnet 5.5 or GPT-6.2 Sol high. Give read-only reviewers a readable diff and the exact base and head
+
+Reserve `hard-problem-solver` for complex planning, novel solutions, or persistent bugs after ordinary debugging stalls. Copilot can also use Opus 5.5 high for this role. For file questions, `bulk-reader` handles lookups and `careful-reader` traces behavior. Both keep their `ESCALATE` prompts. `deep-reader` remains for narrow escalated reads, not planning or diagnosis
 
 See [agent controls](config/claude/reference/agent-controls.md) for the three hook runtimes' installation, freshness enforcement, failure recovery and coverage limits
 See [execution evidence](config/claude/reference/agent-evidence.md) for checked execution, provenance, measurements, shared stashes and accurate citations

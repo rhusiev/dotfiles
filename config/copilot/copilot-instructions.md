@@ -12,7 +12,8 @@ For a role defined in `work.md`, read its named local guides when the user invok
 
 ## Tools and coordinating sessions
 
-- Set `model` and `reasoning_effort` on every `task` call unless I or project instructions say otherwise. Readers match Codex: `bulk-reader` `gpt-6.1-terra`/`high`, `careful-reader` `gpt-6.2-sol`/`medium`, `deep-reader` `gpt-6.2-astra`/`medium`. Every other agent type: `gpt-6.1-sol`/`low`. On Copilot these replace the orchestration tiers
+- For implementation, design and code review, use the matching custom agent and its model and effort. For built-in roles doing the same work, use the same defaults: implementation MAI Code 2 medium, design Opus 5.5 low, ordinary review GPT-6.2 Sol medium, complex review Gemini 4 Neon medium. Follow user and project overrides. Keep the existing reader models and use GPT-6.1 Sol low for other built-in roles
+- Reserve `hard-problem-solver` for complex planning, novel solutions, or debugging that has already stalled. When using a built-in role for that work, use GPT-6.2 Astra high or Opus 5.5 high
 - Readers have read and search tools only. Read their escalated ranges with `view` before editing, move destinations in an `apply_patch` included
 - Use `~/.copilot/bin/agent-lock` instead of Claude's. Same locks, plus Copilot process ownership
 - Send every message to a coordinated session with `delivery_mode: "immediate"`. A queued message waits until the target goes idle, and a busy autopilot worker can stay busy for hours: on 26 Nov 2026 queued orders sat unread for 3-6 hours while later immediate ones arrived

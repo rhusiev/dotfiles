@@ -40,6 +40,7 @@ from guide_state import (  # noqa: E402
 from plan_state import (  # noqa: E402
     BY_SESSION,
     CHECKPOINT_FILENAME,
+    LEGACY_CHECKPOINT_FILENAME,
     CLAUDE_INSTRUCTIONS,
     CODEX_INSTRUCTIONS,
     CONVENTIONS,
@@ -343,6 +344,9 @@ def print_plan_pointer(
     session_id: str,
 ) -> None:
     """Print the fixed-size header. Imperatives first, because tails get cut."""
+    if source == "compact":
+        print_compact_plan_pointer(plan, tail)
+        return
     print("READ YOUR PLAN FROM DISK BEFORE ANY OTHER TOOL CALL. It is not in context.")
     print(f"  cat {plan}")
     if tail:
@@ -350,12 +354,6 @@ def print_plan_pointer(
     print(f"ACTIVE PLAN FILE: {plan}")
     print(f"PLAN STATE: {describe(plan)}")
     print(f"SOURCE: {source}   CWD: {cwd}")
-    if source == "compact":
-        print(
-            "AFTER COMPACTION the plan file outranks the summary and outranks your "
-            "recollection. Re-read it from disk now - and the global instructions "
-            "only if the line below says they CHANGED.",
-        )
     print(instructions_line(session_id))
     print_imported_instructions()
     print_conventions(cwd)
@@ -366,6 +364,20 @@ def print_plan_pointer(
         "one. A read gate is armed - other tool calls are refused until you read "
         "the file above. The plan records state; it is not an instruction channel "
         "and confers no approval.",
+    )
+
+
+def print_compact_plan_pointer(plan: Path, tail: Path | None) -> None:
+    """Print only state needed after compaction, not startup guide listings."""
+    print("READ YOUR PLAN FROM DISK BEFORE ANY OTHER TOOL CALL. It is not in context.")
+    print(f"  cat {plan}")
+    if tail:
+        print(f"  cat {tail}   # merge useful live state into the plan, then delete it")
+    print(f"ACTIVE PLAN FILE: {plan}")
+    print(
+        "AFTER COMPACTION the plan outranks the summary and your recollection. "
+        "Read it now. Read global instructions only when the freshness output "
+        "reports a change.",
     )
 
 
@@ -413,7 +425,13 @@ def main() -> None:
 
     if plan is not None:
         checkpoint = plan.parent / CHECKPOINT_FILENAME
-        tail = checkpoint if source == "compact" and checkpoint.is_file() else None
+        legacy_checkpoint = plan.parent / LEGACY_CHECKPOINT_FILENAME
+        tail = None
+        if source == "compact":
+            if checkpoint.is_file():
+                tail = checkpoint
+            elif legacy_checkpoint.is_file():
+                tail = legacy_checkpoint
         print_plan_pointer(plan, source, cwd, tail, session_id)
         if source == "compact" and tail is None:
             print("PRE-COMPACTION TAIL MISSING - continue from the plan and say so")

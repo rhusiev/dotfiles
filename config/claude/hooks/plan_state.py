@@ -22,7 +22,8 @@ ROOT = Path.home() / ".local" / "share" / "ai-sessions"
 BY_SESSION = ROOT / ".by-session"
 GATES = ROOT / ".gates"
 STATE = ROOT / ".state"
-CHECKPOINT_FILENAME = "pre-compact-tail.jsonl"
+CHECKPOINT_FILENAME = "pre-compact-checkpoint.json"
+LEGACY_CHECKPOINT_FILENAME = "pre-compact-tail.jsonl"
 PLAN_FILENAME = "plan.md"
 
 DIGEST_CHARS = 12
