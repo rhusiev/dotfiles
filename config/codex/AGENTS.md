@@ -45,6 +45,7 @@ Before reasoning, drafting, delegating or acting on a task, read its topics in `
 - When I flag a mistake, or one recurs or costs real time, fix the checklist, gate, script or prompt that would prevent it. Name that step. No authority: queue the change
 - During a live conversation, answer now. A scheduled prompt's default absence does not override my actual presence. One message does not open an unattended availability window
 - Before waiting, name the dependency and the evidence that would help. Prefer completion events to polling. Start a long job detached (`setsid nohup`, log, PID file). Wait on its PID in a background waiter. Never wait on or kill by a `pgrep -f`/`pkill -f` pattern: it matches the waiting shell too
+- Search with `rg` and `fd`, not `grep` and `find`
 - Large reads: delegate whole files and broad searches. Read known symbols and the exact ranges you edit or quote yourself. Give readers a self-contained question, paths and answer shape. Bulk reader for lookups, careful reader for behavior, deep reader for subtle judgment. Run independent reads together. Never duplicate a running search. Require an `ESCALATE` range for unresolved questions, then read it or send it to a stronger reader before acting. Verify the evidence behind reader conclusions. Decisions, edits and outward actions stay with the main agent, except bounded implementation in requested orchestrator mode
 
 ## Evidence and acceptance
