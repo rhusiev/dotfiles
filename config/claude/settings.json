@@ -116,19 +116,19 @@
   "outputStyle": "Concise",
   "modelSettings": {
     "claude-opus-5-5": {
-      "autoCompactWindow": 450000
+      "autoCompactWindow": 300000
     }
   },
   "autoCompactWindow": 210000,
   "promptSuggestionEnabled": false,
   "prefersReducedMotion": true,
+  "autoMemoryEnabled": false,
+  "autoDreamEnabled": false,
   "theme": "auto",
   "editorMode": "normal",
   "preferredNotifChannel": "auto",
   "autoCompactEnabled": true,
   "autoContinueAtUsageLimit": true,
   "inputNeededNotifEnabled": true,
-  "agentPushNotifEnabled": true,
-  "autoMemoryEnabled": false,
-  "autoDreamEnabled": false
+  "agentPushNotifEnabled": true
 }

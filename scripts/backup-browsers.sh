@@ -3,10 +3,9 @@
 # Writes an encrypted, gzip-compressed archive to the backup staging directory.
 set -uo pipefail
 
-STAGE=/hdd/backup-staging
-ARCHIVE_DIR="$STAGE/Archive"
+ARCHIVE_DIR=/hdd/drive/Backups/staged/Archive
 OUT="$ARCHIVE_DIR/browser-profiles.tar.gz.gpg"
-MANIFEST="$STAGE/browser-profiles.paths"
+MANIFEST=/hdd/backup-staging/browser-profiles.paths
 RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/recipient"
 
 MULLVAD_ROOT="/home/rad1an/.var/app/net.mullvad.MullvadBrowser/.mullvad-browser/.mullvad/mullvadbrowser"
