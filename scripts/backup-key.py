@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""Asymmetric Shamir 2-of-3 backup bundle for Codes.
+"""Shamir 2-of-3 backup bundle for Codes, encrypted with post-quantum age.
 
-setup generates a GPG keypair, stores the public key in plaintext, wraps the
-private key with a random 16-byte key, and prints three Shamir shares of that
-wrapping key. The wrapping key is discarded.
+setup generates a random 16-byte secret and prints three Shamir shares of it.
+The secret derives an age ML-KEM-768 + X25519 identity. Only the matching
+recipient (public key) is stored; the secret and the identity are discarded.
 
-seal encrypts Codes with the public key only, then writes one bundle that
-contains the ciphertext and the matching wrapped private key. The bundle is
-replaced atomically, so a failed seal never removes the previous backup.
+seal encrypts Codes to the recipient, then writes one bundle that holds the
+ciphertext and the recipient. The bundle is replaced atomically, so a failed
+seal never removes the previous backup.
 
-open reads both members from the bundle, asks for two shares, unwraps the
-private key from the bundle, and decrypts the Codes archive. It needs no key
-files from ~/.config/backup. It also writes the wrapped key beside the unlocked
-Codes, so the next seal needs only that directory.
+open asks for two shares, derives the identity in memory, checks it against
+the bundle's recipient and decrypts. It needs no key files from
+~/.config/backup. It also writes the recipient beside the unlocked Codes, so
+the next seal needs only that directory.
 
 Usage:
   backup-key.py setup
   backup-key.py seal   [source] [bundle]
-  backup-key.py pack   [archive] [bundle]
   backup-key.py open   [bundle] [outdir]
   backup-key.py test
 """
@@ -37,18 +36,21 @@ from collections.abc import Sequence
 from pathlib import Path
 
 BUNDLE = "/hdd/drive/Backups/codes-backup.tar"
-ARCHIVE = "/hdd/drive/Backups/codes.tar.gpg"
-INNER_NAME = "codes.tar.gpg"
-WRAPPED_NAME = "codes-private.gpg"
-FINGERPRINT_SUFFIX = ".fingerprint"
+INNER_NAME = "codes.tar.age"
+RECIPIENT_NAME = "codes-recipient.txt"
 OUTDIR = str(Path(tempfile.gettempdir()) / "codes-unlock")
 CONFIG = Path.home() / ".config" / "backup"
-PUBLIC_KEY = CONFIG / "codes-public.asc"
-PRIVATE_WRAPPED = CONFIG / "codes-private.gpg"
+RECIPIENT = CONFIG / RECIPIENT_NAME
 PROMPT_SCRIPT = str(Path(__file__).resolve().parent / "backup-prompt.py")
-KEY_ID = "Codes Backup <codes@localhost>"
+AGE = os.environ.get("AGE", "/usr/bin/age")
+AGE_KEYGEN = os.environ.get("AGE_KEYGEN", "/usr/bin/age-keygen")
+# age encodes a hybrid post-quantum identity as Bech32 of a 32-byte seed
+IDENTITY_HRP = "age-secret-key-pq-"
+# Domain separation for the seed derived from the Shamir secret
+SEED_CONTEXT = b"codes-backup age-pq seed v1"
 SHARE_COUNT = 3
 REQUIRED_SHARES = 2
+OPEN_ATTEMPTS = 3
 KEY_BYTES = 16
 KEY_BITS = KEY_BYTES * 8
 CHECK_BITS = 4
@@ -56,6 +58,10 @@ SHARE_WORDS = (KEY_BITS + CHECK_BITS) // 11
 LEGACY_HEADER_BITS = 24
 BITS_PER_WORD = 11
 XDG_OPEN = "/usr/bin/xdg-open"
+
+BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+BECH32_GENERATOR = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+BECH32_CHECKSUM_LENGTH = 6
 
 EXP = [0] * 512
 LOG = [0] * 256
@@ -194,6 +200,8 @@ def decode_share(text: str) -> tuple[int, bytes]:
     return x, data
 
 
+
+
 def ask(prompt: str, *, error: str = "", mode: str = "secret", start: str = "") -> str:
     """Ask for a value in a terminal or a small dialog."""
     if sys.stdin.isatty():
@@ -231,23 +239,49 @@ def get_two_shares() -> bytes:
     return combine(parts)
 
 
-def gpg(
-    args: Sequence[str], *, home: str | None = None,
-    data: bytes | None = None, check: bool = True,
-) -> bytes:
-    """Run GPG and return its stdout. An empty result means a checked failure."""
-    command = ["gpg", "--batch", "--yes", "--trust-model", "always"]
-    if home:
-        command += ["--homedir", home]
-    command += list(args)
-    result = subprocess.run(command, input=data, capture_output=True, check=False)
+def _bech32_polymod(values: Sequence[int]) -> int:
+    check = 1
+    for value in values:
+        top = check >> 25
+        check = (check & 0x1FFFFFF) << 5 ^ value
+        for index, generator in enumerate(BECH32_GENERATOR):
+            if (top >> index) & 1:
+                check ^= generator
+    return check
+
+
+def _bech32_encode(hrp: str, data: bytes) -> str:
+    """Encode bytes as Bech32, without the BIP-173 90-character limit."""
+    bits = "".join(f"{byte:08b}" for byte in data)
+    bits += "0" * (-len(bits) % 5)
+    groups = [int(bits[i:i + 5], 2) for i in range(0, len(bits), 5)]
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    polymod = _bech32_polymod(expanded + groups + [0] * BECH32_CHECKSUM_LENGTH) ^ 1
+    checksum = [
+        (polymod >> 5 * (BECH32_CHECKSUM_LENGTH - 1 - i)) & 31
+        for i in range(BECH32_CHECKSUM_LENGTH)
+    ]
+    return hrp + "1" + "".join(BECH32_CHARSET[g] for g in groups + checksum)
+
+
+def derive_identity(secret: bytes) -> str:
+    """Derive the age post-quantum identity from the Shamir secret."""
+    seed = hashlib.sha256(SEED_CONTEXT + secret).digest()
+    return _bech32_encode(IDENTITY_HRP, seed).upper()
+
+
+def run_tool(command: Sequence[str], data: bytes | None = None) -> bytes:
+    """Run an age tool and return stdout. Its stderr never holds a secret."""
+    result = subprocess.run(list(command), input=data, capture_output=True, check=False)
     if result.returncode != 0:
-        if not check:
-            return b""
-        print(result.stdout[-2000:].decode(errors="replace"), file=sys.stderr)
         print(result.stderr[-2000:].decode(errors="replace"), file=sys.stderr)
         raise SystemExit(result.returncode)
     return result.stdout
+
+
+def recipient_of(identity: str) -> str:
+    """Return the recipient for an identity, without writing it to disk."""
+    return run_tool([AGE_KEYGEN, "-y"], data=identity.encode()).decode().strip()
 
 
 def open_with_o(path: str) -> None:
@@ -260,7 +294,7 @@ def open_with_o(path: str) -> None:
     )
 
 
-def _write_bundle(bundle: str, wrapped: bytes, encrypted: bytes) -> Path:
+def _write_bundle(bundle: str, recipient: bytes, encrypted: bytes) -> Path:
     """Write both members into an atomic, private outer tar."""
     path = Path(bundle)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -270,7 +304,7 @@ def _write_bundle(bundle: str, wrapped: bytes, encrypted: bytes) -> Path:
     os.close(fd)
     try:
         with tarfile.open(temporary, "w") as tar:
-            for name, data in ((WRAPPED_NAME, wrapped), (INNER_NAME, encrypted)):
+            for name, data in ((RECIPIENT_NAME, recipient), (INNER_NAME, encrypted)):
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 info.mode = 0o600
@@ -283,80 +317,54 @@ def _write_bundle(bundle: str, wrapped: bytes, encrypted: bytes) -> Path:
     return path
 
 
-def _read_bundle(bundle: str) -> tuple[bytes, bytes]:
-    """Read the wrapped key and the ciphertext from a bundle."""
+def _read_bundle(bundle: str) -> tuple[str, bytes]:
+    """Read the recipient and the ciphertext from a bundle."""
     path = Path(bundle)
     if not path.is_file():
         raise SystemExit(f"bundle missing: {path}")
     try:
         with tarfile.open(path, "r") as tar:
             names = tar.getnames()
-            if WRAPPED_NAME not in names or INNER_NAME not in names:
-                missing = [name for name in (WRAPPED_NAME, INNER_NAME) if name not in names]
-                raise SystemExit(f"bundle is missing members: {', '.join(missing)}")
-            wrapped = tar.extractfile(WRAPPED_NAME).read()
+            missing = [n for n in (RECIPIENT_NAME, INNER_NAME) if n not in names]
+            if missing:
+                raise SystemExit(
+                    f"bundle is missing members: {', '.join(missing)}. "
+                    "A GPG bundle needs the backup-key.py from before the age switch"
+                )
+            recipient = tar.extractfile(RECIPIENT_NAME).read().decode().strip()
             encrypted = tar.extractfile(INNER_NAME).read()
     except tarfile.TarError as failure:
         raise SystemExit(f"invalid bundle: {failure}") from failure
-    return wrapped, encrypted
+    return recipient, encrypted
 
 
 def do_setup() -> None:
-    """Generate the keypair, wrap the private key, and print three shares."""
+    """Generate the secret, print three shares, and store only the recipient."""
+    secret = os.urandom(KEY_BYTES)
+    recipient = recipient_of(derive_identity(secret))
     CONFIG.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="backup-key-setup-") as home:
-        os.chmod(home, 0o700)
-        gpg(
-            ["--passphrase", "", "--quick-generate-key", KEY_ID,
-             "default", "default", "never"],
-            home=home,
-        )
-        listing = gpg(["--with-colons", "--list-secret-keys"], home=home).decode()
-        fingerprint = ""
-        for line in listing.splitlines():
-            if line.startswith("fpr:"):
-                fingerprint = line.split(":")[9]
-                break
-        public = gpg(["--armor", "--export", fingerprint], home=home)
-        private = gpg(["--armor", "--export-secret-keys", fingerprint], home=home)
-
-    wrapping = os.urandom(KEY_BYTES)
-    for index, share in enumerate(split(wrapping), 1):
+    RECIPIENT.write_text(recipient + "\n")
+    for index, share in enumerate(split(secret), 1):
         print(f"Share {index} ({index}):")
         print(share_to_words(share))
-    wrapped = gpg([
-        "--pinentry-mode", "loopback", "--passphrase", wrapping.hex(),
-        "--symmetric", "--cipher-algo", "AES256",
-    ], data=private)
-    PUBLIC_KEY.write_bytes(public)
-    PUBLIC_KEY.chmod(0o600)
-    PRIVATE_WRAPPED.write_bytes(wrapped)
-    PRIVATE_WRAPPED.chmod(0o600)
-    print(f"Record three shares of {SHARE_WORDS} words. Any two restore the private key.")
-    print("The public key is stored in plaintext; seal needs no shares.")
-    print("The wrapping key was generated, used once, and discarded.")
+    print(f"Record three shares of {SHARE_WORDS} words. Any two restore the identity.")
+    print(f"The recipient is in {RECIPIENT}; seal needs no shares.")
+    print("The secret was generated, used once, and discarded.")
 
 
-def _find_wrapped_key(selected: Path, fingerprint: str) -> bytes:
-    """Find the wrapped key beside the Codes or in the config directory."""
-    for candidate in (selected / WRAPPED_NAME, selected.parent / WRAPPED_NAME):
-        if not candidate.is_file():
-            continue
-        marker = candidate.with_name(WRAPPED_NAME + FINGERPRINT_SUFFIX)
-        if marker.is_file() and marker.read_text().strip() == fingerprint:
-            return candidate.read_bytes()
-    if PRIVATE_WRAPPED.exists():
-        return PRIVATE_WRAPPED.read_bytes()
+def _find_recipient(selected: Path) -> str:
+    """Find the recipient beside the unlocked Codes or in the config directory."""
+    for candidate in (selected / RECIPIENT_NAME, selected.parent / RECIPIENT_NAME, RECIPIENT):
+        if candidate.is_file():
+            return candidate.read_text().strip()
     raise SystemExit(
-        f"wrapped private key missing: put {WRAPPED_NAME} beside the unlocked Codes "
-        f"or restore {PRIVATE_WRAPPED}"
+        f"recipient missing: put {RECIPIENT_NAME} beside the unlocked Codes "
+        f"or run setup to create {RECIPIENT}"
     )
 
 
 def do_seal(source: str, bundle: str) -> None:
-    """Encrypt a directory with the public key and write a self-contained bundle."""
-    if not PUBLIC_KEY.exists():
-        raise SystemExit(f"public key missing: {PUBLIC_KEY}")
+    """Encrypt a directory to the recipient and write a self-contained bundle."""
     if not source and not sys.stdin.isatty():
         source = ask("Directory to seal:", mode="dir", start=OUTDIR)
     selected = Path(source).expanduser()
@@ -365,73 +373,36 @@ def do_seal(source: str, bundle: str) -> None:
         raise SystemExit(f"source missing: {source_path}")
     if not any(path.is_file() for path in source_path.rglob("*")):
         raise SystemExit(f"source contains no files: {source_path}")
+    recipient = _find_recipient(selected)
 
     inner = io.BytesIO()
     with tarfile.open(fileobj=inner, mode="w") as tar:
         tar.add(source_path, arcname="Codes")
-
-    with tempfile.TemporaryDirectory(prefix="backup-key-seal-") as home:
-        os.chmod(home, 0o700)
-        gpg(["--import", str(PUBLIC_KEY)], home=home)
-        listing = gpg(["--with-colons", "--list-keys"], home=home).decode()
-        fingerprint = ""
-        for line in listing.splitlines():
-            if line.startswith("fpr:"):
-                fingerprint = line.split(":")[9]
-                break
-        encrypted = gpg([
-            "--encrypt", "--recipient", fingerprint,
-            "--set-filename", "", "--cipher-algo", "AES256",
-        ], home=home, data=inner.getvalue())
-
-    wrapped = _find_wrapped_key(selected, fingerprint)
-    written = _write_bundle(bundle, wrapped, encrypted)
+    encrypted = run_tool([AGE, "-r", recipient], data=inner.getvalue())
+    written = _write_bundle(bundle, (recipient + "\n").encode(), encrypted)
     print("Sealed", written)
 
 
-def do_pack(archive: str, bundle: str) -> None:
-    """Package an existing encrypted archive and the wrapped key into a bundle."""
-    archive_path = Path(archive).expanduser()
-    if not archive_path.is_file():
-        raise SystemExit(f"archive missing: {archive_path}")
-    if not PRIVATE_WRAPPED.exists():
-        raise SystemExit(f"wrapped private key missing: {PRIVATE_WRAPPED}")
-    encrypted = archive_path.read_bytes()
-    wrapped = PRIVATE_WRAPPED.read_bytes()
-    written = _write_bundle(bundle, wrapped, encrypted)
-    read_wrapped, read_encrypted = _read_bundle(str(written))
-    if (hashlib.sha256(read_wrapped).digest() != hashlib.sha256(wrapped).digest()
-            or hashlib.sha256(read_encrypted).digest() != hashlib.sha256(encrypted).digest()):
-        raise SystemExit("bundle verification failed; the old archive was not touched")
-    print("Packed and verified", written)
+def _unlock_identity(recipient: str) -> str:
+    """Ask for shares until they derive the bundle's identity."""
+    for attempt in range(OPEN_ATTEMPTS):
+        identity = derive_identity(get_two_shares())
+        if recipient_of(identity) == recipient:
+            return identity
+        if attempt < OPEN_ATTEMPTS - 1:
+            print("Shares did not unlock the backup. Try again.", file=sys.stderr)
+    raise SystemExit("could not unlock the backup with the supplied shares")
 
 
 def do_open(bundle: str, outdir: str) -> None:
-    """Unwrap the private key from the bundle and decrypt the Codes archive."""
-    wrapped, encrypted = _read_bundle(bundle)
-    for attempt in range(3):
-        key = get_two_shares().hex()
-        private = gpg([
-            "--pinentry-mode", "loopback", "--passphrase", key,
-            "--decrypt",
-        ], data=wrapped, check=False)
-        if private:
-            break
-        if attempt < 2:
-            print("Shares did not unlock the backup. Try again.", file=sys.stderr)
-    else:
-        raise SystemExit("could not unwrap the private key with the supplied shares")
-
-    with tempfile.TemporaryDirectory(prefix="backup-key-open-") as home:
-        os.chmod(home, 0o700)
-        gpg(["--import"], home=home, data=private)
-        listing = gpg(["--with-colons", "--list-secret-keys"], home=home).decode()
-        fingerprint = ""
-        for line in listing.splitlines():
-            if line.startswith("fpr:"):
-                fingerprint = line.split(":")[9]
-                break
-        data = gpg(["--decrypt"], home=home, data=encrypted)
+    """Derive the identity from two shares and decrypt the Codes archive."""
+    recipient, encrypted = _read_bundle(bundle)
+    identity = _unlock_identity(recipient)
+    with tempfile.NamedTemporaryFile(prefix="codes-", suffix=".age") as ciphertext:
+        ciphertext.write(encrypted)
+        ciphertext.flush()
+        # The identity goes through stdin, so it never touches the disk
+        data = run_tool([AGE, "-d", "-i", "-", ciphertext.name], data=identity.encode())
 
     out = Path(outdir)
     if out == Path(OUTDIR):
@@ -443,22 +414,18 @@ def do_open(bundle: str, outdir: str) -> None:
         out.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         tar.extractall(out, filter="data")
-    key_file = out / WRAPPED_NAME
-    key_file.write_bytes(wrapped)
-    key_file.chmod(0o600)
-    (out / (WRAPPED_NAME + FINGERPRINT_SUFFIX)).write_text(fingerprint + "\n")
+    (out / RECIPIENT_NAME).write_text(recipient + "\n")
     print("Output:", out)
     open_with_o(str(out))
 
 
 def do_test() -> None:
     """Prove that a copied bundle opens with two shares and no local key files."""
-    global CONFIG, PUBLIC_KEY, PRIVATE_WRAPPED
+    global CONFIG, RECIPIENT
     with tempfile.TemporaryDirectory(prefix="backup-key-test-") as root:
         base = Path(root)
         CONFIG = base / "config"
-        PUBLIC_KEY = CONFIG / "codes-public.asc"
-        PRIVATE_WRAPPED = CONFIG / "codes-private.gpg"
+        RECIPIENT = CONFIG / RECIPIENT_NAME
 
         setup_output = io.StringIO()
         with contextlib.redirect_stdout(setup_output):
@@ -471,11 +438,12 @@ def do_test() -> None:
         ]
         if len(shares) != SHARE_COUNT:
             raise SystemExit("self-test failed: setup did not print three shares")
+        if not RECIPIENT.read_text().startswith("age1pq1"):
+            raise SystemExit("self-test failed: recipient is not post-quantum")
 
         source = base / "Codes"
         source.mkdir()
-        payload = b"self-test payload"
-        (source / "probe.txt").write_bytes(payload)
+        (source / "probe.txt").write_bytes(b"self-test payload")
         bundle = base / "codes-backup.tar"
         with contextlib.redirect_stdout(io.StringIO()):
             do_seal(str(source), str(bundle))
@@ -483,12 +451,11 @@ def do_test() -> None:
         copied = base / "copied" / "bundle.tar"
         copied.parent.mkdir()
         shutil.copyfile(bundle, copied)
-        public_backup = base / "public-backup.asc"
-        shutil.copyfile(PUBLIC_KEY, public_backup)
-        PUBLIC_KEY.unlink()
-        PRIVATE_WRAPPED.unlink()
+        RECIPIENT.unlink()
 
+        # A wrong pair first: shares 1 and 2 swapped in their labels
         answers = iter([
+            f"2 {shares[0]}", f"1 {shares[1]}",
             f"3 {shares[2]}", f"1 {shares[0]}",
             f"1 {shares[0]}", f"2 {shares[1]}",
         ])
@@ -498,14 +465,12 @@ def do_test() -> None:
         globals()["open_with_o"] = lambda path: None
         try:
             out = base / "unlocked"
-            with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
                 do_open(str(copied), str(out))
-            if not (out / WRAPPED_NAME).is_file():
-                raise SystemExit("self-test failed: wrapped key was not written to unlock")
-            if not (out / (WRAPPED_NAME + FINGERPRINT_SUFFIX)).is_file():
-                raise SystemExit("self-test failed: key fingerprint was not written")
+            if not (out / RECIPIENT_NAME).is_file():
+                raise SystemExit("self-test failed: recipient was not written to unlock")
 
-            shutil.copyfile(public_backup, PUBLIC_KEY)
             (out / "Codes" / "probe.txt").write_bytes(b"edited payload")
             second = base / "second.tar"
             with contextlib.redirect_stdout(io.StringIO()):
@@ -517,11 +482,10 @@ def do_test() -> None:
             globals()["ask"] = original_ask
             globals()["open_with_o"] = original_open
 
-        if (out / "Codes" / "probe.txt").read_bytes() != b"edited payload":
-            raise SystemExit("self-test failed: edited content differs")
         if (reopened / "Codes" / "probe.txt").read_bytes() != b"edited payload":
             raise SystemExit("self-test failed: second bundle did not restore edits")
-        print("self-test passed: unlock writes the key, and reseal needs no local key files")
+        print("self-test passed: wrong shares are refused, unlock writes the recipient, "
+              "and reseal needs no local key files")
 
 
 if __name__ == "__main__":
@@ -533,11 +497,6 @@ if __name__ == "__main__":
             sys.argv[2] if len(sys.argv) > 2 else "",
             sys.argv[3] if len(sys.argv) > 3 else BUNDLE,
         )
-    elif mode == "pack":
-        do_pack(
-            sys.argv[2] if len(sys.argv) > 2 else ARCHIVE,
-            sys.argv[3] if len(sys.argv) > 3 else BUNDLE,
-        )
     elif mode == "open":
         do_open(
             sys.argv[2] if len(sys.argv) > 2 else BUNDLE,
@@ -546,4 +505,4 @@ if __name__ == "__main__":
     elif mode == "test":
         do_test()
     else:
-        raise SystemExit("usage: backup-key.py setup|seal|pack|open|test")
+        raise SystemExit("usage: backup-key.py setup|seal|open|test")
