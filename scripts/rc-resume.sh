@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Bring lost Remote Control sessions back: resume each local transcript in a
 # detached tmux session with Remote Control on. Each one shows up in
-# claude.ai/code as a new session that holds the old conversation.
+# claude.ai/code as a new session that holds the old conversation and title.
+# Run it by hand: the list also shows sessions that are still alive.
 #
 #   rc-resume.sh list [hours]   transcripts changed in the last hours (default 48)
 #   rc-resume.sh <uuid>...      resume these local session UUIDs
@@ -20,26 +21,35 @@ transcript_of() {
     printf '%s\n' "${matches[0]}"
 }
 
+# jq ends with SIGPIPE when head stops reading; with pipefail that is no error
 cwd_of() {
-    jq -r 'select(.cwd) | .cwd' "$1" | head -1
+    jq -r 'select(.cwd) | .cwd' "$1" | head -1 || true
+}
+
+title_of() {
+    jq -r 'select(.type == "custom-title") | .customTitle' "$1" | tail -1
 }
 
 first_prompt_of() {
     jq -r 'select(.type == "user" and (.message.content | type) == "string")
-        | .message.content' "$1" 2>/dev/null | head -1 | tr '\n' ' ' | cut -c1-"$PREVIEW_CHARS"
+        | .message.content' "$1" 2>/dev/null | head -1 | tr '\n' ' ' | cut -c1-"$PREVIEW_CHARS" || true
 }
 
 list_recent() {
-    local minutes=$(( ${1:-$DEFAULT_HOURS} * 60 )) file
+    local minutes=$(( ${1:-$DEFAULT_HOURS} * 60 )) file uuid label state
     find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -mmin -"$minutes" -printf '%T@ %p\n' \
         | sort -rn | while read -r _ file; do
-            printf '%s  %s  %s\n' "$(basename "$file" .jsonl)" \
-                "$(cwd_of "$file")" "$(first_prompt_of "$file")"
+            uuid="$(basename "$file" .jsonl)"
+            label="$(title_of "$file")"
+            [[ -n "$label" ]] || label="$(first_prompt_of "$file")"
+            state="$(date -r "$file" '+%m-%d %H:%M')"
+            tmux has-session -t "rc-${uuid:0:8}" 2>/dev/null && state="resumed"
+            printf '%s  %-11s  %s  %s\n' "$uuid" "$state" "$(cwd_of "$file")" "$label"
         done
 }
 
 resume_one() {
-    local uuid="$1" file cwd name
+    local uuid="$1" file cwd name title
     file="$(transcript_of "$uuid")" || return 1
     cwd="$(cwd_of "$file")"
     name="rc-${uuid:0:8}"
@@ -47,12 +57,14 @@ resume_one() {
         echo "SKIP $uuid: tmux session $name already runs"
         return 0
     fi
-    tmux new-session -d -s "$name" -c "$cwd" "$CLAUDE" --resume "$uuid" --remote-control
-    echo "RESUMED $uuid in $cwd as tmux $name"
+    title="$(title_of "$file")"
+    tmux new-session -d -s "$name" -c "$cwd" \
+        "$CLAUDE" --resume "$uuid" --remote-control ${title:+"$title"}
+    echo "RESUMED $uuid in $cwd as tmux $name${title:+, title \"$title\"}"
 }
 
 case "${1:-}" in
-    ""|-h|--help) sed -n '6,9p' "$0" ;;
+    ""|-h|--help) sed -n '7,10p' "$0" ;;
     list) list_recent "${2:-}" ;;
     *) status=0; for uuid in "$@"; do resume_one "$uuid" || status=1; done; exit "$status" ;;
 esac
