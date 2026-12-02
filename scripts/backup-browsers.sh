@@ -76,13 +76,18 @@ for name in "${CACHE_NAMES[@]}"; do
     exclude_args+=(--exclude="*/$name/*" --exclude="*/$name")
 done
 
-if tar -C / -cf - "${exclude_args[@]}" -T "$MANIFEST" 2>/dev/null \
+# GNU tar exits 1 when a file changed while it was read, as in a running
+# browser. The archive is still complete; only a status of 2 is fatal.
+TAR_FILES_CHANGED=1
+tar -C / -cf - "${exclude_args[@]}" -T "$MANIFEST" 2>/dev/null \
     | gzip -6 \
     | gpg --batch --yes --trust-model always --encrypt \
-        "${recipients[@]}" -o "$OUT" 2>/dev/null; then
-    echo "ENCRYPTED $OUT"
-    ls -lh "$OUT"
-else
-    echo "FAILED browser archive"
+        "${recipients[@]}" -o "$OUT" 2>/dev/null
+statuses=("${PIPESTATUS[@]}")
+if [[ ${statuses[0]} -gt $TAR_FILES_CHANGED || ${statuses[1]} -ne 0 || ${statuses[2]} -ne 0 ]]; then
+    echo "FAILED browser archive (tar ${statuses[0]}, gzip ${statuses[1]}, gpg ${statuses[2]})"
     exit 1
 fi
+[[ ${statuses[0]} -eq $TAR_FILES_CHANGED ]] && echo "WARN some browser files changed while archived"
+echo "ENCRYPTED $OUT"
+ls -lh "$OUT"

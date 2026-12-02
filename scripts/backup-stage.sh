@@ -139,11 +139,13 @@ else
     echo "SKIP guides archive: need $GUIDES_SOURCE and $GUIDES_RECIPIENT_FILE"
 fi
 
+failed=0
 if [[ -x /home/rad1an/dotfiles/scripts/backup-browsers.sh ]]; then
-    /home/rad1an/dotfiles/scripts/backup-browsers.sh
+    /home/rad1an/dotfiles/scripts/backup-browsers.sh || failed=1
 fi
 
 ( cd "$STAGE" && find GitBundles Archive -type f -print0 \
     | sort -z | xargs -0 -r sha256sum ) > "$STAGE/SHA256SUMS"
 date -Is > "$STAGE/LAST-RUN"
 echo "STAGED $STAGE"
+exit "$failed"

@@ -674,7 +674,7 @@ class Tray(QObject):
         )
 
     def open_folder(self):
-        subprocess.Popen(["xdg-open", "/hdd/backup-staging"])
+        subprocess.Popen(["xdg-open", "/hdd/drive/Backups/staged"])
 
     def remember_flash_drives(self):
         self.seen_drives = {drive["key"] for drive in list_flash_drives()}
