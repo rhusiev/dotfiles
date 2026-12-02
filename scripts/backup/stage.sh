@@ -17,7 +17,7 @@ PATHS_FILE="$CONFIG_DIR/encrypted-paths.txt"
 GUIDES_SOURCE="/home/rad1an/.local/share/ai-guides"
 # Exported for browsers.sh. The matching identity is in Bitwarden only
 export AGE="${AGE:-/usr/bin/age}"
-export AGE_RECIPIENT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/backup/backup-recipient.txt"
+export AGE_RECIPIENT_FILE="$CONFIG_DIR/backup-recipient.txt"
 
 mkdir -p "$BUNDLES" "$ARCHIVE"
 

@@ -7,7 +7,7 @@ ARCHIVE_DIR=/hdd/drive/Backups/staged/Archive
 OUT="$ARCHIVE_DIR/browser-profiles.tar.gz.age"
 MANIFEST=/hdd/backup-staging/browser-profiles.paths
 AGE="${AGE:-/usr/bin/age}"
-AGE_RECIPIENT_FILE="${AGE_RECIPIENT_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/backup/backup-recipient.txt}"
+AGE_RECIPIENT_FILE="${AGE_RECIPIENT_FILE:-/hdd/drive/Backups/backup-config/backup-recipient.txt}"
 
 MULLVAD_ROOT="/home/rad1an/.var/app/net.mullvad.MullvadBrowser/.mullvad-browser/.mullvad/mullvadbrowser"
 ZEN_ROOT="/home/rad1an/.var/app/app.zen_browser.zen/.zen"

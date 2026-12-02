@@ -39,7 +39,8 @@ BUNDLE = "/hdd/drive/Backups/codes-backup.tar"
 INNER_NAME = "codes.tar.age"
 RECIPIENT_NAME = "codes-recipient.txt"
 OUTDIR = str(Path(tempfile.gettempdir()) / "codes-unlock")
-CONFIG = Path.home() / ".config" / "backup"
+# Public keys live beside the backups, so Nextcloud brings them to a new machine
+CONFIG = Path("/hdd/drive/Backups/backup-config")
 RECIPIENT = CONFIG / RECIPIENT_NAME
 PROMPT_SCRIPT = str(Path(__file__).resolve().parent / "prompt.py")
 AGE = os.environ.get("AGE", "/usr/bin/age")
