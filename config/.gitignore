@@ -82,3 +82,5 @@
 !/vlc
 !/xsettingsd
 !/zsh
+!/systemd
+/systemd/user/*.wants/

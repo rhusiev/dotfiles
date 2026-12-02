@@ -1,0 +1,10 @@
+[Unit]
+Description=Stage backups every two days
+
+[Timer]
+OnCalendar=*-*-1/2 12:00
+Persistent=true
+AccuracySec=1h
+
+[Install]
+WantedBy=timers.target
