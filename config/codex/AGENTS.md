@@ -25,7 +25,7 @@ Before reasoning, drafting, delegating or acting on a task, read its topics in `
 | Review someone's change, or draft a commit, issue reply, MR/PR description or thread comment | `reviews.md`. Check findings against the actual scope and evidence |
 | Orchestrate a project, or pause or resume its agents | `orchestration.md`. One isolated worktree and bounded scope per worker. Verify their work yourself before merging |
 | Touch a shared device, bench, port or other named resource | `locks.md`. `agent-lock run` for every access, even under a lease. Release before waiting. Never break another holder's lock without my approval |
-| Create, attach, update or close a local guide | `guides.md`. Never push a guide. Contributor docs go in the project |
+| Create, attach, update or close a local guide | `guides.md`. Push guide commits only to the private guides repository. Contributor docs go in the project |
 | Install, change or debug instruction loading, a hook or an approval boundary | `agent-controls.md`. For installation, also the dotfiles README |
 | Run costly checks that need source or binary identity, compare measurements, or cite log bytes | `agent-evidence.md` |
 
@@ -57,7 +57,7 @@ Before reasoning, drafting, delegating or acting on a task, read its topics in `
 
 ## Shared configuration
 
-- Employer and machine details go in untracked `work.md`, never public dotfiles. Transferable rules go in these files
+- Employer and machine details go in `work.md`, never public dotfiles. It lives in the private guides repository: `~/.config/claude/work.md` is a symlink to `~/.local/share/ai-guides/work.md`. It describes the laptop: in a cloud session, apply only what fits there. Transferable rules go in these files
 - When changing these files: compare authorized existing copies, keep Claude and Codex byte-identical, keep the Copilot and OpenCode symlinks, review the runtime mappings. Install topic files in the shared reference directory before switching an entry point. Never replace another checkout's live edits
 
 @work.md
