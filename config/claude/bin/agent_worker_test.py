@@ -196,7 +196,7 @@ class AgentWorkerTest(unittest.TestCase):
             self.run_cli("send", "oc", "first")
         self.assertEqual([slot["kind"] for slot in agent_caps.load_slots().values()],
                          ["opencode"])
-        code, _, error = self.run_cli("send", "oc", "second")
+        code, _, error = self.run_cli("send", "oc", "second", "--force")
         self.assertEqual(code, 1)
         self.assertIn("opencode 1/1 busy", error)
         self.assertEqual(self.calls(), [])
