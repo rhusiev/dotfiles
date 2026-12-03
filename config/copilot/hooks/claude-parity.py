@@ -264,6 +264,9 @@ def post_tool(event: dict) -> dict:
     from instruction_state import after_tool
 
     after_tool(event, "copilot")
+    from plan_gate import verify_read
+
+    verify_read(event, "copilot")
     output = result(call_hook(load_hook("escalation-notify.py"), event))
     pending = recovery_path(event)
     if pending.is_file():

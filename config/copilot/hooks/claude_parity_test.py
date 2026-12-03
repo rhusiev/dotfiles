@@ -168,16 +168,29 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertTrue(other.exists())
 
     def test_plan_gate_and_native_read(self) -> None:
-        """Only a call naming the active plan clears its read gate."""
+        """Only a verified native view of the whole plan clears its read gate."""
         plan = self.bind()
         header = self.hook("sessionStart", source="startup")["additionalContext"]
         self.assertIn(f"ACTIVE PLAN FILE: {plan}", header)
         self.assertNotIn("Do not inject this body", header)
         denied = self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"})
         self.assertEqual(denied["permissionDecision"], "deny")
-        self.assertEqual(
-            self.hook("preToolUse", toolName="view", toolArgs={"path": str(plan)}), {},
-        )
+        for first, text in ((1, "# Private test plan"), (2, "Do not inject this body")):
+            arguments = {"path": str(plan), "view_range": [first, first]}
+            self.assertEqual(self.hook(
+                "preToolUse", toolName="view", toolCallId=f"plan-{first}",
+                toolArgs=arguments,
+            ), {})
+            self.hook(
+                "postToolUse", toolName="view", toolCallId=f"plan-{first}",
+                toolArgs=arguments,
+                toolResult={"resultType": "success", "textResultForLlm": text},
+            )
+            if first == 1:
+                denied = self.hook(
+                    "preToolUse", toolName="bash", toolArgs={"command": "pwd"},
+                )
+                self.assertIn("Unread lines: 2-2", denied["permissionDecisionReason"])
         self.assertEqual(
             self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"}), {},
         )

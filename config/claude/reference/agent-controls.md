@@ -21,7 +21,7 @@ These checks use the existing plan or task state. No approval database, permissi
 
 State per runtime lives in `~/.local/share/ai-sessions/.instructions`: JSON with acknowledged SHA256 digests and pending read identities, plus owner-only snapshots of acknowledged source bytes, the injected startup baseline included. These files contain instruction text: never copy them into logs or publish them
 
-Each callback holds a per-runtime/session lock for its whole state transaction (atomic replacement alone does not protect concurrent updates), but not while the tool reads the source. Parallel chunks and different files keep separate pending records and coverage. Only cooperating callbacks use this advisory lock. Never delete a shared lock inode. The legacy plan gate is separate, with its own bounded fail-open policy
+Each callback holds a per-runtime/session lock for its whole state transaction (atomic replacement alone does not protect concurrent updates), but not while the tool reads the source. Parallel chunks and different files keep separate pending records and coverage. Only cooperating callbacks use this advisory lock. Never delete a shared lock inode. The plan gate is separate, with its own bounded fail-open policy. It uses the same request pairing and result verification: only gap-free coverage of the current plan version clears it, and an edit restarts coverage. A path mention or partial read never clears it. Each refusal names the plan size and unread line ranges. OpenCode's port still clears on a path mention
 
 1. A real session-start event sets the injected baseline
 2. Before each supported main-agent tool call, the hook compares global sources with it

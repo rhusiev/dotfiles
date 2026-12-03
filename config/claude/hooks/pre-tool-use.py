@@ -3,7 +3,7 @@
 
 An instruction can be overlooked; a wall cannot. SessionStart arms a gate
 whenever a plan is bound, and this hook denies tool calls until one of them
-names the plan file. That turns "re-read the plan after compaction" from a rule
+reads the whole plan file, verified byte for byte. That turns "re-read the plan after compaction" from a rule
 the agent has to remember into the only move available
 
 The gate fails open on purpose. A deadlocked session is worse than the bug it
@@ -32,6 +32,7 @@ from plan_state import (  # noqa: E402
     write_atomically,
 )
 from plan_state import gate_path as gate_file  # noqa: E402
+from plan_gate import is_plan_read, record_read, unread_summary  # noqa: E402
 
 ALLOW = 0
 MAX_SYNC_SLEEP_S = 30
@@ -136,22 +137,6 @@ def blocking_sleep_reason(event: dict) -> str:
     )
 
 
-def mentions(payload: object, needle: str) -> bool:
-    """Whether a tool input names this path anywhere inside it.
-
-    The input is walked rather than string-matched as a whole, so a Read with
-    ``file_path`` and a Bash with ``cat <path>`` both satisfy the gate. That is
-    deliberate: the point is a forcing function, not an adversarial control.
-    """
-    if isinstance(payload, str):
-        return needle in payload
-    if isinstance(payload, dict):
-        return any(mentions(value, needle) for value in payload.values())
-    if isinstance(payload, list):
-        return any(mentions(value, needle) for value in payload)
-    return False
-
-
 def deny(reason: str) -> None:
     """Refuse this tool call and tell the agent exactly how to clear the gate."""
     print(
@@ -173,7 +158,7 @@ def denial_reason(gate: dict) -> str:
     tail = gate.get("tail")
     lines = [
         "BLOCKED: you have not read this session's plan from disk yet.",
-        f"Read it now, and nothing else first: cat {plan}",
+        f"Read all of it now, and nothing else first: {plan}",
     ]
     if tail:
         lines.append(
@@ -187,8 +172,10 @@ def denial_reason(gate: dict) -> str:
         )
     lines.append(
         "The plan body is not in your context: the SessionStart channel "
-        "truncates, so it was never sent. This gate clears as soon as a tool "
-        "call names the plan path.",
+        "truncates, so it was never sent. This gate clears only after verified, "
+        "gap-free reads of the whole current version. A path mention, a partial "
+        "or truncated read, or a read of an older version does not count. "
+        + unread_summary(gate),
     )
     return " ".join(lines)
 
@@ -218,8 +205,8 @@ def main() -> None:
         disarm_gate(session_id)
         return
 
-    if mentions(event.get("tool_input"), gate["plan"]):
-        disarm_gate(session_id)
+    if is_plan_read(event, gate):
+        record_read(event, gate)
         return
 
     same_batch = now - gate.get("batch_started_at", 0) < GATE_BATCH_WINDOW_S

@@ -13,6 +13,7 @@ from instruction_state import (
     read_path,
     startup_status,
 )
+from plan_gate import verify_read
 
 
 def main() -> None:
@@ -28,6 +29,7 @@ def main() -> None:
             output = before_tool(event, runtime) or {}
         elif phase == "post":
             after_tool(event, runtime)
+            verify_read(event, runtime)
         else:
             raise ValueError("Unsupported instruction hook event")
     except (OSError, ValueError, KeyError, TypeError) as error:
