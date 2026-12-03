@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shlex
+import sys
 from pathlib import Path
 
 from instruction_state import (
+    RUNTIMES,
     add_coverage,
+    artifact_path,
     metadata_matches,
     native_view_request,
     read_key,
@@ -20,10 +25,109 @@ from instruction_state import (
     requested_span,
     response_text,
     returned_range_matches,
+    sources,
 )
-from plan_state import disarm_gate, gate_path, load_gate, write_atomically
+from plan_state import disarm_gate, gate_path, load_gate, plan_for, write_atomically
 
 COPILOT_CHUNK_BYTES = 15_000
+PLAN_MAX_BYTES = 56_000
+PLAN_INPUT_END = "END_COMPACTED_PLAN"
+
+
+def plan_size(plan: Path) -> int:
+    """Return the plan size, leaving a missing plan to the normal recovery path."""
+    try:
+        return plan.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def compaction_reason(plan: Path, size: int, session_id: str) -> str:
+    """Explain how to recover without loading the oversized plan."""
+    return (
+        f"Plan is {size:,} bytes, over the {PLAN_MAX_BYTES:,}-byte limit. "
+        f"Compact {plan} first. Do not read the whole oversized plan. "
+        f"Read only needed sections, at most {COPILOT_CHUNK_BYTES:,} bytes per "
+        f"Read/view call, or use `{prefix_command(plan)}` for the prefix. "
+        f"Preserve live state in a plan of at most {PLAN_MAX_BYTES:,} bytes. "
+        "Use Write on the bound plan, or replace it atomically with this shell form:\n"
+        f"{replace_header(session_id)}\ncompacted plan text\n{PLAN_INPUT_END}\n"
+        "Then read the entire compacted version from disk."
+    )
+
+
+def prefix_command(plan: Path) -> str:
+    """Return the exact shell command accepted for a bounded plan preview."""
+    return shlex.join(("head", "-c", str(COPILOT_CHUNK_BYTES), str(plan)))
+
+
+def replace_header(session_id: str) -> str:
+    """Return the fixed command and quoted here-document opener."""
+    command = shlex.join(("python3", str(Path(__file__).absolute()), session_id))
+    return f"{command} <<'{PLAN_INPUT_END}'"
+
+
+def valid_replacement(text: str) -> bool:
+    """Require a nonempty replacement that fits the plan limit."""
+    return bool(text.strip()) and "\0" not in text and len(text.encode()) <= PLAN_MAX_BYTES
+
+
+def is_replacement_command(command: object, session_id: str) -> bool:
+    """Allow one literal here-document, without substitutions or trailing commands."""
+    if not isinstance(command, str):
+        return False
+    header, _, payload = command.partition("\n")
+    text, separator, end = payload.removesuffix("\n").rpartition("\n")
+    return (
+        header == replace_header(session_id)
+        and bool(separator)
+        and end == PLAN_INPUT_END
+        and PLAN_INPUT_END not in text.split("\n")
+        and valid_replacement(text + "\n")
+    )
+
+
+def is_instruction_read(event: dict, path: Path) -> bool:
+    """Allow reads needed to clear a separate instruction-freshness refusal."""
+    path = path.resolve()
+    for runtime in RUNTIMES:
+        for source in sources(runtime, event.get("cwd")):
+            diff = artifact_path(event, runtime, source, "diff").resolve()
+            if path in (source.resolve(), diff):
+                return True
+    return False
+
+
+def allows_compaction_tool(event: dict, plan: Path) -> bool:
+    """Allow only bounded previews, plan updates, and instruction recovery."""
+    name = event.get("tool_name")
+    args = event.get("tool_input") or {}
+    if not isinstance(args, dict):
+        return False
+    if name == "Write":
+        text = args.get("content")
+        return args.get("file_path") == str(plan) and (
+            isinstance(text, str) and valid_replacement(text)
+        )
+    if name in {"Bash", "exec_command"}:
+        command = args.get("command", args.get("cmd"))
+        if command == prefix_command(plan) or is_replacement_command(
+            command, event["session_id"],
+        ):
+            return True
+
+    path = read_path(event)
+    if path is None:
+        return False
+    if path.resolve() != plan.resolve():
+        return is_instruction_read(event, path)
+    if name != "Read" or args.get("limit") is None:
+        return False
+    try:
+        start, end, _ = requested_span(event, plan.read_bytes())
+    except ValueError:
+        return False
+    return end - start <= COPILOT_CHUNK_BYTES
 
 
 def save_gate(session_id: str, gate: dict) -> None:
@@ -102,3 +206,31 @@ def unread_summary(gate: dict) -> str:
         f"Plan is {len(data)} bytes, {last_line} lines. Unread lines: {ranges}. "
         f"Copilot: view_range chunks of at most ~{COPILOT_CHUNK_BYTES} bytes"
     )
+
+
+def replace_plan(session_id: str, text: str) -> None:
+    """Atomically replace only the bound, oversized plan with a smaller version."""
+    if not re.fullmatch(r"[\w-]+", session_id):
+        raise SystemExit("Invalid session ID")
+    plan = plan_for(session_id)
+    gate = load_gate(session_id)
+    if (
+        plan is None
+        or gate is None
+        or gate.get("plan") != str(plan)
+        or plan.is_symlink()
+        or plan_size(plan) <= PLAN_MAX_BYTES
+    ):
+        raise SystemExit("No oversized regular plan is bound to this session")
+    if not valid_replacement(text):
+        raise SystemExit(f"Replacement must be nonempty and at most {PLAN_MAX_BYTES} bytes")
+    write_atomically(plan, text.encode())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: plan_gate.py SESSION_ID < compacted-plan.md")
+    data = sys.stdin.buffer.read(PLAN_MAX_BYTES + 1)
+    if len(data) > PLAN_MAX_BYTES:
+        raise SystemExit(f"Replacement exceeds {PLAN_MAX_BYTES} bytes")
+    replace_plan(sys.argv[1], data.decode())

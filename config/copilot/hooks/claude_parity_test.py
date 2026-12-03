@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -194,6 +195,29 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(
             self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"}), {},
         )
+
+    def test_oversized_plan_startup_and_recovery_tools(self) -> None:
+        plan = self.bind()
+        plan.write_text("x\n" * 30_000)
+        header = self.hook("sessionStart", source="startup")["additionalContext"]
+        self.assertIn("60,000 bytes, over the 56,000-byte limit", header)
+        self.assertNotIn(f"cat {plan}", header)
+        full = self.hook("preToolUse", toolName="view", toolArgs={"path": str(plan)})
+        self.assertIn(f"Compact {plan} first", full["permissionDecisionReason"])
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="view",
+            toolArgs={"path": str(plan), "view_range": [1, 1]},
+        ), {})
+        script = self.home / ".config" / "claude" / "hooks" / "plan_gate.py"
+        text = "Keep the user's current decision and the literal $(pwd)\n"
+        helper = shlex.join(["python3", str(script), KEY])
+        command = f"{helper} <<'END_COMPACTED_PLAN'\n{text}END_COMPACTED_PLAN"
+        self.assertIn(helper, header)
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="bash", toolArgs={"command": command},
+        ), {})
+        subprocess.run(["sh", "-c", command], env=self.environment, check=True)
+        self.assertEqual(plan.read_text(), text)
 
     def test_gate_denial_limit_and_expiration(self) -> None:
         """Four refusals and the one-hour limit retain Claude's fail-open behavior."""

@@ -3,14 +3,11 @@
 
 An instruction can be overlooked; a wall cannot. SessionStart arms a gate
 whenever a plan is bound, and this hook denies tool calls until one of them
-reads the whole plan file, verified byte for byte. That turns "re-read the plan after compaction" from a rule
-the agent has to remember into the only move available
+reads the whole plan file, verified byte for byte. Oversized plans must be
+compacted first with bounded recovery tools
 
-The gate fails open on purpose. A deadlocked session is worse than the bug it
-prevents, so it arms only when a plan is actually bound, disarms itself after a
-few refused batches and after an hour, and treats any internal error as
-permission to proceed. The worst case is one wasted round trip. Refusals of one
-parallel batch count once, so a single batch cannot spend every denial
+The full-read gate fails open after a few refused batches or an hour. Refusals
+of one parallel batch count once. Internal errors also fail open
 """
 
 from __future__ import annotations
@@ -32,7 +29,16 @@ from plan_state import (  # noqa: E402
     write_atomically,
 )
 from plan_state import gate_path as gate_file  # noqa: E402
-from plan_gate import is_plan_read, record_read, unread_summary  # noqa: E402
+from plan_gate import (  # noqa: E402
+    PLAN_MAX_BYTES,
+    allows_compaction_tool,
+    compaction_reason,
+    is_plan_read,
+    plan_size,
+    record_read,
+    save_gate,
+    unread_summary,
+)
 
 ALLOW = 0
 MAX_SYNC_SLEEP_S = 30
@@ -199,7 +205,23 @@ def main() -> None:
     if gate is None or "plan" not in gate:
         return
 
+    plan = Path(gate["plan"])
+    size = plan_size(plan)
     now = datetime.now().timestamp()
+    if size > PLAN_MAX_BYTES:
+        if not gate.get("compaction_required"):
+            gate["compaction_required"] = True
+            save_gate(session_id, gate)
+        if not allows_compaction_tool(event, plan):
+            deny(f"BLOCKED: {compaction_reason(plan, size, session_id)}")
+        return
+
+    if gate.pop("compaction_required", False):
+        for key in ("pending", "coverage", "batch_started_at"):
+            gate.pop(key, None)
+        gate.update(armed_at=now, denials=0)
+        save_gate(session_id, gate)
+
     age_s = now - gate.get("armed_at", 0)
     if age_s > GATE_MAX_AGE_S:
         disarm_gate(session_id)

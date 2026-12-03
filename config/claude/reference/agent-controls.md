@@ -21,7 +21,7 @@ These checks use the existing plan or task state. No approval database, permissi
 
 State per runtime lives in `~/.local/share/ai-sessions/.instructions`: JSON with acknowledged SHA256 digests and pending read identities, plus owner-only snapshots of acknowledged source bytes, the injected startup baseline included. These files contain instruction text: never copy them into logs or publish them
 
-Each callback holds a per-runtime/session lock for its whole state transaction (atomic replacement alone does not protect concurrent updates), but not while the tool reads the source. Parallel chunks and different files keep separate pending records and coverage. Only cooperating callbacks use this advisory lock. Never delete a shared lock inode. The plan gate is separate, with its own bounded fail-open policy. It uses the same request pairing and result verification: only gap-free coverage of the current plan version clears it, and an edit restarts coverage. A path mention or partial read never clears it. Each refusal names the plan size and unread line ranges. OpenCode's port still clears on a path mention
+Each callback holds a per-runtime/session lock for its whole state transaction (atomic replacement alone does not protect concurrent updates), but not while the tool reads the source. Parallel chunks and different files keep separate pending records and coverage. Only cooperating callbacks use this advisory lock. Never delete a shared lock inode. The separate plan gate uses the same request pairing and result verification. See [Plan recovery](#plan-recovery)
 
 1. A real session-start event sets the injected baseline
 2. Before each supported main-agent tool call, the hook compares global sources with it
@@ -138,6 +138,16 @@ Rules for all:
 
 - `INSTRUCTIONS CHANGED OR UNREAD` names each pending diff or full source. Read it through a supported complete result path. Restore a deleted source rather than acknowledge its absence
 - `INSTRUCTION FRESHNESS FAILED` names an adapter or state error. Read-only recovery stays available while it blocks mutation. Preserve the exact session state file before repairing corruption. Never delete another session's state or bypass a host permission denial
+
+### Plan recovery
+
+- At 56,000 bytes or less, only verified, gap-free reads of the current plan version clear the gate. An edit restarts coverage. A path mention or partial read never clears it. Refusals give the plan size and unread line ranges. The existing four-batch and one-hour fail-open limits apply
+- Above 56,000 bytes, the header and gate ask for plan compaction first, not another context compaction. The gate refuses whole-plan reads and unrelated tools. It allows line ranges of at most 15,000 plan bytes per call or the exact `head -c 15000` command shown for the prefix. Preview reads do not count as coverage
+- Replace only the bound plan. Use `Write` or the atomic shell helper shown in the refusal. The quoted here-document keeps the text literal and out of process arguments. The helper resolves the armed session binding. Neither path accepts an empty or oversized replacement
+- Supported reads of instruction sources and their session diffs stay available for separate freshness refusals. Other gates and host permissions still apply
+- Preserve live decisions, dependencies and evidence references. Do not load the oversized plan in full. If recovery tools are unavailable, ask the plan owner to compact it from outside the gated session
+- Once the plan fits, a fresh full-read gate applies. Read the compacted version from disk before other work. Elapsed time and refusals during oversized recovery do not spend the full-read allowance
+- Claude, Codex and Copilot share this gate. OpenCode's separate port still clears on a path mention and does not enforce this limit
 
 ## Validation
 

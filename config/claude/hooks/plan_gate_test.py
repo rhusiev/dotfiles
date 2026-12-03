@@ -96,6 +96,55 @@ class PlanGateTest(unittest.TestCase):
         self.read(1, 11)
         self.assertFalse(self.armed())
 
+    def test_limit_still_requires_full_read(self) -> None:
+        self.plan.write_text("x" * (plan_gate.PLAN_MAX_BYTES - 1) + "\n")
+        denied = self.pre({"command": "pwd"}, "Bash")
+        self.assertIn("Unread lines: 1-1", denied)
+        self.assertNotIn("Compact", denied)
+        self.read(1, 1)
+        self.assertFalse(self.armed())
+
+    def test_oversized_plan_blocks_full_reads_and_requires_compaction(self) -> None:
+        self.plan.write_text("x\n" * (plan_gate.PLAN_MAX_BYTES // 2) + "x")
+        for args, name in (
+            ({"file_path": str(self.plan)}, "Read"),
+            ({"file_path": str(self.plan), "limit": 8_000}, "Read"),
+            ({"command": f"cat {self.plan}"}, "Bash"),
+            ({"command": "pwd"}, "Bash"),
+        ):
+            with self.subTest(name=name, args=args):
+                denied = self.pre(args, name)
+                self.assertIn("56,001 bytes, over the 56,000-byte limit", denied)
+                self.assertIn(f"Compact {self.plan} first", denied)
+                self.assertNotIn("Unread lines", denied)
+        self.assertEqual(self.pre({"file_path": str(self.plan), "limit": 1}), "")
+        preview = plan_gate.prefix_command(self.plan)
+        self.assertEqual(self.pre({"cmd": preview}, "exec_command"), "")
+        self.assertIn("deny", self.pre({"cmd": preview + "; pwd"}, "exec_command"))
+        self.assertNotIn("pending", plan_state.load_gate(SESSION))
+
+    def test_compaction_only_updates_the_plan_then_requires_a_new_full_read(self) -> None:
+        self.plan.write_text("x" * (plan_gate.PLAN_MAX_BYTES + 1))
+        gate = plan_state.load_gate(SESSION)
+        gate.update(armed_at=0, denials=plan_state.GATE_MAX_DENIALS)
+        plan_gate.save_gate(SESSION, gate)
+
+        replacement = (
+            f"{plan_gate.replace_header(SESSION)}\n{PLAN_TEXT}{plan_gate.PLAN_INPUT_END}"
+        )
+        chained = f"{replacement}\npwd\n{plan_gate.PLAN_INPUT_END}"
+        self.assertIn("deny", self.pre({"cmd": chained}, "exec_command"))
+        self.assertIn("deny", self.pre({"file_path": "other", "content": PLAN_TEXT}, "Write"))
+        self.assertEqual(self.pre({"cmd": replacement}, "exec_command"), "")
+        self.assertEqual(self.pre({
+            "file_path": str(self.plan), "content": PLAN_TEXT,
+        }, "Write"), "")
+
+        self.plan.write_text(PLAN_TEXT)
+        self.assertIn("Unread lines: 1-10", self.pre({"command": "pwd"}, "Bash"))
+        self.read(1, 10)
+        self.assertFalse(self.armed())
+
 
 if __name__ == "__main__":
     unittest.main()
