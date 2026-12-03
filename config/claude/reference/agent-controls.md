@@ -141,6 +141,14 @@ Run maintenance in the user's terminal. Agent hooks deny direct maintenance comm
 - For a stuck reservation, record its exact ID from `agent-slots status`. Set its backend cap to zero and pause dispatch, then confirm the specific turn and any pending launch ended. For an unidentified Copilot call, stop the owner session and confirm its children ended. For an interrupted worker launch, confirm the launcher and any unregistered child exited. Run `agent-slots recover ID --confirm-stopped` and restore the cap. Recovery refuses a registered live worker and releases only the specified ID
 - Preserve any ledger needed for inspection and keep the lock inode. Before switching versions, drain prior launches and callbacks and retire manual `slots` claims
 
+#### Copilot Desktop residual limit
+
+If Copilot Desktop times out before it receives a hook decision, normal permissions can admit a task without a reservation
+
+- Accept the gap and keep native Desktop dispatch. The cap can miss turns
+- Shorten the hook's work to reduce timeouts. Host fallback still applies
+- Require coordinators to use a dispatch path that checks the reservation before starting work. Until verified, keep native Desktop dispatch off limits where the cap must hold
+
 #### Write boundary
 
 - Claude's `Edit` deny rules cover policy, ledger, lock, worker state and Copilot transcripts. The shared hook also checks structured edit and patch targets, recognized literal shell write operands, redirections, and path ancestors and symlink targets. It checks the default hook files and configuration. It refuses literal backend CLI launches and direct admission-hook invocations. Read paths stay available

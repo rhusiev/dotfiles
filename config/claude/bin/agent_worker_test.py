@@ -219,6 +219,25 @@ class AgentWorkerTest(unittest.TestCase):
                 self.assertIn("No such file", error)
                 self.assertEqual(agent_caps.load_slots(), other)
 
+    def test_invalid_opencode_prompt_releases_only_its_reservation(self) -> None:
+        import agent_caps
+
+        self.assertEqual(self.init()[0], 0)
+        other = {"other": agent_caps.new_slot("copilot", "Agent")}
+        agent_caps.save_slots(other)
+        prompt = self.base / "invalid-prompt.txt"
+        prompt.write_bytes(b"hello\x00world")
+
+        code, _, error = self.run_cli("send", "oc", f"@{prompt}")
+
+        self.assertEqual(code, 1)
+        self.assertIn("embedded null byte", error)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(agent_caps.load_slots(), other)
+        code, _, error = self.run_cli("run", "oc", "valid", "--force")
+        self.assertEqual(code, 0, error)
+        self.assertEqual([args[-1] for args in self.calls()], ["valid"])
+
     def test_codex_worker_disables_native_delegation_on_start_and_resume(self) -> None:
         name = "cx"
         self.assertEqual(self.run_cli("init", name, "--backend", "codex",

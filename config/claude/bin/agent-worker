@@ -249,7 +249,7 @@ def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen
         try:
             proc = subprocess.Popen(command, cwd=cfg["cwd"], stdin=stdin,
                                     stdout=out, stderr=err, start_new_session=True)
-        except OSError:
+        except (OSError, ValueError, TypeError):
             del slots[key]
             save_slots(slots)
             raise
