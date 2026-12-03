@@ -182,7 +182,7 @@ def turn_command(cfg: dict, d: Path, n: int, text: str) -> list[str]:
             cmd += ["--session", session]
         return [*cmd, text]
     opts = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
-            "-o", str(d / f"last-{n}.txt")]
+            "-c", "agents.enabled=false", "-o", str(d / f"last-{n}.txt")]
     if cfg.get("effort"):
         opts += ["-c", f"model_reasoning_effort={cfg['effort']}"]
     if cfg.get("model"):
@@ -233,20 +233,26 @@ def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen
     check_model(cfg)
     text = Path(a.text[1:]).read_text() if a.text.startswith("@") else a.text
     backend = cfg["backend"]
+    caps = load_caps()
     slots = load_slots()
-    if refusal := slot_refusal(backend, load_caps(), slots, workers=DEFAULT_ROOT):
+    if refusal := slot_refusal(backend, caps, slots, workers=DEFAULT_ROOT):
         raise ValueError(refusal)
     n = turn_number(d) + 1
     prompt = d / f"prompt-{n}.txt"
+    command = turn_command(cfg, d, n, text)
     prompt.write_text(text)
     with open(prompt, "rb") as stdin, open(d / f"out-{n}.jsonl", "wb") as out, \
             open(d / f"err-{n}.log", "wb") as err:
-        command = turn_command(cfg, d, n, text)
         key = f"worker:{a.name}:{uuid4().hex}"
         slots[key] = new_slot(backend, f"agent-worker {a.name}")
         save_slots(slots)
-        proc = subprocess.Popen(command, cwd=cfg["cwd"], stdin=stdin,
-                                stdout=out, stderr=err, start_new_session=True)
+        try:
+            proc = subprocess.Popen(command, cwd=cfg["cwd"], stdin=stdin,
+                                    stdout=out, stderr=err, start_new_session=True)
+        except OSError:
+            del slots[key]
+            save_slots(slots)
+            raise
     try:
         write_atomically(d / "turn.pid", str(proc.pid).encode())
     except OSError:

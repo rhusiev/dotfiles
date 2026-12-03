@@ -70,6 +70,7 @@ class AgentWorkerTest(unittest.TestCase):
         patch = mock.patch.multiple("agent_caps", CAPS=self.caps, SLOTS=self.base / "slots.json")
         patch.start()
         self.addCleanup(patch.stop)
+        (self.base / "slots.json").write_text("{}")
         self.module.POLL_S = 0.05
         self.module.SESSION_WAIT_S = 20
         self.environment = mock.patch.dict(os.environ, {
@@ -201,9 +202,40 @@ class AgentWorkerTest(unittest.TestCase):
         self.assertIn("opencode 1/1 busy", error)
         self.assertEqual(self.calls(), [])
 
+    def test_failed_spawn_releases_only_its_reservation(self) -> None:
+        import agent_caps
+
+        for backend in ("claude", "codex"):
+            with self.subTest(backend=backend):
+                env = f"AGENT_WORKER_{backend.upper()}"
+                self.caps.write_text(json.dumps({backend: 1}))
+                self.assertEqual(self.run_cli("init", backend, "--backend", backend,
+                                              "--cwd", str(self.cwd))[0], 0)
+                other = {"other": agent_caps.new_slot("copilot", "Agent")}
+                agent_caps.save_slots(other)
+                with mock.patch.dict(os.environ, {env: str(self.base / "missing")}):
+                    code, _, error = self.run_cli("send", backend, "work")
+                self.assertEqual(code, 1)
+                self.assertIn("No such file", error)
+                self.assertEqual(agent_caps.load_slots(), other)
+
+    def test_codex_worker_disables_native_delegation_on_start_and_resume(self) -> None:
+        name = "cx"
+        self.assertEqual(self.run_cli("init", name, "--backend", "codex",
+                                      "--cwd", str(self.cwd))[0], 0)
+        directory, config = self.module.worker(name)
+        with mock.patch.dict(os.environ, {"AGENT_WORKER_CODEX": "fixture"}):
+            self.assertIn("agents.enabled=false", self.module.turn_command(
+                config, directory, 1, "work",
+            ))
+            (directory / "session_id").write_text("fixture-session")
+            self.assertIn("agents.enabled=false", self.module.turn_command(
+                config, directory, 2, "work",
+            ))
+
     def test_empty_ledger_denies_admission(self) -> None:
         self.assertEqual(self.init()[0], 0)
-        (self.base / "slots.json").touch()
+        (self.base / "slots.json").write_text("")
         code, _, error = self.run_cli("send", "oc", "first")
         self.assertEqual(code, 1)
         self.assertIn("Refused:", error)

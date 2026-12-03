@@ -37,9 +37,10 @@ def supervise(backend: str, command: list[str]) -> dict:
             [sys.executable, "-B", *command], check=True, stdout=subprocess.PIPE,
             timeout=CHECK_TIMEOUT_S,
         )
-        decision = json.loads(completed.stdout)
+        envelope = json.loads(completed.stdout)
+        decision = envelope.get("decision") if isinstance(envelope, dict) else None
         if not isinstance(decision, dict):
-            raise ValueError("Expected an object")
+            raise ValueError("Missing completed admission decision")
         return decision
     except subprocess.TimeoutExpired:
         return denial(backend, "Agent admission check timed out. Retry the tool.")
@@ -51,10 +52,10 @@ def main(argv: list[str]) -> None:
     """Run the check or its host-facing watchdog."""
     backend, *args = argv
     if args == ["--check"]:
-        result = check(backend)
+        result = {"decision": check(backend)}
     else:
         command = (
-            [args[0], "preToolUse"] if backend == "copilot" else
+            [args[0], "preToolUse", "--admission-check"] if backend == "copilot" else
             [str(Path(__file__)), backend, "--check"]
         )
         result = supervise(backend, command)

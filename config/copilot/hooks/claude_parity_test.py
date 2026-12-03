@@ -56,6 +56,8 @@ class ClaudeParityTest(unittest.TestCase):
         (copilot / "copilot-instructions.md").write_text("Fixture Copilot instructions\n")
         self.root = self.home / ".local" / "share" / "ai-sessions"
         self.root.mkdir(parents=True)
+        self.ledger.parent.mkdir(parents=True)
+        self.ledger.write_text("{}")
         self.hook("sessionStart", source="startup")
 
     def hook(self, action: str, **fields: object) -> dict:
@@ -144,6 +146,73 @@ class ClaudeParityTest(unittest.TestCase):
     def pre_work(self, tool: str, call: str, **args: object) -> dict:
         return self.hook("preToolUse", toolName=f"functions.{tool}", toolCallId=call,
                          toolArgs=json.dumps(args), agentId="parent")
+
+    def test_lost_ledger_denies_admission(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "first"), {})
+        self.ledger.unlink()
+        result = self.pre_work("task", "other")
+        self.assertEqual(result.get("permissionDecision"), "deny")
+        self.assertFalse(self.ledger.exists())
+
+    def test_explicit_init_preserves_an_existing_ledger(self) -> None:
+        self.set_cap(0)
+        self.ledger.unlink()
+        ledger = Path(SHARED_HOOKS).parent / "bin/agent-slots"
+        command = [sys.executable, "-c", FIXTURE_RUNNER, str(ledger),
+                   "init", "--confirm-drained"]
+        subprocess.run(command, env=self.environment, capture_output=True, check=True)
+        self.assertEqual(json.loads(self.ledger.read_text()), {})
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "first"), {})
+        before = self.ledger.read_bytes()
+        self.set_cap(0)
+        result = subprocess.run(command, env=self.environment, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.ledger.read_bytes(), before)
+
+    def test_user_recovers_one_unidentified_slot_with_backend_paused(self) -> None:
+        self.set_cap(2)
+        self.assertEqual(self.pre_work("task", ""), {})
+        self.assertEqual(self.pre_work("task", "other"), {})
+        slots = json.loads(self.ledger.read_text())
+        key = next(key for key, slot in slots.items() if not slot["call"])
+        ledger = Path(SHARED_HOOKS).parent / "bin/agent-slots"
+        command = [sys.executable, "-c", FIXTURE_RUNNER, str(ledger), "recover", key]
+        for shell in (f"agent-slots recover {key} --confirm-stopped",
+                      f"python3 {ledger} recover {key} --confirm-stopped"):
+            result = self.hook("preToolUse", toolName="bash", agentId="nested",
+                               toolArgs={"command": shell})
+            self.assertEqual(result.get("permissionDecision"), "deny")
+        result = subprocess.run([*command, "--confirm-stopped"], env=self.environment,
+                                capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(self.ledger.read_text()), slots)
+        self.set_cap(0)
+        result = subprocess.run(command, env=self.environment,
+                                capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        subprocess.run([*command, "--confirm-stopped"], env=self.environment,
+                       capture_output=True, text=True, check=True)
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:other"})
+
+    def test_late_transcript_releases_only_exact_completed_task(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "launch", mode="background"), {})
+        started = {"type": "subagent.started", "agentId": "runtime-id",
+                   "data": {"toolCallId": "launch"}}
+        self.transcript(
+            {"type": "tool.execution_start",
+             "data": {"toolCallId": "wrong", "toolName": "task"}},
+            started, {**started, "type": "subagent.completed"},
+        )
+        self.assertEqual(self.pre_work("task", "next").get("permissionDecision"), "deny")
+        self.transcript(
+            {"type": "tool.execution_start",
+             "data": {"toolCallId": "launch", "toolName": "task"}},
+            started, {**started, "type": "subagent.completed"},
+        )
+        self.assertEqual(self.pre_work("task", "next"), {})
 
     def test_work_without_call_id_cannot_release_from_earlier_transcript(self) -> None:
         self.set_cap(1)
@@ -307,7 +376,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(self.pre_work("create_session", "empty", name="empty"), {})
         self.assertEqual(self.pre_work("create_session", "launch", kickoff="work")
                          ["permissionDecision"], "deny")
-        self.assertFalse(self.ledger.exists())
+        self.assertEqual(json.loads(self.ledger.read_text()), {})
 
     def test_message_purpose_does_not_exempt_work_from_capacity(self) -> None:
         self.set_cap(1)
@@ -355,14 +424,13 @@ class ClaudeParityTest(unittest.TestCase):
 
     def test_busy_lock_denies_work_without_blocking_read_tools(self) -> None:
         self.set_cap(1)
-        self.ledger.parent.mkdir(parents=True)
         with self.ledger.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(self.pre_work("view", "read", path="test.txt"), {})
             result = self.pre_work("task", "blocked")
         self.assertEqual(result["permissionDecision"], "deny")
         self.assertIn("lock timed out", result["permissionDecisionReason"])
-        self.assertFalse(self.ledger.exists())
+        self.assertEqual(json.loads(self.ledger.read_text()), {})
         self.assertEqual(self.pre_work("task", "next"), {})
 
     def test_synchronous_task_post_tool_success_releases(self) -> None:
@@ -371,6 +439,21 @@ class ClaudeParityTest(unittest.TestCase):
         self.hook("postToolUse", toolName="task", toolCallId="launch",
                   toolArgs={"mode": "sync"}, toolResult={"resultType": "success"})
         self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_synchronous_task_keeps_slot_on_conflicting_callback(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "launch", mode="sync"), {})
+        for fields in (
+            {"toolCallId": "launch", "tool_use_id": "different", "toolArgs": {"mode": "sync"},
+             "toolResult": {"resultType": "success"}},
+            {"toolCallId": "launch", "success": True, "toolArgs": {"mode": "sync"},
+             "toolResult": {"resultType": "timeout"}},
+            {"toolCallId": "launch", "toolArgs": {"mode": "background"},
+             "toolResult": {"resultType": "success"}},
+        ):
+            with self.subTest(fields=fields):
+                self.hook("postToolUse", toolName="task", **fields)
+                self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:launch"})
 
     def test_missing_caps_and_other_denials_do_not_reserve(self) -> None:
         result = self.pre_work("task", "missing")

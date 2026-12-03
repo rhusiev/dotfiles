@@ -16,7 +16,10 @@ TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 
 def call_id(event: dict) -> str:
     """Read the invocation ID where the host supplies it."""
-    value = event.get("toolCallId") or event.get("tool_use_id")
+    native, alternate = event.get("toolCallId"), event.get("tool_use_id")
+    if native is not None and alternate is not None and native != alternate:
+        return ""
+    value = native if native is not None else alternate
     return value if isinstance(value, str) else ""
 
 
@@ -38,17 +41,19 @@ def transcript_position(path: Path) -> dict:
 
 
 def transcript_tail(slot: dict) -> bytes:
-    """Read full lines after admission from the same transcript file."""
+    """Read full lines from the pinned transcript or a late transcript."""
     position = slot.get("position")
-    if not position or not slot.get("call"):
+    if position is None or not slot.get("call"):
         return b""
     path = transcript_path(slot["owner"])
     try:
         with path.open("rb") as stream:
             info = os.fstat(stream.fileno())
-            if (info.st_dev, info.st_ino) != (position["device"], position["inode"]):
+            if position and (info.st_dev, info.st_ino) != (
+                position["device"], position["inode"],
+            ):
                 return b""
-            offset = position["offset"]
+            offset = position.get("offset", 0)
             start = max(offset, info.st_size - TRANSCRIPT_TAIL_BYTES)
             if info.st_size <= start:
                 return b""
@@ -65,6 +70,8 @@ def terminal(slot: dict) -> bool:
     """Require a start and a terminal event for the same call and agent."""
     agent = None
     state = None
+    has_execution_start = bool(slot.get("position"))
+    tool = "task" if slot["task"] == "Agent" else slot["task"]
     for line in transcript_tail(slot).split(b"\n")[:-1]:
         try:
             record = json.loads(line)
@@ -74,6 +81,10 @@ def terminal(slot: dict) -> bool:
         if not isinstance(data, dict) or data.get("toolCallId") != slot["call"]:
             continue
         kind, observed = record.get("type"), record.get("agentId")
+        if kind == "tool.execution_start" and data.get("toolName") == tool:
+            has_execution_start = True
+        if not has_execution_start:
+            continue
         if kind != "subagent.started" and kind not in SUBAGENT_TERMINAL:
             continue
         if not isinstance(observed, str) or not observed or (
@@ -126,13 +137,13 @@ def reserve(event: dict) -> str | None:
 def after_tool(event: dict, *, failed: bool = False) -> None:
     """Release a synchronous task on confirmed completion of its own call."""
     call = call_id(event)
-    if failed or not call or event["tool_name"] != "Agent":
+    if failed or not call or event["tool_name"] != "Agent" or (
+        event["tool_input"].get("mode") != "sync"
+    ):
         return
     response = event.get("tool_response")
     result = response.get("resultType") if isinstance(response, dict) else None
-    if event.get("success") is False or result in {"failure", "error", "denied"}:
-        return
-    if result != "success" and event.get("success") is not True:
+    if event.get("success") is False or result != "success":
         return
     key = f"{event['session_id']}:{call}"
     with agent_caps.slot_lock():

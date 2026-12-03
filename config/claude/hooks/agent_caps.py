@@ -39,7 +39,7 @@ NATIVE_TOOLS = {
     "claude": {"Agent", "Task", "SendMessage", "TeamCreate"},
 }
 CALLBACK_SCRIPTS = {"claude-parity.py", "agent-cap-hook.py"}
-SCRIPT_RUNNERS = {"python", "python3", "uv", "bash", "sh", "zsh"}
+SCRIPT_RUNNER = re.compile(r"(?:python(?:\d+(?:\.\d+)*)?|uv|bash|sh|zsh)")
 
 
 def load_caps() -> dict[str, int]:
@@ -81,14 +81,46 @@ def load_slots() -> dict:
     """Read the ledger while its file lock is held."""
     try:
         slots = json.loads(SLOTS.read_text())
-    except FileNotFoundError:
-        return {}
+    except FileNotFoundError as error:
+        message = f"{SLOTS}: missing agent slot ledger. Ask the user to recover it."
+        raise ValueError(message) from error
     if not isinstance(slots, dict) or any(
         not isinstance(slot, dict) or slot.get("kind") not in BACKENDS
         for slot in slots.values()
     ):
         raise ValueError(f"{SLOTS}: invalid agent slot ledger")
     return slots
+
+
+def init_slots(caps: dict[str, int]) -> None:
+    """Create an absent ledger after the user drains work and pauses admission."""
+    if not caps or any(caps.values()) or any(
+        worker_count(WORKERS, backend) for backend in WORKER_BACKENDS
+    ):
+        raise ValueError("Set all configured caps to zero and stop all workers first.")
+    try:
+        SLOTS.lstat()
+    except FileNotFoundError:
+        save_slots({})
+    else:
+        raise ValueError(f"{SLOTS}: an agent slot ledger already exists.")
+
+
+def recover_slot(key: str, caps: dict[str, int]) -> None:
+    """Release one user-confirmed terminal reservation under the ledger lock."""
+    slots = load_slots()
+    if key not in slots:
+        raise ValueError(f"No reservation with ID {key!r}.")
+    if caps.get(slots[key]["kind"]) != 0:
+        raise ValueError(f"Set the {slots[key]['kind']} cap to zero before recovery.")
+    if key.startswith("worker:"):
+        worker = key.removeprefix("worker:").rpartition(":")[0]
+        if not worker or Path(worker).name != worker or worker in {".", ".."}:
+            raise ValueError(f"Invalid worker reservation ID: {key!r}.")
+        if turn_pid(WORKERS / worker):
+            raise ValueError(f"{worker}: a registered turn is still running.")
+    del slots[key]
+    save_slots(slots)
 
 
 def save_slots(slots: dict) -> None:
@@ -297,13 +329,18 @@ def tool_refusal(event: dict) -> str | None:
                 words = unwrapped(words)
             if words:
                 command_name = Path(words[0]).name
+                runs_script = SCRIPT_RUNNER.fullmatch(command_name)
                 if command_name in BACKENDS and words[1:] not in (["--help"], ["--version"]):
                     return "Start agent turns through agent-worker."
                 if command_name in CALLBACK_SCRIPTS or (
-                    command_name in SCRIPT_RUNNERS and
+                    runs_script and
                     any(Path(word).name in CALLBACK_SCRIPTS for word in words[1:])
                 ):
                     return "Only the host may invoke agent admission hooks."
+                if runs_script and any(
+                    Path(word).name == "agent-slots" for word in words[1:]
+                ):
+                    return "Invoke agent-slots status directly. Only the user may change slots."
                 targets = write_targets(command_name, words[1:], cwd)
                 if any(protected_path(path, cwd) for path in targets):
                     return "Only the user may edit agent admission files."

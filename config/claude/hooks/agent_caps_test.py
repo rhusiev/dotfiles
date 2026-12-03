@@ -96,3 +96,22 @@ class NativeAdmissionTest(unittest.TestCase):
         module = runpy.run_path(str(HOOK))
         decision = module["supervise"]("copilot", ["-c", "print('not JSON')"])
         self.assertEqual(decision["permissionDecision"], "deny")
+
+    def test_valid_json_without_completed_check_is_a_denial(self) -> None:
+        module = runpy.run_path(str(HOOK))
+        decision = module["supervise"]("copilot", ["-c", "print('{}')"])
+        self.assertEqual(decision.get("permissionDecision"), "deny")
+
+    def test_native_hooks_deny_slot_maintenance_and_allow_status(self) -> None:
+        for backend in ("claude", "codex"):
+            for command in (
+                "agent-slots init --confirm-drained",
+                "agent-slots recover old --confirm-stopped",
+                "env python3.15 ~/.config/claude/bin/agent-slots recover old --confirm-stopped",
+            ):
+                with self.subTest(backend=backend, command=command):
+                    decision = self.pre_tool(backend, "Bash", tool_input={"command": command})
+                    self.assertEqual(decision.get("permissionDecision"), "deny")
+            self.assertEqual(self.pre_tool(backend, "Bash", tool_input={
+                "command": "agent-slots status",
+            }), {})

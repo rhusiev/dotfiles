@@ -38,7 +38,7 @@ class EscalationHookTest(unittest.TestCase):
                     contextlib.redirect_stdout(stdout),
                 ):
                     module["main"](["codex", "--check"])
-                result = json.loads(stdout.getvalue())["hookSpecificOutput"]
+                result = json.loads(stdout.getvalue())["decision"]["hookSpecificOutput"]
                 self.assertEqual(result["permissionDecision"], "deny")
                 self.assertIn("Only the user may edit", result["permissionDecisionReason"])
 

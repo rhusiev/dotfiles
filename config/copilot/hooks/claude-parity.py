@@ -373,6 +373,8 @@ def main() -> None:
             output = {"additionalContext": message}
         else:
             output = {}
+    if action == "preToolUse" and sys.argv[2:] == ["--admission-check"]:
+        output = {"decision": output}
     print(json.dumps(output))
 
 
