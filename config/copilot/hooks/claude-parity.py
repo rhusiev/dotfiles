@@ -153,7 +153,7 @@ def startup(event: dict, *, injected: bool = False) -> str:
     module.instructions_line = instruction_status
     module.print_imported_instructions = lambda: None
     header = call_hook(module, event)
-    if "GLOBAL INSTRUCTIONS:" not in header:
+    if "GLOBAL INSTRUCTIONS:" not in header and event.get("source") != "compact":
         header += "\n" + instruction_status(event["session_id"])
     return header + "\n" + startup_status(
         {**event, "instructions_injected": injected}, "copilot",
@@ -168,7 +168,7 @@ def recovery_path(event: dict) -> Path:
 
 
 def pre_compact(event: dict) -> dict:
-    """Save a bounded transcript tail and arm recovery before context is lost."""
+    """Save transcript state without touching the active context."""
     from plan_state import write_atomically
 
     if event["agent_id"]:
@@ -181,11 +181,35 @@ def pre_compact(event: dict) -> dict:
         load_hook("pre-compact.py"),
         {**event, "transcript_path": str(transcript)},
     )
-    header = startup({**event, "source": "compact"})
     write_atomically(
-        recovery_path(event), json.dumps({"header": header}).encode(),
+        recovery_path(event), json.dumps({"pending": True}).encode(),
     )
     return {}
+
+
+def pending_recovery(event: dict) -> str:
+    """Run compact-start recovery when Copilot next calls a model-facing hook."""
+    pending = recovery_path(event)
+    if not pending.is_file():
+        return ""
+    header = startup({**event, "source": "compact"})
+    pending.unlink()
+    return header
+
+
+def with_recovery(output: dict, header: str) -> dict:
+    """Attach a compact-start header to one model-facing hook result."""
+    if not header:
+        return output
+    updated = output.copy()
+    reason = updated.get("permissionDecisionReason")
+    if reason:
+        updated["permissionDecisionReason"] = "\n\n".join((reason, header))
+    else:
+        updated["additionalContext"] = "\n\n".join(
+            text for text in (header, updated.get("additionalContext", "")) if text
+        )
+    return updated
 
 
 def edit_paths(event: dict) -> list[str]:
@@ -207,6 +231,7 @@ def pre_tool(event: dict) -> dict:
         return {}
     from instruction_state import before_tool
 
+    recovery = pending_recovery(event)
     try:
         freshness = before_tool(event, "copilot") or {}
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -219,14 +244,10 @@ def pre_tool(event: dict) -> dict:
             else {"permissionDecision": "deny", "permissionDecisionReason": message}
         )
     if freshness.get("permissionDecision") == "deny":
-        return freshness
+        return with_recovery(freshness, recovery)
     output = result(call_hook(load_hook("pre-tool-use.py"), event))
     if output.get("permissionDecision") == "deny":
-        pending = recovery_path(event)
-        if pending.is_file():
-            header = json.loads(pending.read_text())["header"]
-            output["permissionDecisionReason"] += "\n\n" + header
-        return output
+        return with_recovery(output, recovery)
     if event["tool_name"] == "Read":
         module = load_hook("large-read-gate.py")
         module.EXEMPT_ROOTS += (CONFIG,)
@@ -240,7 +261,7 @@ def pre_tool(event: dict) -> dict:
                     "use view again with view_range",
                 )
             )
-        return output
+        return with_recovery(output, recovery)
     if event["tool_name"] in {"Edit", "Write", "MultiEdit", "NotebookEdit"}:
         module = load_hook("escalation-edit-gate.py")
         reasons = []
@@ -250,11 +271,11 @@ def pre_tool(event: dict) -> dict:
             if output.get("permissionDecision") == "deny":
                 reasons.append(output["permissionDecisionReason"])
         if reasons:
-            return {
+            return with_recovery({
                 "permissionDecision": "deny",
                 "permissionDecisionReason": "\n".join(reasons),
-            }
-    return freshness
+            }, recovery)
+    return with_recovery(freshness, recovery)
 
 
 def post_tool(event: dict) -> dict:
@@ -268,14 +289,17 @@ def post_tool(event: dict) -> dict:
 
     verify_read(event, "copilot")
     output = result(call_hook(load_hook("escalation-notify.py"), event))
-    pending = recovery_path(event)
-    if pending.is_file():
-        header = json.loads(pending.read_text())["header"]
-        output["additionalContext"] = "\n\n".join(
-            text for text in [header, output.get("additionalContext", "")] if text
-        )
-        pending.unlink()
-    return output
+    return with_recovery(output, pending_recovery(event))
+
+
+def agent_stop(event: dict) -> dict:
+    """Force one recovery turn when compaction ended without a tool call."""
+    if event["agent_id"]:
+        return {}
+    header = pending_recovery(event)
+    if not header:
+        return {}
+    return {"decision": "block", "reason": header}
 
 
 def reader_stop(event: dict) -> dict:
@@ -312,6 +336,8 @@ def main() -> None:
             output = pre_tool(event)
         elif action == "postToolUse":
             output = post_tool(event)
+        elif action == "agentStop":
+            output = agent_stop(event)
         elif action == "subagentStop":
             output = reader_stop(event)
         else:

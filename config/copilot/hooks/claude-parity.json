@@ -15,6 +15,13 @@
         "timeoutSec": 15
       }
     ],
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" agentStop",
+        "timeoutSec": 15
+      }
+    ],
     "preToolUse": [
       {
         "type": "command",

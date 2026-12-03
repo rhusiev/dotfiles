@@ -286,19 +286,33 @@ class ClaudeParityTest(unittest.TestCase):
         """Compaction checkpoints bounded complete records and re-arms recovery."""
         plan = self.bind()
         transcript = self.home / "events.jsonl"
-        transcript.write_text('{"type":"message","text":"fixture"}\n' * 2000)
+        transcript.write_text(
+            '{"type":"user.message","data":{"content":"fixture"}}\n' * 2000,
+        )
         self.hook("preCompact", transcriptPath=str(transcript), trigger="auto")
-        tail = plan.parent / "pre-compact-tail.jsonl"
-        self.assertLessEqual(tail.stat().st_size, 32 * 1024)
-        for line in tail.read_text().splitlines():
-            self.assertIsInstance(json.loads(line), dict)
+        checkpoint = plan.parent / "pre-compact-checkpoint.json"
+        self.assertLessEqual(checkpoint.stat().st_size, 8 * 1024)
+        document = json.loads(checkpoint.read_text())
+        self.assertEqual(document["version"], 1)
+        self.assertTrue(document["entries"])
+        for entry in document["entries"]:
+            self.assertEqual(entry, {"role": "user", "text": "fixture"})
         output = self.hook("preToolUse", toolName="bash")
         self.assertEqual(output["permissionDecision"], "deny")
         self.assertIn("AFTER COMPACTION", output["permissionDecisionReason"])
         self.hook("preToolUse", toolName="view", toolArgs={"path": str(plan)})
         output = self.hook("postToolUse", toolName="view", toolArgs={"path": str(plan)})
-        self.assertIn("AFTER COMPACTION", output["additionalContext"])
+        self.assertNotIn("AFTER COMPACTION", output.get("additionalContext", ""))
         self.assertFalse((self.root / ".copilot-recovery" / f"{KEY}.json").exists())
+
+    def test_compaction_recovery_without_tool_call(self) -> None:
+        """Stop forces exactly one recovery turn if no tool ran."""
+        self.bind()
+        self.hook("preCompact")
+        output = self.hook("agentStop")
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("AFTER COMPACTION", output["reason"])
+        self.assertEqual(self.hook("agentStop"), {})
 
     def test_escalation_announcement_and_range_coverage(self) -> None:
         """Only reads covering the entire escalated range release an edit."""
