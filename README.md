@@ -6,6 +6,7 @@
 3. If you want to add some files to dotfiles but don't want them to be added to git, add their location to .gitignore
 4. Settings that differ per machine and can't branch on the OS live in untracked files:
    `config/alacritty/platform.toml` (symlink made by the move scripts), `config/claude/work.md`, `config/nvim/lua/work/`
+5. Agent guides in `~/.local/share/ai-guides` are per machine and never go in this repository. A machine either keeps them local-only, with a plain `config/claude/work.md`, or syncs them through its own private guides repository. On a synced machine, `config/claude/work.md` is a symlink to `~/.local/share/ai-guides/work.md`. Never point two unrelated machines, such as a work and a personal one, at the same guides repository. See `config/claude/reference/guides.md`
 
 Fish's generated `HEAD.fish` and `head.fish` completions stay untracked because their names collide on case-insensitive macOS volumes. Fish can generate completions from local man pages with `fish_update_completions`.
 If Git refuses to fast-forward an older checkout because of this collision, move the single `HEAD.fish` file outside the checkout. Fast-forward, then restore it as the ignored `head.fish` file.
@@ -41,6 +42,7 @@ Codex's default active configuration is `~/.codex`, not `~/.config/codex`
 On Linux, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can select other directories
 On macOS, `scripts/move_macos.sh` links the default Claude and Codex directories to `~/.config`
 Per-session plans live in `~/.local/share/ai-sessions`, long-lived per-subject guides in `~/.local/share/ai-guides`
+Cloud sessions use the personal environment `ai-guides`. Its setup script clones this repository, links `config/claude` into `~/.claude` and `~/.config/claude`, and merges the hooks into `~/.claude/settings.json`. It also links `ai-guides/work.md` into the clone's `config/claude`: Claude resolves `@work.md` relative to the real path of `CLAUDE.md`
 
 ### Task agents
 

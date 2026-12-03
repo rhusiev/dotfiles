@@ -95,5 +95,14 @@ class NoPlanHeaderTest(unittest.TestCase):
         self.assertNotIn("NEW SESSION", output)
 
 
+class PruneTopicsTest(unittest.TestCase):
+    """A fresh machine has no sessions root yet."""
+
+    def test_missing_root_prunes_nothing(self) -> None:
+        missing = Path("/nonexistent/ai-sessions")
+        with mock.patch.multiple(hook, ROOT=missing, BY_SESSION=missing / ".by-session"):
+            self.assertEqual(hook.prune_topics(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

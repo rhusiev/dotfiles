@@ -1,7 +1,0 @@
-[Desktop Entry]
-Exec=~/dotfiles/scripts/backup-conspectus.sh && ~/dotfiles/scripts/backup-dotfiles.sh
-Name=~/dotfiles/scripts/backup-conspectus.sh && ~/dotfiles/scripts/backup-dotfiles.sh
-NoDisplay=true
-StartupNotify=false
-Type=Application
-X-KDE-GlobalAccel-CommandShortcut=true

@@ -1,0 +1,14 @@
+[Unit]
+Description=Llama.cpp Power-Aware Container Daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/llama-cpp-daemon.py daemon
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

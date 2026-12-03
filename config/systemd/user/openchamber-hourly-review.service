@@ -1,0 +1,7 @@
+[Unit]
+Description=Send the Grass Maps hourly review when the orchestrator session is idle
+
+[Service]
+Type=oneshot
+ExecStart=/home/rad1an/.local/bin/openchamber-hourly-review
+Nice=5

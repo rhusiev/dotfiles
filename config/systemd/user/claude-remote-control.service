@@ -1,0 +1,21 @@
+[Unit]
+Description=Claude Code Remote Control bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/hdd/drive/Projects
+Environment=CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1
+# Do not start or restart while offline: every failed start churns the bridge environment
+ExecStartPre=/bin/sh -c 'until curl -sS -o /dev/null -m 5 https://api.anthropic.com; do sleep 10; done'
+TimeoutStartSec=infinity
+ExecStart=%h/.local/bin/claude remote-control
+Restart=always
+RestartSec=30
+SuccessExitStatus=143
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

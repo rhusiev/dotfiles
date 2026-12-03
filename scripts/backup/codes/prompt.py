@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qt dialogs used by backup-key.py when it has no terminal.
+"""Qt dialogs used by key.py when it has no terminal.
 
 Args: prompt [title] [error] [mode] [start_dir]
 mode is "secret" for a hidden field, "text" for a visible field, or "dir"

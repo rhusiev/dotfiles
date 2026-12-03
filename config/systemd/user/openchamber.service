@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenChamber web server
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/home/rad1an/.config/openchamber/startup.env
+ExecStart="/usr/bin/node-24" "/home/rad1an/dotfiles/local/share/npm_global/lib/node_modules/@openchamber/web/bin/cli.js" "serve" "--foreground" "--port" "3000" "--host" "10.8.0.2"
+WorkingDirectory=/home/rad1an
+Restart=always
+RestartSec=5
+# A graceful shutdown on SIGTERM exits 143; a stop is not a failure.
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target

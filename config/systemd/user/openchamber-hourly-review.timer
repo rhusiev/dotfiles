@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every 5 minutes whether the Grass Maps hourly review is due
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=30s
+Unit=openchamber-hourly-review.service
+
+[Install]
+WantedBy=timers.target
