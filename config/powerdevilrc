@@ -2,7 +2,6 @@
 DimDisplayIdleTimeoutSec=600
 DisplayBrightness=100
 TurnOffDisplayIdleTimeoutSec=900
-UseProfileSpecificDisplayBrightness=true
 
 [AC][Performance]
 PowerProfile=performance
@@ -10,9 +9,6 @@ PowerProfile=performance
 [AC][SuspendAndShutdown]
 AutoSuspendIdleTimeoutSec=1200
 InhibitLidActionWhenExternalMonitorPresent=false
-
-[Battery][Display]
-UseProfileSpecificDisplayBrightness=true
 
 [Battery][Performance]
 PowerProfile=power-saver
