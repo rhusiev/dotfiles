@@ -6,11 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from agent_caps import SLOTS, load_caps, load_slots, locked, slot_refusal
+from agent_caps import SLOTS, load_caps, load_slots, locked
 from plan_state import write_atomically
 
 
@@ -19,10 +18,6 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("status")
-    take = commands.add_parser("take")
-    take.add_argument("backend")
-    take.add_argument("agent_id")
-    take.add_argument("task", nargs="+")
     free = commands.add_parser("free")
     free.add_argument("agent_id")
     return parser.parse_args()
@@ -41,20 +36,7 @@ def main() -> None:
                     for key, slot in held.items():
                         print(f"  {key} {slot['task']} since {slot['t']}")
                 return
-            if args.command == "free":
-                slots.pop(args.agent_id, None)
-            else:
-                held = slots.get(args.agent_id)
-                if held and held["kind"] != args.backend:
-                    raise ValueError(f"{args.agent_id} already holds a {held['kind']} slot")
-                refusal = slot_refusal(args.backend, args.agent_id, slots)
-                if refusal:
-                    raise ValueError(refusal)
-                slots[args.agent_id] = {
-                    "kind": args.backend,
-                    "task": " ".join(args.task),
-                    "t": held["t"] if held else time.strftime("%d %b %H:%M"),
-                }
+            slots.pop(args.agent_id, None)
             write_atomically(SLOTS, json.dumps(slots, indent=1).encode())
             print(f"{args.command}: {args.agent_id}")
     except (OSError, ValueError, KeyError) as error:

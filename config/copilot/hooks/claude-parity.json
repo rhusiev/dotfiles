@@ -36,6 +36,13 @@
         "timeoutSec": 15
       }
     ],
+    "postToolUseFailure": [
+      {
+        "type": "command",
+        "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" postToolUseFailure",
+        "timeoutSec": 15
+      }
+    ],
     "subagentStop": [
       {
         "type": "command",

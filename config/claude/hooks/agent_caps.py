@@ -4,27 +4,27 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
+import pwd
 import re
 import shlex
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-CAPS = Path.home() / ".config/agent-caps.json"
-SLOTS = Path.home() / ".local/state/pt-agent-slots.json"
-SHELL_BOUNDARY = r"(?=$|[\s;&|()<>])"
-RAW_LAUNCH = re.compile(
-    r"(?:^|[;&|()\n])\s*"
-    r"(?:(?:command|exec|env|nohup|time|[A-Za-z_]\w*=\S*)\s+)*"
-    r"""['"]?(?:[^\s;&|()'"]+/)?"""
-    r"(?P<backend>codex|claude|opencode)"
-    r"""['"]?""" + SHELL_BOUNDARY
-    + r"(?P<arguments>[^;&|()\n]*)"
+USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+CAPS = USER_HOME / ".config/agent-caps.json"
+SLOTS = USER_HOME / ".local/state/pt-agent-slots.json"
+SHELL_TOKEN = re.compile(
+    r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|(?P<separator>[;&|()<>\n]+)""",
 )
-HEADLESS_ARGUMENT = {
-    "codex": re.compile(r"(?:^|\s)['\"]?(?:exec|e)['\"]?" + SHELL_BOUNDARY),
-    "claude": re.compile(r"(?:^|\s)['\"]?(?:-p|--print)['\"]?" + SHELL_BOUNDARY),
-    "opencode": re.compile(r"(?:^|\s)['\"]?run['\"]?" + SHELL_BOUNDARY),
+TIMEOUT_DURATION = re.compile(r"[0-9]+(?:\.[0-9]+)?[smhd]?")
+TIMEOUT_VALUE_OPTIONS = {"-k", "--kill-after", "-s", "--signal"}
+WRAPPERS = {"command", "exec", "env", "nohup", "time"}
+HEADLESS_ARGUMENTS = {
+    "codex": {"exec", "e"},
+    "claude": {"-p", "--print"},
+    "opencode": {"run"},
 }
 PATCH_TARGET = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE,
@@ -75,15 +75,59 @@ def load_slots() -> dict:
     return slots
 
 
-def slot_refusal(backend: str, agent_id: str | None, slots: dict) -> str | None:
+def slot_refusal(backend: str, slots: dict) -> str | None:
     """Refuse a new slot when the configured backend is full."""
     cap = backend_cap(backend)
-    if agent_id is not None and slots.get(agent_id, {}).get("kind") == backend:
-        return None
     busy = sum(slot["kind"] == backend for slot in slots.values())
     if busy >= cap:
-        return f"{backend} {busy}/{cap} busy; free a slot first"
+        return f"{backend} {busy}/{cap} busy; wait for a turn to finish"
     return None
+
+
+def shell_segments(command: str) -> Iterator[tuple[str, str]]:
+    """Split literal command boundaries outside quotes."""
+    start = 0
+    for token in SHELL_TOKEN.finditer(command):
+        if token["separator"]:
+            yield command[start:token.start()], token["separator"]
+            start = token.end()
+    yield command[start:], ""
+
+
+def after_timeout(words: list[str], index: int) -> int:
+    """Skip GNU timeout options and the required duration."""
+    while index < len(words) and words[index].startswith("-"):
+        option = words[index]
+        index += 2 if option in TIMEOUT_VALUE_OPTIONS else 1
+        if option == "--":
+            break
+    if index < len(words) and TIMEOUT_DURATION.fullmatch(words[index]):
+        return index + 1
+    return len(words)
+
+
+def headless_launch(words: list[str]) -> bool:
+    """Recognize a headless backend after common literal command wrappers."""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        backend = Path(word).name
+        index += 1
+        if backend in HEADLESS_ARGUMENTS:
+            return bool(HEADLESS_ARGUMENTS[backend].intersection(words[index:]))
+        if backend in {"timeout", "gtimeout"}:
+            index = after_timeout(words, index)
+        elif backend not in WRAPPERS and not re.match(r"[A-Za-z_]\w*=", word):
+            return False
+    return False
+
+
+def readonly_caps_command(command: str, words: list[str]) -> bool:
+    """Allow literal cap reads through cat and jq."""
+    return (
+        bool(words) and words[0] in {"cat", "jq"}
+        and not re.search(r"[`$]", command)
+    )
 
 
 def protected_path(path: str, cwd: Path) -> bool:
@@ -102,22 +146,25 @@ def tool_refusal(event: dict) -> str | None:
     cwd = Path(args.get("workdir") or event.get("cwd") or ".")
     if name in {"Bash", "bash", "exec_command", "functions.exec_command"}:
         command = args.get("command") or args.get("cmd") or ""
-        if any(HEADLESS_ARGUMENT[match["backend"]].search(match["arguments"])
-               for match in RAW_LAUNCH.finditer(command)):
-            return "Start headless agent turns through agent-worker."
-        try:
-            words = shlex.split(command)
-        except ValueError:
-            words = []
-        if CAPS.name in command or any(
-            protected_path(word, cwd) for word in words if word != "." and len(word) < 1024
-        ):
-            if not (len(words) == 2 and words[0] == "cat"
-                    and not re.search(r"[;&|<>\n`$]", command)
-                    and protected_path(words[1], cwd)):
-                return f"Only the user may edit {CAPS}."
-    if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"}:
-        patch = args.get("input") or args.get("patch") or args.get("patch_text") or ""
+        previous_separator = ""
+        for segment, separator in shell_segments(command):
+            try:
+                words = shlex.split(segment, comments=True)
+            except ValueError:
+                words = []
+            if headless_launch(words):
+                return "Start headless agent turns through agent-worker."
+            if CAPS.name in segment or any(
+                protected_path(word, cwd) for word in words if word != "." and len(word) < 1024
+            ):
+                is_input = previous_separator == "<" and len(words) == 1
+                if ">" in previous_separator or (
+                    not is_input and not readonly_caps_command(segment, words)
+                ):
+                    return f"Only the user may edit {CAPS}."
+            previous_separator = separator
+    if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "functions.apply_patch"}:
+        patch = args.get("input") or args.get("patch") or args.get("patch_text") or args.get("command") or ""
         paths = PATCH_TARGET.findall(patch)
         paths.extend(args[key] for key in ("file_path", "path", "notebook_path") if args.get(key))
         if any(protected_path(path, cwd) for path in paths):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shlex
@@ -18,6 +19,16 @@ SHARED_HOOKS = Path(os.environ.get(
 ))
 SESSION = "00000000-0000-4000-8000-000000000001"
 KEY = f"copilot-{SESSION}"
+# Override the password database in fixture processes, not the production hook.
+FIXTURE_RUNNER = """
+import os, pwd, runpy, sys
+from types import SimpleNamespace
+pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=os.environ["HOOK_FIXTURE_HOME"])
+sys.argv = sys.argv[1:]
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 class ClaudeParityTest(unittest.TestCase):
@@ -28,7 +39,9 @@ class ClaudeParityTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.home = Path(self.temporary.name).resolve()
-        self.environment = {**os.environ, "HOME": str(self.home)}
+        self.environment = {
+            **os.environ, "HOME": str(self.home), "HOOK_FIXTURE_HOME": str(self.home),
+        }
         config = self.home / ".config" / "claude"
         config.mkdir(parents=True)
         (config / "hooks").symlink_to(SHARED_HOOKS, target_is_directory=True)
@@ -47,7 +60,7 @@ class ClaudeParityTest(unittest.TestCase):
         """Invoke one hook and reject unexpected diagnostics."""
         event = {"sessionId": SESSION, "cwd": str(self.home), **fields}
         completed = subprocess.run(
-            [sys.executable, str(ADAPTER), action],
+            [sys.executable, "-c", FIXTURE_RUNNER, str(ADAPTER), action],
             input=json.dumps(event), text=True, capture_output=True,
             env=self.environment, check=True,
         )
@@ -74,38 +87,190 @@ class ClaudeParityTest(unittest.TestCase):
             ("bash", {"command": "/usr/local/bin/codex --quiet exec hello"}),
             ("bash", {"command": "true && command claude '-p' hello"}),
             ("bash", {"command": "opencode run hello"}),
+            ("bash", {"command": "timeout --signal TERM 5s codex exec hello"}),
+            ("bash", {"command": "env A=1 /usr/bin/timeout 1 claude --print hello"}),
+            ("bash", {"command": "gtimeout -k 2 5 opencode run hello"}),
+            ("bash", {"command": "cat .config/agent-caps.json > .config/agent-caps.json"}),
+            ("bash", {"command": "jq . > .config/agent-caps.json"}),
         ):
             with self.subTest(tool=tool, args=args):
                 result = self.hook("preToolUse", toolName=tool, toolArgs=args,
                                    agentId="nested")
                 self.assertEqual(result.get("permissionDecision"), "deny")
         for command in (
-            'agent-worker run oc "Explain codex exec"',
+            'agent-worker run oc "Example:\ncodex exec hi\nclaude -p hi"',
+            "agent-worker run oc @prompt.md",
             "cat ~/.config/agent-caps.json",
+            "cat -- ~/.config/agent-caps.json",
+            "jq '.copilot' ~/.config/agent-caps.json",
         ):
             result = self.hook("preToolUse", toolName="bash", agentId="nested",
                                toolArgs={"command": command})
             self.assertEqual(result, {})
 
-    def test_native_agent_calls_check_the_copilot_ledger(self) -> None:
-        def pre_tool(tool: str, **args: str) -> dict:
-            return self.hook("preToolUse", toolName=f"functions.{tool}",
-                             toolArgs=args, agentId="nested")
+    def set_cap(self, cap: int) -> None:
+        (self.home / ".config/agent-caps.json").write_text(json.dumps({"copilot": cap}))
 
-        missing = pre_tool("task")
-        self.assertIn("ask the user to configure agent caps", missing["permissionDecisionReason"])
-        (self.home / ".config/agent-caps.json").write_text(json.dumps({"copilot": 1}))
-        self.assertEqual(pre_tool("task"), {})
+    def pre_work(self, tool: str, call: str, **args: object) -> dict:
+        return self.hook("preToolUse", toolName=f"functions.{tool}", toolCallId=call,
+                         toolArgs=json.dumps(args), agentId="parent")
+
+    def test_last_slot_is_reserved_across_hook_processes(self) -> None:
+        self.set_cap(2)
+        self.assertEqual(self.pre_work("task", "first", name="first"), {})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = list(pool.map(lambda key: self.pre_work("task", key, name="same"),
+                                  ("parallel-a", "parallel-b")))
+        self.assertEqual(sum(call == {} for call in calls), 1)
+        self.assertEqual(sum("copilot 2/2 busy" in call.get("permissionDecisionReason", "")
+                             for call in calls), 1)
         ledger = Path(SHARED_HOOKS).parent / "bin/agent-slots"
         result = subprocess.run(
-            [sys.executable, str(ledger), "take", "copilot", "held", "test"],
+            [sys.executable, "-c", FIXTURE_RUNNER, str(ledger), "status"],
             env=self.environment, capture_output=True, text=True, check=True,
         )
-        self.assertEqual(result.stdout.strip(), "take: held")
-        for result in (pre_tool("task"), pre_tool("write_agent", agent_id="other")):
-            self.assertEqual(result.get("permissionDecision"), "deny")
-            self.assertIn("copilot 1/1 busy", result["permissionDecisionReason"])
-        self.assertEqual(pre_tool("write_agent", agent_id="held"), {})
+        self.assertIn("copilot: 2/2", result.stdout)
+        subprocess.run(
+            [sys.executable, "-c", FIXTURE_RUNNER, str(ledger), "free", f"{KEY}:first"],
+            env=self.environment, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(self.pre_work("task", "after-free"), {})
+
+    def test_subagent_stop_uses_runtime_id_and_keeps_reader_retry(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "launch", name="worker", mode="background"), {})
+        transcript = self.home / "events.jsonl"
+        transcript.write_text(json.dumps({
+            "type": "subagent.started", "agentId": "runtime-id",
+            "data": {"agentName": "bulk-reader", "toolCallId": "launch"},
+        }) + "\n")
+        fields = {"agentId": "runtime-id", "agentName": "bulk-reader",
+                  "transcriptPath": str(transcript)}
+        self.assertEqual(self.hook("subagentStop", **fields, response="No block")["decision"],
+                         "block")
+        self.assertEqual(self.pre_work("task", "blocked")["permissionDecision"], "deny")
+        self.assertEqual(self.hook("subagentStop", **fields, response="ESCALATE: none"), {})
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.hook("subagentStop", **fields, response="ESCALATE: none")
+        self.assertEqual(self.pre_work("task", "still-blocked")["permissionDecision"], "deny")
+
+    def test_active_write_reuses_task_slot_and_idle_write_reserves(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "launch", name="worker", mode="background"), {})
+        transcript = self.home / ".copilot/session-state" / SESSION / "events.jsonl"
+        transcript.parent.mkdir(parents=True)
+        started = {"type": "subagent.started", "agentId": "runtime-id",
+                   "data": {"agentName": "task", "toolCallId": "launch"}}
+        transcript.write_text(json.dumps(started) + "\n")
+        self.assertEqual(self.pre_work("write_agent", "follow-up", agent_id="runtime-id",
+                                       message="continue"), {})
+        self.hook("postToolUseFailure", toolName="write_agent", toolCallId="follow-up",
+                  toolArgs={"agent_id": "runtime-id", "message": "continue"}, error="fixture")
+        self.assertEqual(self.pre_work("task", "still-full")["permissionDecision"], "deny")
+        self.hook("subagentStop", agentId="runtime-id", agentName="task")
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({**started, "type": "subagent.completed"}) + "\n")
+        self.assertEqual(self.pre_work("write_agent", "idle", agent_id="runtime-id",
+                                       message="new work"), {})
+        self.assertEqual(self.pre_work("write_agent", "parallel", agent_id="runtime-id",
+                                       message="more work")["permissionDecision"], "deny")
+        self.hook("subagentStop", agentId="runtime-id", agentName="task")
+        self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_stop_during_active_write_keeps_the_slot_until_write_fails(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "launch", mode="background"), {})
+        transcript = self.home / ".copilot/session-state" / SESSION / "events.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({
+            "type": "subagent.started", "agentId": "runtime-id",
+            "data": {"agentName": "task", "toolCallId": "launch"},
+        }) + "\n")
+        self.assertEqual(self.pre_work("write_agent", "write", agent_id="runtime-id"), {})
+        self.hook("subagentStop", agentId="runtime-id", agentName="task")
+        self.assertEqual(self.pre_work("task", "still-full")["permissionDecision"], "deny")
+        self.hook("postToolUseFailure", toolName="write_agent", toolCallId="write",
+                  toolArgs={"agent_id": "runtime-id"}, error="fixture")
+        self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_legacy_task_stop_correlates_through_transcript_arguments(self) -> None:
+        self.set_cap(1)
+        args = {"name": "worker", "mode": "background", "prompt": "work"}
+        self.assertEqual(self.hook("preToolUse", toolName="task", toolArgs=args,
+                                   agentId="parent"), {})
+        transcript = self.home / "events.jsonl"
+        transcript.write_text("\n".join(map(json.dumps, (
+            {"type": "tool.execution_start",
+             "data": {"toolName": "task", "toolCallId": "launch", "arguments": args}},
+            {"type": "subagent.started", "agentId": "runtime-id",
+             "data": {"agentName": "task", "toolCallId": "launch"}},
+        ))) + "\n")
+        self.hook("subagentStop", agentId="runtime-id", agentName="task",
+                  transcriptPath=str(transcript))
+        self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_failures_release_only_the_matching_request(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "launch", mode="background"), {})
+        self.hook("postToolUseFailure", toolName="task", toolCallId="different",
+                  toolArgs={"mode": "background"}, error="fixture")
+        self.assertEqual(self.pre_work("task", "blocked")["permissionDecision"], "deny")
+        self.hook("postToolUse", toolName="task", toolCallId="launch",
+                  toolArgs={"mode": "background"}, toolResult={"resultType": "failure"})
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.hook("postToolUseFailure", toolName="task", toolCallId="next", error="fixture")
+        self.assertEqual(self.pre_work("task", "final"), {})
+
+    def test_session_work_and_session_stop(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("send_session_message", "send", session_id="target",
+                                       message="work"), {})
+        self.assertEqual(self.pre_work("create_session", "empty", name="empty"), {})
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff="work")
+                         ["permissionDecision"], "deny")
+        self.hook("postToolUse", toolName="send_session_message", toolCallId="send",
+                  toolArgs={"session_id": "target"}, toolResult={"resultType": "success"})
+        self.hook("agentStop", sessionId="target")
+        self.assertEqual(self.pre_work("create_session", "new", name="worker", kickoff="work"), {})
+        self.hook("postToolUseFailure", toolName="create_session", toolCallId="new", error="fixture")
+        self.assertEqual(self.pre_work("task", "final"), {})
+
+    def test_create_kickoff_resolves_elided_receipt_from_transcript(self) -> None:
+        self.set_cap(1)
+        target = "00000000-0000-4000-8000-000000000002"
+        args = {"name": "worker", "kickoff": "work"}
+        self.assertEqual(self.pre_work("create_session", "launch", **args), {})
+        self.hook("postToolUse", toolName="create_session", toolCallId="launch",
+                  toolArgs=args, toolResult={"resultType": "success",
+                                             "textResultForLlm": "[copilot:elided]"})
+        self.hook("agentStop", sessionId="unrelated")
+        self.assertEqual(self.pre_work("task", "blocked")["permissionDecision"], "deny")
+        transcript = self.home / ".copilot/session-state" / SESSION / "events.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({
+            "type": "tool.execution_complete",
+            "data": {"toolCallId": "launch", "success": True,
+                     "result": {"content": f"Created session 'worker' (id: {target})"}},
+        }) + "\n")
+        self.hook("agentStop", sessionId=target)
+        self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_synchronous_task_post_tool_success_releases(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "launch", mode="sync"), {})
+        self.hook("postToolUse", toolName="task", toolCallId="launch",
+                  toolArgs={"mode": "sync"}, toolResult={"resultType": "success"})
+        self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_missing_caps_and_other_denials_do_not_reserve(self) -> None:
+        result = self.pre_work("task", "missing")
+        self.assertIn("ask the user to configure agent caps", result["permissionDecisionReason"])
+        self.set_cap(1)
+        self.bind()
+        self.hook("sessionStart")
+        denied = self.hook("preToolUse", toolName="task", toolCallId="plan", toolArgs={})
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("task", "nested"), {})
 
     def test_live_view_eof_hook_payload_acknowledges(self) -> None:
         """The observed native view payload omits one LF even at source EOF."""

@@ -125,10 +125,12 @@ Rules for all:
 
 Only the user creates or edits `~/.config/agent-caps.json` in a terminal or editor outside the agent. Use a JSON object keyed by backend (`copilot`, `codex`, `claude`, `opencode`). Enter a nonnegative integer for each enabled backend. Zero disables new turns. A missing file, invalid value or missing backend key refuses the affected launch. Changes apply to the next admission check. Lowering a cap leaves current turns running
 
-- `agent-worker send` and `run` lock admission through PID registration. Both count live `turn.pid` processes for their backend in the default worker directory. `--force` only skips the unread-result check
-- Claude, Codex and Copilot pre-tool hooks deny direct cap file edits and recognizable shell references that could write it. They also deny recognizable raw headless launches. Use `agent-worker` for headless turns
-- Copilot checks `task` and `write_agent` against `~/.local/state/pt-agent-slots.json`. A `write_agent` to an ID already holding a Copilot slot passes this check. Use `agent-slots take copilot ID TASK`, `agent-slots free ID` and `agent-slots status`. Switch from the old `slots` script before enabling the gate. The ledger format and path stay the same
-- Copilot checks manual ledger entries. It does not reserve a slot or infer native agent liveness. An unrecorded launch is invisible, and simultaneous calls can pass the same check. Shell matching covers literal command forms, not arbitrary scripts or shell expansion. These hooks require host callbacks
+- Policy, Copilot slots and the worker launch lock use the home in the password database. `agent-worker send` and `run` lock admission through PID registration. They count live PIDs for the backend. If `ps` is unavailable, they count a PID that still exists. `--force` skips only the unread-result check
+- Claude, Codex and Copilot pre-tool hooks deny direct cap file edits and recognizable shell writes or raw headless launches. Use `agent-worker` for headless turns. Literal matching includes `timeout`. Scripts, aliases and shell expansion can escape
+- Copilot reserves a slot before `task`, `write_agent`, `send_session_message` or `create_session` with kickoff work. A write to a recorded active agent shares its slot. Send work to one session per call. Wait for its current work to stop before sending more
+- Copilot releases slots on a matched `subagentStop`, synchronous task success, or launch failure. A session with a matched ID releases its slot on `agentStop`. The built-in `general-purpose` agent can omit subagent stop events. Host exits, missing callbacks and unmatched results can leave stale entries
+- Use `agent-slots status` to see reservations. Use `agent-slots free ID` only after you confirm the turn is idle. Stop using old `slots` or `agent-slots take` claims before enabling the hook. Review old ledger entries and free stale claims
+- Native Codex `spawn_agent` and Claude `Agent` do not use this ledger. Their documented hooks can see launches, but their stop events lack the originating tool call ID. Qualify an exact launch-to-stop correlation on each host before enabling native admission
 
 ### Runtime coverage
 

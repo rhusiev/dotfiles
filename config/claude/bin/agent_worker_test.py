@@ -8,6 +8,8 @@ import importlib.util
 import io
 import json
 import os
+import pwd
+import runpy
 from pathlib import Path
 import sys
 import tempfile
@@ -19,6 +21,8 @@ FAKE_OPENCODE = '''#!/usr/bin/env python3
 """Fake `opencode run`: JSON lines on stdout, argv log for resume checks."""
 import json
 import os
+import pwd
+import runpy
 import sys
 
 args = sys.argv[1:]
@@ -133,6 +137,34 @@ class AgentWorkerTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         pid.write_text("0")
         self.assertEqual(self.run_cli("run", "oc", "hello")[0], 0)
+
+    def test_denied_ps_counts_live_turn_without_blocking_below_cap(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        other = self.workers / "other"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
+        (other / "turn.pid").write_text(str(os.getpid()))
+        with mock.patch.object(self.module.subprocess, "run", side_effect=PermissionError):
+            code, _, error = self.run_cli("run", "oc", "first")
+            self.assertEqual(code, 1)
+            self.assertIn("opencode 1/1 busy", error)
+            self.caps.write_text(json.dumps({"opencode": 2}))
+            code, _, error = self.run_cli("run", "oc", "second")
+            self.assertEqual(code, 0, error)
+        self.assertEqual(self.wait()[0], 0)
+
+    def test_alternate_home_cannot_move_policy_or_worker_admission(self) -> None:
+        hook = Path(self.module.__file__).resolve().parents[1] / "hooks/agent_caps.py"
+        with mock.patch.dict(os.environ, {"HOME": str(self.base)}):
+            policy = runpy.run_path(str(hook))
+            worker = load_worker_module()
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.assertEqual(policy["CAPS"], real_home / ".config/agent-caps.json")
+        self.assertEqual(policy["SLOTS"], real_home / ".local/state/pt-agent-slots.json")
+        self.assertEqual(worker.DEFAULT_ROOT, real_home / ".local/share/ai-sessions/.workers")
+        self.module.ROOT = self.base / "legacy"
+        error = self.run_cli("send", "oc", "test")[2]
+        self.assertIn("AGENT_WORKER_HOME selects legacy state only", error)
 
     def test_paid_model_is_refused_without_allow_paid(self) -> None:
         """A paid model id stops init before any state is written."""

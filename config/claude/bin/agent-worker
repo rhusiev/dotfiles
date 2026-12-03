@@ -45,9 +45,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from agent_caps import backend_cap, locked
+from agent_caps import USER_HOME, backend_cap, locked
 
-DEFAULT_ROOT = Path.home() / ".local/share/ai-sessions/.workers"
+DEFAULT_ROOT = USER_HOME / ".local/share/ai-sessions/.workers"
 ROOT = Path(os.environ.get("AGENT_WORKER_HOME", DEFAULT_ROOT))
 CODEX_APP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
                  "/Contents/MacOS/codex")
@@ -108,7 +108,13 @@ def turn_pid(d: Path) -> int | None:
         return pid
     except (OSError, ValueError):
         return None
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+        )
+    except OSError:
+        # kill(pid, 0) confirmed the PID exists. Count it if ps is unavailable.
+        return pid
     return None if out.stdout.strip().startswith("Z") else pid
 
 
@@ -273,7 +279,7 @@ def cmd_send(a: argparse.Namespace) -> int:
     if ROOT.resolve() != DEFAULT_ROOT.resolve():
         sys.exit(f"Start turns in {DEFAULT_ROOT}; AGENT_WORKER_HOME selects legacy state only")
     try:
-        with locked(ROOT / ".launch.lock"):
+        with locked(DEFAULT_ROOT / ".launch.lock"):
             d, cfg, n, proc = start_turn(a)
     except (OSError, ValueError) as error:
         sys.exit(f"Refused: {error}")

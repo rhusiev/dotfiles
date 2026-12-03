@@ -227,20 +227,9 @@ def edit_paths(event: dict) -> list[str]:
 
 def pre_tool(event: dict) -> dict:
     """Enforce the plan gate, large-read routing, and escalated-file edit gate."""
-    from agent_caps import SLOTS, load_slots, locked, slot_refusal, tool_refusal
+    from agent_caps import tool_refusal
 
     refusal = tool_refusal(event)
-    if not refusal and event["tool_name"] in {"Agent", "write_agent"}:
-        args = event["tool_input"]
-        agent_id = (
-            args.get("agent_id", args.get("agentId"))
-            if event["tool_name"] == "write_agent" else None
-        )
-        try:
-            with locked(SLOTS.with_suffix(".lock")):
-                refusal = slot_refusal("copilot", agent_id, load_slots())
-        except (OSError, ValueError, TypeError) as error:
-            refusal = str(error)
     if refusal:
         return {"permissionDecision": "deny", "permissionDecisionReason": refusal}
     if event["agent_id"]:
@@ -341,27 +330,49 @@ def reader_stop(event: dict) -> dict:
 def main() -> None:
     """Dispatch one native hook and report adapter errors without deadlocking."""
     action = sys.argv[1]
+    event = {}
     try:
         sys.path.insert(0, str(SOURCE / "hooks"))
         event = normalize(json.load(sys.stdin))
+        import agent_admission
+
         if action == "sessionStart":
             output = {"additionalContext": startup(event, injected=True)}
         elif action == "preCompact":
             output = pre_compact(event)
         elif action == "preToolUse":
             output = pre_tool(event)
+            if output.get("permissionDecision") != "deny":
+                try:
+                    refusal = agent_admission.reserve(event)
+                except (OSError, ValueError, TypeError) as error:
+                    refusal = str(error)
+                if refusal:
+                    output.update(permissionDecision="deny", permissionDecisionReason=refusal)
         elif action == "postToolUse":
+            agent_admission.after_tool(event)
             output = post_tool(event)
+        elif action == "postToolUseFailure":
+            agent_admission.after_tool(event, failed=True)
+            output = {}
         elif action == "agentStop":
             output = agent_stop(event)
+            if not event["agent_id"] and output.get("decision") != "block":
+                agent_admission.stop_session(event)
         elif action == "subagentStop":
             output = reader_stop(event)
+            if output.get("decision") != "block":
+                agent_admission.stop_subagent(event)
         else:
             raise ValueError(f"Unsupported hook event: {action}")
     except Exception as error:
         message = f"COPILOT PLAN HOOK FAILED ({action}): {type(error).__name__}: {error}"
         print(message, file=sys.stderr)
-        if action in {"sessionStart", "postToolUse"}:
+        if action == "preToolUse" and event.get("tool_name") in {
+            "Agent", "write_agent", "send_session_message", "create_session",
+        }:
+            output = {"permissionDecision": "deny", "permissionDecisionReason": message}
+        elif action in {"sessionStart", "postToolUse", "postToolUseFailure"}:
             output = {"additionalContext": message}
         else:
             output = {}

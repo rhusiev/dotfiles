@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import runpy
@@ -20,6 +21,25 @@ import codex_escalation_notify  # noqa: E402
 
 class EscalationHookTest(unittest.TestCase):
     """Check compound reads and the full-range clearance rule."""
+
+    def test_native_patch_cannot_edit_the_cap_file(self) -> None:
+        from agent_caps import CAPS
+
+        hook = Path(__file__).resolve().parents[2] / "claude/hooks/pre-tool-use.py"
+        for operation in ("Add File", "Update File", "Delete File", "Move to"):
+            with self.subTest(operation=operation):
+                patch = f"*** Begin Patch\n*** {operation}: {CAPS}\n*** End Patch\n"
+                event = {"tool_name": "apply_patch", "tool_input": {"command": patch},
+                         "hook_event_name": "PreToolUse", "agent_id": "nested"}
+                stdout = io.StringIO()
+                with (
+                    mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    runpy.run_path(str(hook), run_name="__main__")
+                result = json.loads(stdout.getvalue())["hookSpecificOutput"]
+                self.assertEqual(result["permissionDecision"], "deny")
+                self.assertIn("Only the user may edit", result["permissionDecisionReason"])
 
     def test_compound_sed_clears_every_read_range(self: EscalationHookTest) -> None:
         """One sed command can satisfy several escalations in the same file."""
