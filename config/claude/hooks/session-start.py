@@ -130,6 +130,8 @@ def prune_topics() -> list[str]:
     Returns:
         The names of the topics removed
     """
+    if not ROOT.is_dir():
+        return []
     bound = set()
     if BY_SESSION.is_dir():
         for binding in BY_SESSION.iterdir():
