@@ -42,6 +42,7 @@ Codex's default active configuration is `~/.codex`, not `~/.config/codex`
 On Linux, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can select other directories
 On macOS, `scripts/move_macos.sh` links the default Claude and Codex directories to `~/.config`
 Per-session plans live in `~/.local/share/ai-sessions`, long-lived per-subject guides in `~/.local/share/ai-guides`
+Cloud sessions use the personal environment `ai-guides`. Its setup script clones this repository, links `config/claude` into `~/.claude` and `~/.config/claude`, and merges the hooks into `~/.claude/settings.json`. It also links `ai-guides/work.md` into the clone's `config/claude`: Claude resolves `@work.md` relative to the real path of `CLAUDE.md`
 
 See [agent controls](config/claude/reference/agent-controls.md) for the three hook runtimes' installation, freshness enforcement, failure recovery and coverage limits
 See [execution evidence](config/claude/reference/agent-evidence.md) for checked execution, provenance, measurements, shared stashes and accurate citations
