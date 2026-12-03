@@ -78,7 +78,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 ## Headless CLI workers (Claude Code, Codex, OpenCode)
 
 - When I allow it, run another runtime's CLI as your own sub-agent, to use that runtime's limits. It counts against the agent ceiling I set
-- Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`, then `send NAME @kickoff.md`. State lives in `$AGENT_WORKER_HOME/NAME`, by default `~/.local/share/ai-sessions/.workers/NAME`
+- Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`, then `send NAME @kickoff.md`. State for new turns lives in `~/.local/share/ai-sessions/.workers/NAME`. `AGENT_WORKER_HOME` can still select legacy state for inspection or stop
 - Each `send` runs one turn that ends on its own. The next `send` resumes the same session with its context: `claude -p --resume ID`, `codex exec resume ID` or `opencode run --session ID`
 - Use only the OpenCode models I allow; `work.md` lists them. `init` and `send` refuse an unapproved model id. `--allow-paid` records the exception in the worker config; a paid id added later still stops the turn
 - OpenCode runs on the background service, so its sessions appear in my session UI. I can watch a turn there, but the worker still cannot message you

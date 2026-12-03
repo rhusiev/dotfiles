@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from agent_caps import tool_refusal
 from plan_state import (  # noqa: E402
     GATE_BATCH_WINDOW_S,
     GATE_MAX_AGE_S,
@@ -189,6 +190,10 @@ def denial_reason(gate: dict) -> str:
 def main() -> None:
     """Allow or deny one tool call, failing open on anything unexpected."""
     event = json.load(sys.stdin)
+    refusal = tool_refusal(event)
+    if refusal:
+        deny(refusal)
+        return
     if has_unchecked_push(event):
         deny(unchecked_push_reason())
         return

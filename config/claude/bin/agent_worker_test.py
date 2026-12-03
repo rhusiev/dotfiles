@@ -60,7 +60,12 @@ class AgentWorkerTest(unittest.TestCase):
         self.cwd = self.base / "work"
         self.cwd.mkdir()
         self.module = load_worker_module()
-        self.module.ROOT = self.workers
+        self.module.ROOT = self.module.DEFAULT_ROOT = self.workers
+        self.caps = self.base / "agent-caps.json"
+        self.caps.write_text(json.dumps({"opencode": 1}))
+        patch = mock.patch("agent_caps.CAPS", self.caps)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.module.POLL_S = 0.05
         self.module.SESSION_WAIT_S = 20
         self.environment = mock.patch.dict(os.environ, {
@@ -104,6 +109,30 @@ class AgentWorkerTest(unittest.TestCase):
         if not self.log.exists():
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_missing_caps_refuse_send_and_run(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        self.caps.unlink()
+        for verb in ("send", "run"):
+            with self.subTest(verb=verb):
+                code, _, error = self.run_cli(verb, "oc", "hello", "--force")
+                self.assertEqual(code, 1)
+                self.assertIn("ask the user to configure agent caps", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_live_turn_counts_and_dead_turn_does_not(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        other = self.workers / "other"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
+        pid = other / "turn.pid"
+        pid.write_text(str(os.getpid()))
+        code, _, error = self.run_cli("run", "oc", "hello", "--force")
+        self.assertEqual(code, 1)
+        self.assertIn("opencode 1/1 busy", error)
+        self.assertEqual(self.calls(), [])
+        pid.write_text("0")
+        self.assertEqual(self.run_cli("run", "oc", "hello")[0], 0)
 
     def test_paid_model_is_refused_without_allow_paid(self) -> None:
         """A paid model id stops init before any state is written."""

@@ -121,6 +121,15 @@ Rules for all:
 - Enforces "start a long job detached, wait on its PID in a background waiter", "prefer completion events to polling", "never wait in a blocking call" and "never chain a push after a check". Child sessions are separate Copilot sessions, so the guard applies to them. Quoted text is blanked before the push check, so a `;` in a commit message does not trigger it
 - Pattern check, not a shell parser: literal numeric sleeps at command boundaries and simple loop bodies. Quoted text can match. Aliases, variables, wrappers, scripts and complex syntax can escape. No denial-count or age escape. Other gates and host permissions still apply
 
+### Agent caps
+
+Only the user creates or edits `~/.config/agent-caps.json` in a terminal or editor outside the agent. Use a JSON object keyed by backend (`copilot`, `codex`, `claude`, `opencode`). Enter a nonnegative integer for each enabled backend. Zero disables new turns. A missing file, invalid value or missing backend key refuses the affected launch. Changes apply to the next admission check. Lowering a cap leaves current turns running
+
+- `agent-worker send` and `run` lock admission through PID registration. Both count live `turn.pid` processes for their backend in the default worker directory. `--force` only skips the unread-result check
+- Claude, Codex and Copilot pre-tool hooks deny direct cap file edits and recognizable shell references that could write it. They also deny recognizable raw headless launches. Use `agent-worker` for headless turns
+- Copilot checks `task` and `write_agent` against `~/.local/state/pt-agent-slots.json`. A `write_agent` to an ID already holding a Copilot slot passes this check. Use `agent-slots take copilot ID TASK`, `agent-slots free ID` and `agent-slots status`. Switch from the old `slots` script before enabling the gate. The ledger format and path stay the same
+- Copilot checks manual ledger entries. It does not reserve a slot or infer native agent liveness. An unrecorded launch is invisible, and simultaneous calls can pass the same check. Shell matching covers literal command forms, not arbitrary scripts or shell expansion. These hooks require host callbacks
+
 ### Runtime coverage
 
 - Claude and Codex run `SessionStart` with `source: "compact"` after the context swap and before the next model request. Keep checkpoint capture in `PreCompact`; keep plan and instruction recovery in that post-compaction start

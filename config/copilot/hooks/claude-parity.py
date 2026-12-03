@@ -227,6 +227,22 @@ def edit_paths(event: dict) -> list[str]:
 
 def pre_tool(event: dict) -> dict:
     """Enforce the plan gate, large-read routing, and escalated-file edit gate."""
+    from agent_caps import SLOTS, load_slots, locked, slot_refusal, tool_refusal
+
+    refusal = tool_refusal(event)
+    if not refusal and event["tool_name"] in {"Agent", "write_agent"}:
+        args = event["tool_input"]
+        agent_id = (
+            args.get("agent_id", args.get("agentId"))
+            if event["tool_name"] == "write_agent" else None
+        )
+        try:
+            with locked(SLOTS.with_suffix(".lock")):
+                refusal = slot_refusal("copilot", agent_id, load_slots())
+        except (OSError, ValueError, TypeError) as error:
+            refusal = str(error)
+    if refusal:
+        return {"permissionDecision": "deny", "permissionDecisionReason": refusal}
     if event["agent_id"]:
         return {}
     from instruction_state import before_tool

@@ -65,6 +65,48 @@ class ClaudeParityTest(unittest.TestCase):
         (bindings / KEY).write_text(topic.name)
         return plan
 
+    def test_caps_file_mutations_and_raw_launches_are_denied(self) -> None:
+        for tool, args in (
+            ("edit", {"path": ".config/agent-caps.json"}),
+            ("create", {"path": "~/.config/agent-caps.json"}),
+            ("apply_patch", "*** Move to: .config/agent-caps.json"),
+            ("bash", {"command": 'printf "{}" > "$HOME/.config/agent-caps.json"'}),
+            ("bash", {"command": "/usr/local/bin/codex --quiet exec hello"}),
+            ("bash", {"command": "true && command claude '-p' hello"}),
+            ("bash", {"command": "opencode run hello"}),
+        ):
+            with self.subTest(tool=tool, args=args):
+                result = self.hook("preToolUse", toolName=tool, toolArgs=args,
+                                   agentId="nested")
+                self.assertEqual(result.get("permissionDecision"), "deny")
+        for command in (
+            'agent-worker run oc "Explain codex exec"',
+            "cat ~/.config/agent-caps.json",
+        ):
+            result = self.hook("preToolUse", toolName="bash", agentId="nested",
+                               toolArgs={"command": command})
+            self.assertEqual(result, {})
+
+    def test_native_agent_calls_check_the_copilot_ledger(self) -> None:
+        def pre_tool(tool: str, **args: str) -> dict:
+            return self.hook("preToolUse", toolName=f"functions.{tool}",
+                             toolArgs=args, agentId="nested")
+
+        missing = pre_tool("task")
+        self.assertIn("ask the user to configure agent caps", missing["permissionDecisionReason"])
+        (self.home / ".config/agent-caps.json").write_text(json.dumps({"copilot": 1}))
+        self.assertEqual(pre_tool("task"), {})
+        ledger = Path(SHARED_HOOKS).parent / "bin/agent-slots"
+        result = subprocess.run(
+            [sys.executable, str(ledger), "take", "copilot", "held", "test"],
+            env=self.environment, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "take: held")
+        for result in (pre_tool("task"), pre_tool("write_agent", agent_id="other")):
+            self.assertEqual(result.get("permissionDecision"), "deny")
+            self.assertIn("copilot 1/1 busy", result["permissionDecisionReason"])
+        self.assertEqual(pre_tool("write_agent", agent_id="held"), {})
+
     def test_live_view_eof_hook_payload_acknowledges(self) -> None:
         """The observed native view payload omits one LF even at source EOF."""
         path = self.home / ".config/claude/work.md"

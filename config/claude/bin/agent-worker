@@ -19,7 +19,7 @@ Each turn is one non-interactive CLI run that ends on its own; the next `send` r
 same session with its full context. Claude: `claude -p --output-format stream-json
 [--resume ID]`. Codex: `codex exec [resume ID] --json -o last-N.txt`. OpenCode:
 `opencode run --model M --auto --format json [--session ID] TEXT`. State lives in
-$AGENT_WORKER_HOME (default ~/.local/share/ai-sessions/.workers)/NAME: config.json,
+~/.local/share/ai-sessions/.workers/NAME: config.json,
 session_id, turn.pid, prompt-N.txt, out-N.jsonl, err-N.log, last-N.txt.
 
 A headless turn cannot answer permission prompts, so all backends run without them
@@ -44,8 +44,11 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(os.environ.get("AGENT_WORKER_HOME",
-                           Path.home() / ".local/share/ai-sessions/.workers"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+from agent_caps import backend_cap, locked
+
+DEFAULT_ROOT = Path.home() / ".local/share/ai-sessions/.workers"
+ROOT = Path(os.environ.get("AGENT_WORKER_HOME", DEFAULT_ROOT))
 CODEX_APP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
                  "/Contents/MacOS/codex")
 OPENCODE_LOCAL = Path.home() / ".opencode/bin/opencode"
@@ -98,7 +101,11 @@ def session_of(d: Path) -> str:
 def turn_pid(d: Path) -> int | None:
     try:
         pid = int((d / "turn.pid").read_text())
+        if pid <= 0:
+            return None
         os.kill(pid, 0)
+    except PermissionError:
+        return pid
     except (OSError, ValueError):
         return None
     out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
@@ -194,8 +201,15 @@ def turn_command(cfg: dict, d: Path, n: int, text: str) -> list[str]:
     return [binary("codex"), "exec", "-C", cfg["cwd"], *opts, "-"]
 
 
-def worker(name: str) -> tuple[Path, dict]:
+def worker_dir(name: str) -> Path:
     d = ROOT / name
+    if not name or Path(name).name != name or d.resolve().parent != ROOT.resolve():
+        sys.exit(f"Invalid worker name: {name}")
+    return d
+
+
+def worker(name: str) -> tuple[Path, dict]:
+    d = worker_dir(name)
     cfg = read_json(d / "config.json")
     if not cfg:
         sys.exit(f"no worker {name}: run init first")
@@ -203,7 +217,7 @@ def worker(name: str) -> tuple[Path, dict]:
 
 
 def cmd_init(a: argparse.Namespace) -> int:
-    d = ROOT / a.name
+    d = worker_dir(a.name)
     if (d / "config.json").exists():
         sys.exit(f"{a.name} exists: pick another name or remove {d}")
     cfg = {"backend": a.backend, "cwd": str(Path(a.cwd).resolve()), "model": a.model,
@@ -216,7 +230,17 @@ def cmd_init(a: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_send(a: argparse.Namespace) -> int:
+def check_capacity(backend: str) -> None:
+    cap = backend_cap(backend)
+    busy = sum(
+        read_json(path / "config.json").get("backend") == backend and bool(turn_pid(path))
+        for path in ROOT.iterdir()
+    )
+    if busy >= cap:
+        raise ValueError(f"{backend} {busy}/{cap} busy; wait for a turn to finish")
+
+
+def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen]:
     d, cfg = worker(a.name)
     if turn_pid(d):
         sys.exit(f"{a.name}: a turn is still running; wait or stop it first")
@@ -225,6 +249,7 @@ def cmd_send(a: argparse.Namespace) -> int:
         sys.exit(f"{a.name}: turn {unread} ended unread; run `last {a.name}` first or pass --force")
     check_model(cfg)
     text = Path(a.text[1:]).read_text() if a.text.startswith("@") else a.text
+    check_capacity(cfg["backend"])
     n = turn_number(d) + 1
     prompt = d / f"prompt-{n}.txt"
     prompt.write_text(text)
@@ -232,7 +257,26 @@ def cmd_send(a: argparse.Namespace) -> int:
             open(d / f"err-{n}.log", "wb") as err:
         proc = subprocess.Popen(turn_command(cfg, d, n, text), cwd=cfg["cwd"], stdin=stdin,
                                 stdout=out, stderr=err, start_new_session=True)
-    (d / "turn.pid").write_text(str(proc.pid))
+    try:
+        (d / "turn.pid").write_text(str(proc.pid))
+    except OSError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+    return d, cfg, n, proc
+
+
+def cmd_send(a: argparse.Namespace) -> int:
+    if ROOT.resolve() != DEFAULT_ROOT.resolve():
+        sys.exit(f"Start turns in {DEFAULT_ROOT}; AGENT_WORKER_HOME selects legacy state only")
+    try:
+        with locked(ROOT / ".launch.lock"):
+            d, cfg, n, proc = start_turn(a)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Refused: {error}")
     if not session_of(d):
         for _ in range(SESSION_WAIT_S):
             session = summarize(d, n, cfg["backend"])["session_id"]
