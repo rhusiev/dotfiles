@@ -1,22 +1,30 @@
-"""Reserve Copilot turns across hook processes under one ledger lock."""
+"""Count Copilot work admitted through the tool lifecycle hooks."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-import time
+from collections.abc import Iterator
 from pathlib import Path
+from uuid import uuid4
 
 import agent_caps
-from plan_state import write_atomically
 
-WORK_TOOLS = {"Agent", "write_agent", "send_session_message", "create_session"}
+WORK_TOOLS = {"Agent", "write_agent", "create_session"}
+REPORT_PURPOSES = {"progress", "handoff", "needs_input", "error"}
+SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed", "subagent.idle"}
+SESSION_TERMINAL = {"session.idle", "session.shutdown"}
+SESSION_ACTIVE = {
+    "session.start", "session.resume", "user.message",
+    "assistant.turn_start", "tool.execution_start",
+}
+TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 SESSION_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
 def identifier(value: object) -> str:
-    """Return a nonempty string identifier, or an empty string."""
+    """Return a string identifier or an empty string."""
     return value if isinstance(value, str) else ""
 
 
@@ -31,138 +39,55 @@ def call_id(event: dict) -> str:
 
 
 def argument_key(tool: str, args: dict) -> str:
-    """Pair legacy callbacks without retaining the work prompt."""
+    """Pair callbacks without retaining the work prompt."""
     payload = json.dumps([tool, args], sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()
 
 
 def transcript_path(session: str) -> Path:
     """Locate Copilot's event transcript for one session."""
-    return agent_caps.USER_HOME / ".copilot/session-state" / session_id(session) / "events.jsonl"
+    session = session_id(session)
+    if not re.fullmatch(r"[\w-]+", session):
+        raise ValueError("Missing or unsafe Copilot transcript session ID")
+    return agent_caps.USER_HOME / ".copilot/session-state" / session / "events.jsonl"
 
 
-def request_key(event: dict) -> str:
-    """Scope a tool call ID or legacy fingerprint to its parent session."""
-    token = call_id(event) or argument_key(event["tool_name"], event["tool_input"])
-    return f"{event['session_id']}:{token}"
-
-
-def save(slots: dict) -> None:
-    """Atomically replace the ledger while its lock is held."""
-    write_atomically(agent_caps.SLOTS, json.dumps(slots, indent=1).encode())
-
-
-def transcript_task(event: dict, agent: str) -> tuple[str, str, bool]:
-    """Resolve the runtime agent ID to its task call and running state."""
-    task, running = "", False
-    if not agent:
-        return task, "", running
-    path = Path(event.get("transcriptPath") or event.get("transcript_path")
-                or transcript_path(event["session_id"]))
-    arguments = {}
+def events(path: Path, offset: int = 0) -> Iterator[dict]:
+    """Read complete records from a bounded tail of the event transcript."""
     try:
-        with path.open() as stream:
-            for line in stream:
-                is_task = '"tool.execution_start"' in line and '"task"' in line
-                if not is_task and (agent not in line or '"subagent.' not in line):
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                data = record.get("data") or {}
-                kind = record.get("type")
-                if is_task and data.get("toolName") == "task":
-                    arguments[data.get("toolCallId")] = data.get("arguments")
-                if record.get("agentId") != agent:
-                    continue
-                if kind == "subagent.started":
-                    task = identifier(data.get("toolCallId"))
-                    running = True
-                elif kind in {"subagent.completed", "subagent.failed"}:
-                    running = False
-    except FileNotFoundError:
-        pass
-    args = arguments.get(task)
-    legacy = argument_key("Agent", args) if isinstance(args, dict) else ""
-    return task, legacy, running
+        with path.open("rb") as stream:
+            end = stream.seek(0, 2)
+            start = max(offset, end - TRANSCRIPT_TAIL_BYTES)
+            stream.seek(start)
+            tail = stream.read(TRANSCRIPT_TAIL_BYTES)
+    except OSError:
+        return
+    if start > offset:
+        _, _, tail = tail.partition(b"\n")
+    for line in tail.split(b"\n")[:-1]:
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(record, dict) and isinstance(record.setdefault("data", {}), dict):
+            yield record
 
 
-def active_agent_key(event: dict, slots: dict, target: str) -> str | None:
-    """Find the slot for the already-running turn that receives a write."""
-    owner = event["session_id"]
-    task, legacy, running = transcript_task(event, target)
-    if running:
-        for token in (task, legacy):
-            if token and f"{owner}:{token}" in slots:
-                return f"{owner}:{token}"
-    return next((
-        key for key, slot in slots.items()
-        if slot.get("owner") == owner and slot.get("agent") == target
-        and slot.get("accepted")
-    ), None)
-
-
-def reserve(event: dict) -> str | None:
-    """Reserve work after other pre-tool gates allow it."""
-    tool, args = event["tool_name"], event["tool_input"]
-    if tool not in WORK_TOOLS:
-        return None
-    if tool == "create_session" and not (args.get("kickoff") or args.get("prompt")):
-        return None
-    if tool == "send_session_message" and (args.get("session_ids") or args.get("agent_ids")):
-        return "Send work to one session at a time so each turn has a slot."
-    key = request_key(event)
-    agent = identifier(args.get("agent_id") or args.get("agentId"))
-    target = session_id(args.get("session_id") or args.get("sessionId")
-                        or args.get("targetSessionId"))
-    with agent_caps.locked(agent_caps.SLOTS.with_suffix(".lock")):
-        slots = agent_caps.load_slots()
-        if key in slots:
-            return "This Copilot request already holds a slot."
-        if tool == "write_agent" and agent:
-            active = active_agent_key(event, slots, agent)
-            if active:
-                slot = slots[active]
-                if slot.get("pending_write"):
-                    return "Wait for the pending write to this agent."
-                slot["pending_write"] = key
-                slot["agent"] = agent
-                save(slots)
-                return None
-        if tool == "send_session_message" and target and any(
-            slot.get("target_session") == target for slot in slots.values()
-        ):
-            return "This Copilot session already has work. Wait for its turn to stop."
-        refusal = agent_caps.slot_refusal("copilot", slots)
-        if refusal:
-            return refusal
-        slots[key] = {
-            "kind": "copilot",
-            "task": tool,
-            "t": time.strftime("%d %b %H:%M"),
-            "owner": event["session_id"],
-            "agent": agent if tool == "write_agent" else "",
-            "name": identifier(args.get("name")),
-            "parent": event["agent_id"],
-            "call": call_id(event),
-            "target_session": target if tool == "send_session_message" else "",
-            "timestamp": event.get("timestamp"),
-        }
-        save(slots)
-    return None
-
-
-def legacy_request_key(event: dict) -> str:
-    """Identify a request whose pre-tool event omitted the invocation ID."""
-    digest = argument_key(event["tool_name"], event["tool_input"])
-    return f"{event['session_id']}:{digest}"
+def reserves_work(tool: str, args: dict) -> bool:
+    """Charge tasks, kickoff work and writes that can start a turn."""
+    if tool == "Agent":
+        return True
+    if tool == "write_agent":
+        return identifier(args.get("purpose")) not in REPORT_PURPOSES and bool(
+            identifier(args.get("message")).strip()
+        )
+    return tool == "create_session" and bool(identifier(args.get("kickoff")).strip())
 
 
 def created_session(response: dict, name: str) -> str:
     """Extract the ID from a structured creation result or desktop receipt."""
     if target := session_id(response.get("sessionId") or response.get("session_id")):
-        return target
+        return target if re.fullmatch(r"[\w-]+", target) else ""
     content = identifier(response.get("textResultForLlm") or response.get("content"))
     title = re.escape(name) if name else r"[^'\n]*"
     match = re.match(rf"Created session '{title}' \(id: ({SESSION_UUID})\)", content)
@@ -172,123 +97,247 @@ def created_session(response: dict, name: str) -> str:
         result = json.loads(content)
     except ValueError:
         return ""
-    if isinstance(result, dict):
-        return session_id(result.get("sessionId") or result.get("session_id"))
-    return ""
+    return created_session(result, name) if isinstance(result, dict) and (
+        "sessionId" in result or "session_id" in result
+    ) else ""
 
 
-def created_session_from_transcript(slot: dict) -> str:
-    """Read the actual receipt when the post-tool result omitted its text."""
-    call = slot.get("call")
-    if slot.get("task") != "create_session" or not call:
-        return ""
-    try:
-        with transcript_path(slot["owner"]).open() as stream:
-            for line in stream:
-                if call not in line or '"tool.execution_complete"' not in line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                data = record.get("data") or {}
-                if data.get("toolCallId") == call and data.get("success") is True:
-                    return created_session(data.get("result") or {}, slot["name"])
-    except FileNotFoundError:
-        return ""
-    return ""
+def task_matches(slot: dict, records: list[dict]) -> set[str]:
+    """Find a task's invocation ID from its reservation or tool start event."""
+    if call := slot.get("call"):
+        return {call}
+    matching_calls = set()
+    for record in records:
+        data = record["data"]
+        args = data.get("arguments")
+        if (record.get("type") == "tool.execution_start" and data.get("toolName") == "task"
+                and isinstance(args, dict)
+                and argument_key("Agent", args) == slot.get("digest")
+                and data.get("toolCallId")):
+            matching_calls.add(data["toolCallId"])
+    return matching_calls if len(matching_calls) == 1 else set()
 
 
-def finish_subagent(slots: dict, key: str, event: dict) -> None:
-    """Keep admission through an in-flight write that might start another turn."""
-    slot = slots[key]
-    if slot.get("pending_write"):
-        slot["stopped"] = True
-        slot["timestamp"] = event.get("timestamp")
+def agent_event(slot: dict, records: list[dict]) -> dict:
+    """Find the last state observed for this invocation or idle write target."""
+    if slot["task"] == "Agent":
+        invocations = task_matches(slot, records)
     else:
-        del slots[key]
+        call = slot.get("call")
+        invocations = {call} if call else set()
+    agent = slot.get("agent")
+    result = {}
+    for record in records:
+        kind = record.get("type")
+        if kind != "subagent.started" and kind not in SUBAGENT_TERMINAL:
+            continue
+        if record["data"].get("toolCallId") in invocations:
+            agent = record.get("agentId") or agent
+            result = record
+        elif agent and record.get("agentId") == agent and (
+            result or kind == "subagent.started"
+        ):
+            # A resumed write needs its own start or call match.
+            result = record
+    return result
+
+
+def launch_target(slot: dict, records: list[dict]) -> str:
+    """Find the new session even when the post-tool result was elided."""
+    if target := slot.get("target_session"):
+        return target
+    if not slot.get("call"):
+        return ""
+    for record in reversed(records):
+        data = record["data"]
+        if (record.get("type") == "tool.execution_complete"
+                and data.get("toolCallId") == slot["call"] and data.get("success") is True
+                and isinstance(data.get("result"), dict)):
+            return created_session(data["result"], slot.get("name", ""))
+    return ""
+
+
+def session_idle(target: str) -> bool:
+    """Check for explicit idle or shutdown after the last top-level activity."""
+    state = None
+    for record in events(transcript_path(target)):
+        if record.get("agentId"):
+            continue
+        kind = record.get("type")
+        if kind in SESSION_ACTIVE or kind in SESSION_TERMINAL:
+            state = kind
+    return state in SESSION_TERMINAL
+
+
+def read_slot_events(slot: dict, path: Path) -> list[dict]:
+    """Ignore transcript history that predates a reservation."""
+    offset = slot.get("offset", 0) if slot.get("transcript") == str(path) else 0
+    return list(events(path, offset))
+
+
+def slot_events(slot: dict) -> list[dict]:
+    """Use the host transcript when available, including for legacy entries."""
+    transcript = slot.get("transcript")
+    path = Path(transcript) if transcript else transcript_path(slot["owner"])
+    return read_slot_events(slot, path)
+
+
+def reconcile(slots: dict) -> None:
+    """Release Copilot reservations with terminal transcript evidence."""
+    released = []
+    for key, slot in slots.items():
+        if slot["kind"] != "copilot" or not slot.get("owner"):
+            continue
+        records = slot_events(slot)
+        if slot["task"] == "create_session":
+            target = launch_target(slot, records)
+            done = bool(target and session_idle(target))
+        elif slot["task"] == "Agent" or (slot["task"] == "write_agent" and "offset" in slot):
+            done = agent_event(slot, records).get("type") in SUBAGENT_TERMINAL
+        else:
+            continue
+        if done:
+            released.append(key)
+    if released:
+        for key in released:
+            del slots[key]
+        agent_caps.save_slots(slots)
+
+
+def holds_agent(slots: dict, owner: str, agent: str) -> bool:
+    """Check if the write target already holds a reservation."""
+    if not agent:
+        return False
+    for slot in slots.values():
+        if slot["kind"] != "copilot" or slot.get("owner") != owner:
+            continue
+        if slot.get("agent") == agent:
+            return True
+        if slot["task"] == "Agent":
+            latest = agent_event(slot, slot_events(slot))
+            if latest.get("type") == "subagent.started" and latest.get("agentId") == agent:
+                return True
+    return False
+
+
+def reserve(event: dict) -> str | None:
+    """Reserve work after other pre-tool gates allow it."""
+    tool, args = event["tool_name"], event["tool_input"]
+    if not reserves_work(tool, args):
+        return None
+    owner = event["session_id"]
+    path = event_path(event)
+    agent = identifier(args.get("agent_id") or args.get("agentId"))
+    with agent_caps.slot_lock():
+        caps = agent_caps.load_caps()
+        slots = agent_caps.admission_slots(caps)
+        reconcile(slots)
+        if tool == "write_agent" and holds_agent(slots, owner, agent):
+            return None
+        call = call_id(event)
+        key = f"{owner}:{call or uuid4().hex}"
+        if key in slots:
+            return "This Copilot request already holds a slot."
+        refusal = agent_caps.slot_refusal("copilot", caps, slots)
+        if refusal:
+            return refusal
+        offset = 0
+        if tool == "write_agent":
+            try:
+                offset = path.stat().st_size
+            except FileNotFoundError:
+                pass
+        slots[key] = {
+            **agent_caps.new_slot("copilot", tool),
+            "owner": owner, "agent": agent if tool == "write_agent" else "",
+            "name": identifier(args.get("name")), "call": call,
+            "digest": argument_key(tool, args),
+            "transcript": str(path), "offset": offset,
+            "synchronous": tool == "Agent" and args.get("mode") in (None, "sync"),
+        }
+        agent_caps.save_slots(slots)
+    return None
+
+
+def matching_request(slots: dict, event: dict) -> str | None:
+    """Pair by call ID or the newest unmatched reservation with the same digest."""
+    owner, tool = event["session_id"], event["tool_name"]
+    call = call_id(event)
+    key = f"{owner}:{call}"
+    if call and key in slots and slots[key]["task"] == tool:
+        return key
+    digest = argument_key(tool, event["tool_input"])
+    for key, slot in reversed(slots.items()):
+        if (slot.get("owner") == owner and slot["task"] == tool and not slot.get("accepted")
+                and (not call or not slot.get("call"))
+                and (slot.get("digest") == digest or key == f"{owner}:{digest}")):
+            return key
+    return None
 
 
 def after_tool(event: dict, *, failed: bool = False) -> None:
-    """Release a failed launch or a completed synchronous task."""
+    """Release failed work or a completed synchronous task."""
     tool = event["tool_name"]
-    if tool not in WORK_TOOLS:
+    if tool not in WORK_TOOLS or (
+        tool == "write_agent" and identifier(event["tool_input"].get("purpose")) in REPORT_PURPOSES
+    ):
         return
     response = event.get("tool_response")
     response = response if isinstance(response, dict) else {}
     result = response.get("resultType") or response.get("result_type")
     failed = failed or event.get("success") is False or result in {"failure", "error", "denied"}
-    succeeded = result == "success"
-    if not (failed or succeeded):
+    if not failed and result != "success" and event.get("success") is not True:
         return
-    with agent_caps.locked(agent_caps.SLOTS.with_suffix(".lock")):
+    with agent_caps.slot_lock():
         slots = agent_caps.load_slots()
-        keys = (request_key(event), legacy_request_key(event))
-        key = next((key for key in keys if key in slots), None)
-        if key is None:
-            for held, slot in slots.items():
-                if slot.get("pending_write") in keys:
-                    del slot["pending_write"]
-                    if slot.pop("stopped", False) and failed:
-                        del slots[held]
-                    save(slots)
-                    break
+        if (key := matching_request(slots, event)) is None:
             return
-        if not has_started_before_stop(slots[key], event):
-            return
-        if failed or (tool == "Agent" and event["tool_input"].get("mode") in (None, "sync")):
-            finish_subagent(slots, key, event)
+        slot = slots[key]
+        legacy_sync = tool == "Agent" and event["tool_input"].get("mode") == "sync"
+        if failed or slot.get("synchronous", legacy_sync):
+            del slots[key]
         else:
-            slot = slots[key]
             slot["accepted"] = True
+            slot["call"] = slot.get("call") or call_id(event)
             if tool == "create_session":
-                slot["target_session"] = created_session(response, slot["name"])
-                slot["call"] = slot["call"] or call_id(event)
-        save(slots)
+                slot["target_session"] = created_session(response, slot.get("name", ""))
+        agent_caps.save_slots(slots)
 
 
-def has_started_before_stop(slot: dict, event: dict) -> bool:
-    """Keep later work when a delayed stop arrives for an older turn."""
-    started, stopped = slot.get("timestamp"), event.get("timestamp")
-    return type(started) is not type(stopped) or started is None or started <= stopped
+def event_path(event: dict) -> Path:
+    """Use the host transcript path when the callback supplies one."""
+    path = event.get("transcriptPath") or event.get("transcript_path")
+    return Path(path) if path else transcript_path(event["session_id"])
 
 
 def stop_subagent(event: dict) -> None:
-    """Release the counted turn on an accepted subagent stop."""
+    """Release a task only when the stop identifies its invocation."""
     agent = identifier(event["agent_id"])
-    task, legacy, _ = transcript_task(event, agent)
-    owner = event["session_id"]
-    invocations = {f"{owner}:{token}" for token in (call_id(event), task, legacy) if token}
-    with agent_caps.locked(agent_caps.SLOTS.with_suffix(".lock")):
+    call = call_id(event)
+    path = event_path(event)
+    with agent_caps.slot_lock():
         slots = agent_caps.load_slots()
-        matches = [
-            key for key, slot in slots.items()
-            if slot.get("owner") == owner and has_started_before_stop(slot, event)
-            and (key in invocations or (agent and slot.get("agent") == agent))
-        ]
-        if not matches and not invocations and event["agent_type"]:
-            matches = [
-                key for key, slot in slots.items()
-                if slot.get("owner") == owner and slot.get("task") == "Agent"
-                and slot.get("name") == event["agent_type"]
-                and (slot.get("parent") or "") == (event.get("parentAgentId") or "")
-                and has_started_before_stop(slot, event)
-            ]
+        matches = []
+        for key, slot in slots.items():
+            if slot.get("owner") != event["session_id"] or slot["task"] != "Agent":
+                continue
+            latest = agent_event(slot, read_slot_events(slot, path))
+            if (call and slot.get("call") == call) or (agent and latest.get("agentId") == agent):
+                matches.append(key)
         if len(matches) == 1:
-            finish_subagent(slots, matches[0], event)
-            save(slots)
+            del slots[matches[0]]
+            agent_caps.save_slots(slots)
 
 
 def stop_session(event: dict) -> None:
-    """Release a uniquely matched session turn when the target stops."""
-    with agent_caps.locked(agent_caps.SLOTS.with_suffix(".lock")):
+    """Release the kickoff for a session created by a counted tool call."""
+    target = session_id(event["session_id"])
+    with agent_caps.slot_lock():
         slots = agent_caps.load_slots()
-        target = session_id(event["session_id"])
-        matches = [
-            key for key, slot in slots.items()
-            if slot.get("accepted") and has_started_before_stop(slot, event)
-            and (slot.get("target_session") or created_session_from_transcript(slot)) == target
-        ]
-        if len(matches) == 1:
-            del slots[matches[0]]
-            save(slots)
+        for key, slot in slots.items():
+            if slot["kind"] != "copilot" or slot["task"] != "create_session":
+                continue
+            if launch_target(slot, slot_events(slot)) == target:
+                del slots[key]
+                agent_caps.save_slots(slots)
+                return

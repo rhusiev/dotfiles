@@ -8,17 +8,28 @@ import os
 import pwd
 import re
 import shlex
+import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from uuid import uuid4
+
+from plan_state import write_atomically
 
 USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 CAPS = USER_HOME / ".config/agent-caps.json"
 SLOTS = USER_HOME / ".local/state/pt-agent-slots.json"
+WORKERS = USER_HOME / ".local/share/ai-sessions/.workers"
+MAX_AGE_KEY = "reservation_max_age_s"
+DEFAULT_MAX_AGE_S = 3 * 60 * 60
+LOCK_TIMEOUT_S = 5
+LOCK_POLL_S = 0.05
+PS_TIMEOUT_S = 1
 SHELL_TOKEN = re.compile(
     r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|(?P<separator>[;&|()<>\n]+)""",
 )
-TIMEOUT_DURATION = re.compile(r"[0-9]+(?:\.[0-9]+)?[smhd]?")
+TIMEOUT_DURATION = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?")
 TIMEOUT_VALUE_OPTIONS = {"-k", "--kill-after", "-s", "--signal"}
 WRAPPERS = {"command", "exec", "env", "nohup", "time"}
 HEADLESS_ARGUMENTS = {
@@ -29,6 +40,7 @@ HEADLESS_ARGUMENTS = {
 PATCH_TARGET = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE,
 )
+NATIVE_TOOLS = {"codex": {"spawn_agent", "Agent"}, "claude": {"Agent", "Task"}}
 
 
 def load_caps() -> dict[str, int]:
@@ -36,28 +48,33 @@ def load_caps() -> dict[str, int]:
     try:
         caps = json.loads(CAPS.read_text())
         if not isinstance(caps, dict) or any(
-            type(value) is not int or value < 0 for value in caps.values()
+            type(value) is not int or value < (1 if key == MAX_AGE_KEY else 0)
+            for key, value in caps.items()
         ):
-            raise ValueError("expected an object with nonnegative integer caps")
+            raise ValueError(f"expected nonnegative integer caps and positive {MAX_AGE_KEY}")
     except (OSError, ValueError) as error:
         raise ValueError(f"{CAPS}: ask the user to configure agent caps ({error})") from error
     return caps
 
 
-def backend_cap(backend: str) -> int:
-    """Return one cap or refuse a backend without a configured limit."""
-    caps = load_caps()
-    if backend not in caps:
-        raise ValueError(f"{CAPS}: ask the user to configure the {backend} cap")
-    return caps[backend]
-
-
 @contextmanager
-def locked(path: Path) -> Iterator[None]:
-    """Serialize cooperating users of a stable lock file."""
+def slot_lock() -> Iterator[None]:
+    """Share one bounded lock across hooks, workers and ledger maintenance."""
+    path = SLOTS.with_suffix(".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        deadline = time.monotonic() + LOCK_TIMEOUT_S
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Agent admission lock timed out. Retry the launch.",
+                    ) from error
+                time.sleep(min(LOCK_POLL_S, remaining))
         yield
 
 
@@ -75,12 +92,118 @@ def load_slots() -> dict:
     return slots
 
 
-def slot_refusal(backend: str, slots: dict) -> str | None:
-    """Refuse a new slot when the configured backend is full."""
-    cap = backend_cap(backend)
+def save_slots(slots: dict) -> None:
+    """Atomically replace the ledger while its file lock is held."""
+    write_atomically(SLOTS, json.dumps(slots, indent=1).encode())
+
+
+def new_slot(backend: str, tool: str) -> dict:
+    """Record the time of admission for display and expiry."""
+    return {
+        "kind": backend, "task": tool, "t": time.strftime("%d %b %H:%M"),
+        "reserved_at": time.time(),
+    }
+
+
+def admission_slots(caps: dict[str, int]) -> dict:
+    """Expire reservations and give pre-upgrade entries a finite lifetime."""
+    slots = load_slots()
+    if not slots:
+        return slots
+    now = time.time()
+    legacy_time = min(now, SLOTS.stat().st_mtime)
+    max_age = caps.get(MAX_AGE_KEY, DEFAULT_MAX_AGE_S)
+    current = {}
+    changed = False
+    for key, slot in slots.items():
+        if type(slot.get("reserved_at")) not in (int, float) or not (
+            0 < slot["reserved_at"] <= now
+        ):
+            slot["reserved_at"] = legacy_time
+            changed = True
+        if now - slot["reserved_at"] < max_age:
+            current[key] = slot
+    if changed or len(current) != len(slots):
+        save_slots(current)
+    return current
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def turn_pid(worker: Path) -> int | None:
+    """Identify a live worker turn. An unreadable record refuses admission."""
+    try:
+        pid = int((worker / "turn.pid").read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    if pid <= 0 or not _pid_exists(pid):
+        return None
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+            timeout=PS_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return pid if _pid_exists(pid) else None
+    return None if result.stdout.strip().startswith("Z") or not _pid_exists(pid) else pid
+
+
+def worker_count(root: Path, backend: str) -> int:
+    """Count registered live turns for a backend."""
+    try:
+        workers = list(root.iterdir())
+    except FileNotFoundError:
+        return 0
+    busy = 0
+    for worker in workers:
+        try:
+            config = json.loads((worker / "config.json").read_text())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if config["backend"] == backend and turn_pid(worker):
+            busy += 1
+    return busy
+
+
+def slot_refusal(backend: str, caps: dict[str, int], slots: dict,
+                 *, workers: Path | None = None) -> str | None:
+    """Count native reservations and registered worker processes together."""
+    if backend not in caps:
+        return f"{CAPS}: ask the user to configure the {backend} cap"
+    cap = caps[backend]
     busy = sum(slot["kind"] == backend for slot in slots.values())
+    if workers is not None:
+        busy += worker_count(workers, backend)
     if busy >= cap:
         return f"{backend} {busy}/{cap} busy; wait for a turn to finish"
+    return None
+
+
+def reserve_native(backend: str, event: dict) -> str | None:
+    """Charge a native spawn until its time-bounded reservation expires."""
+    tool = event.get("tool_name", "").removeprefix("functions.")
+    if tool not in NATIVE_TOOLS.get(backend, ()):
+        return None
+    try:
+        with slot_lock():
+            caps = load_caps()
+            slots = admission_slots(caps)
+            refusal = slot_refusal(backend, caps, slots, workers=WORKERS)
+            if refusal:
+                return refusal
+            key = f"{backend}:{event.get('session_id', '')}:{uuid4().hex}"
+            slots[key] = new_slot(backend, tool)
+            save_slots(slots)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return f"Agent admission refused: {error}"
     return None
 
 
@@ -106,34 +229,53 @@ def after_timeout(words: list[str], index: int) -> int:
     return len(words)
 
 
-def headless_launch(words: list[str]) -> bool:
-    """Recognize a headless backend after common literal command wrappers."""
+def unwrapped(words: list[str]) -> list[str]:
+    """Skip common literal command wrappers and assignments."""
     index = 0
     while index < len(words):
         word = words[index]
-        backend = Path(word).name
-        index += 1
-        if backend in HEADLESS_ARGUMENTS:
-            return bool(HEADLESS_ARGUMENTS[backend].intersection(words[index:]))
-        if backend in {"timeout", "gtimeout"}:
-            index = after_timeout(words, index)
-        elif backend not in WRAPPERS and not re.match(r"[A-Za-z_]\w*=", word):
-            return False
-    return False
+        command = Path(word).name
+        if command in {"timeout", "gtimeout"}:
+            index = after_timeout(words, index + 1)
+        elif command in WRAPPERS or word == "--" or re.match(r"[A-Za-z_]\w*=", word):
+            index += 1
+        else:
+            break
+    return words[index:]
 
 
-def readonly_caps_command(command: str, words: list[str]) -> bool:
-    """Allow literal cap reads through cat and jq."""
-    return (
-        bool(words) and words[0] in {"cat", "jq"}
-        and not re.search(r"[`$]", command)
-    )
+def write_targets(command: str, args: list[str], cwd: Path) -> list[str]:
+    """Recognize file operands of literal shell writers."""
+    operands = [word for word in args if word and not word.startswith("-")]
+    if command in {"mv", "rm", "unlink", "chmod", "chown", "chgrp",
+                   "touch", "tee", "truncate", "sponge"}:
+        targets = operands
+    elif command in {"cp", "install", "ln"}:
+        targets = operands[-1:]
+    elif command in {"sed", "perl"} and any(
+        word.startswith("--in-place") or re.match(r"-[a-zA-Z]*i", word) for word in args
+    ):
+        targets = operands
+    elif command == "dd":
+        return [word[3:] for word in args if word.startswith("of=")]
+    else:
+        return []
+    if command in {"cp", "mv", "install", "ln"} and len(operands) >= 2:
+        destination = cwd / Path(expand_home(operands[-1]))
+        if destination.is_dir():
+            return targets + [str(destination / Path(source).name) for source in operands[:-1]]
+    return targets
+
+
+def expand_home(path: str) -> str:
+    """Resolve the common literal spellings of the current user's home."""
+    return re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", str(USER_HOME), path)
 
 
 def protected_path(path: str, cwd: Path) -> bool:
     """Recognize the cap file, including relative paths and existing aliases."""
-    candidate = cwd / Path(path).expanduser()
     try:
+        candidate = cwd / Path(expand_home(path)).expanduser()
         return candidate.resolve() == CAPS.resolve()
     except (OSError, RuntimeError, ValueError):
         return False
@@ -152,15 +294,18 @@ def tool_refusal(event: dict) -> str | None:
                 words = shlex.split(segment, comments=True)
             except ValueError:
                 words = []
-            if headless_launch(words):
-                return "Start headless agent turns through agent-worker."
-            if CAPS.name in segment or any(
-                protected_path(word, cwd) for word in words if word != "." and len(word) < 1024
-            ):
-                is_input = previous_separator == "<" and len(words) == 1
-                if ">" in previous_separator or (
-                    not is_input and not readonly_caps_command(segment, words)
-                ):
+            if words:
+                if ">" in previous_separator and protected_path(words[0], cwd):
+                    return f"Only the user may edit {CAPS}."
+                if previous_separator in {"<", ">", ">>", ">|"}:
+                    words = words[1:]
+                words = unwrapped(words)
+            if words:
+                command_name = Path(words[0]).name
+                if HEADLESS_ARGUMENTS.get(command_name, set()).intersection(words[1:]):
+                    return "Start headless agent turns through agent-worker."
+                targets = write_targets(command_name, words[1:], cwd)
+                if any(protected_path(path, cwd) for path in targets):
                     return f"Only the user may edit {CAPS}."
             previous_separator = separator
     if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "functions.apply_patch"}:

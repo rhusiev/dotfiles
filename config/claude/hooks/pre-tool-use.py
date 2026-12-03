@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from agent_caps import tool_refusal
+from agent_caps import reserve_native, tool_refusal
 from plan_state import (  # noqa: E402
     GATE_BATCH_WINDOW_S,
     GATE_MAX_AGE_S,
@@ -187,28 +187,23 @@ def denial_reason(gate: dict) -> str:
     return " ".join(lines)
 
 
-def main() -> None:
-    """Allow or deny one tool call, failing open on anything unexpected."""
-    event = json.load(sys.stdin)
+def pre_tool_refusal(event: dict) -> str | None:
+    """Apply the shared pre-tool gates before charging a native launch."""
     refusal = tool_refusal(event)
     if refusal:
-        deny(refusal)
-        return
+        return refusal
     if has_unchecked_push(event):
-        deny(unchecked_push_reason())
-        return
+        return unchecked_push_reason()
     if event.get("agent_id"):
-        return
+        return None
     if has_long_wait(event):
-        deny(long_wait_reason())
-        return
+        return long_wait_reason()
     if has_blocking_sleep(event):
-        deny(blocking_sleep_reason(event))
-        return
+        return blocking_sleep_reason(event)
     session_id = event.get("session_id", "")
     gate = load_gate(session_id)
     if gate is None or "plan" not in gate:
-        return
+        return None
 
     plan = Path(gate["plan"])
     size = plan_size(plan)
@@ -218,8 +213,8 @@ def main() -> None:
             gate["compaction_required"] = True
             save_gate(session_id, gate)
         if not allows_compaction_tool(event, plan):
-            deny(f"BLOCKED: {compaction_reason(plan, size, session_id)}")
-        return
+            return f"BLOCKED: {compaction_reason(plan, size, session_id)}"
+        return None
 
     if gate.pop("compaction_required", False):
         for key in ("pending", "coverage", "batch_started_at"):
@@ -230,11 +225,11 @@ def main() -> None:
     age_s = now - gate.get("armed_at", 0)
     if age_s > GATE_MAX_AGE_S:
         disarm_gate(session_id)
-        return
+        return None
 
     if is_plan_read(event, gate):
         record_read(event, gate)
-        return
+        return None
 
     same_batch = now - gate.get("batch_started_at", 0) < GATE_BATCH_WINDOW_S
     denials = int(gate.get("denials", 0)) + (0 if same_batch else 1)
@@ -246,17 +241,25 @@ def main() -> None:
             f"You still have not read {gate['plan']}",
             file=sys.stderr,
         )
-        return
+        return None
 
     gate["denials"] = denials
     if not same_batch:
         gate["batch_started_at"] = now
     write_atomically(gate_file(session_id), json.dumps(gate).encode())
-    deny(denial_reason(gate))
+    return denial_reason(gate)
+
+
+def main(backend: str = "") -> None:
+    """Allow or deny one tool call and charge native launches."""
+    event = json.load(sys.stdin)
+    refusal = pre_tool_refusal(event) or reserve_native(backend, event)
+    if refusal:
+        deny(refusal)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        main(sys.argv[1] if len(sys.argv) == 2 else "")
     except BaseException:  # noqa: BLE001 - a broken gate must never block work
         sys.exit(ALLOW)

@@ -67,7 +67,7 @@ class AgentWorkerTest(unittest.TestCase):
         self.module.ROOT = self.module.DEFAULT_ROOT = self.workers
         self.caps = self.base / "agent-caps.json"
         self.caps.write_text(json.dumps({"opencode": 1}))
-        patch = mock.patch("agent_caps.CAPS", self.caps)
+        patch = mock.patch.multiple("agent_caps", CAPS=self.caps, SLOTS=self.base / "slots.json")
         patch.start()
         self.addCleanup(patch.stop)
         self.module.POLL_S = 0.05
@@ -152,6 +152,36 @@ class AgentWorkerTest(unittest.TestCase):
             code, _, error = self.run_cli("run", "oc", "second")
             self.assertEqual(code, 0, error)
         self.assertEqual(self.wait()[0], 0)
+
+    def test_unreadable_pid_record_refuses_without_crashing(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        other = self.workers / "other"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
+        pid_file = other / "turn.pid"
+        read_text = Path.read_text
+
+        def guarded_read(path: Path, *args, **kwargs) -> str:
+            if path == pid_file:
+                raise PermissionError(f"unreadable PID record: {path}")
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", guarded_read):
+            code, _, error = self.run_cli("send", "oc", "first")
+        self.assertEqual(code, 1)
+        self.assertIn("unreadable PID record", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_worker_counts_native_reservations_in_its_backend(self) -> None:
+        import agent_caps
+
+        self.caps.write_text(json.dumps({"codex": 1}))
+        self.assertEqual(self.run_cli("init", "cx", "--backend", "codex",
+                                      "--cwd", str(self.cwd))[0], 0)
+        self.assertIsNone(agent_caps.reserve_native("codex", {"tool_name": "spawn_agent"}))
+        code, _, error = self.run_cli("send", "cx", "work")
+        self.assertEqual(code, 1)
+        self.assertIn("codex 1/1 busy", error)
 
     def test_alternate_home_cannot_move_policy_or_worker_admission(self) -> None:
         hook = Path(self.module.__file__).resolve().parents[1] / "hooks/agent_caps.py"

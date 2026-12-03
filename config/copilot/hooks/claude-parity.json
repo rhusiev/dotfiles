@@ -26,7 +26,7 @@
       {
         "type": "command",
         "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" preToolUse",
-        "timeoutSec": 15
+        "timeoutSec": 60
       }
     ],
     "postToolUse": [

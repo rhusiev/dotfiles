@@ -26,7 +26,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.config/claude/hooks/pre-tool-use.py\""
+            "command": "python3 \"$HOME/.config/claude/hooks/pre-tool-use.py\" codex",
+            "timeout": 60
           }
         ]
       },

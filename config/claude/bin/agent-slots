@@ -4,13 +4,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from agent_caps import SLOTS, load_caps, load_slots, locked
-from plan_state import write_atomically
+from agent_caps import MAX_AGE_KEY, load_caps, load_slots, save_slots, slot_lock
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,17 +25,19 @@ def main() -> None:
     """Read or update the ledger under the same lock used by the hook."""
     args = parse_args()
     try:
-        with locked(SLOTS.with_suffix(".lock")):
+        with slot_lock():
             slots = load_slots()
             if args.command in (None, "status"):
                 for backend, cap in load_caps().items():
+                    if backend == MAX_AGE_KEY:
+                        continue
                     held = {key: slot for key, slot in slots.items() if slot["kind"] == backend}
                     print(f"{backend}: {len(held)}/{cap}")
                     for key, slot in held.items():
                         print(f"  {key} {slot['task']} since {slot['t']}")
                 return
             slots.pop(args.agent_id, None)
-            write_atomically(SLOTS, json.dumps(slots, indent=1).encode())
+            save_slots(slots)
             print(f"{args.command}: {args.agent_id}")
     except (OSError, ValueError, KeyError) as error:
         sys.exit(f"Refused: {error}")
