@@ -78,7 +78,7 @@ Use one checkout for the shared policy, hooks and runtime adapters. Do not insta
 1. Install the files in `config/claude/reference/` under `~/.config/claude/reference/` before updating any entry point. All four runtimes read topics from that path. Install the rest of `config/claude` at `~/.config/claude`. Preserve the untracked `work.md`. Do not add the topic files to startup imports, runtime instruction globs or `~/.copilot/instructions/`.
 2. Link `~/.claude` to `~/.config/claude` when Claude uses its default directory.
 3. Install the Codex adapters at the active `CODEX_HOME`, normally `~/.codex`, and link its `AGENTS.md` to `~/.config/claude/CLAUDE.md`.
-4. Merge the hook registrations from `config/claude/settings.json` and `config/codex/hooks.json` with existing registrations.
+4. Merge the hook registrations from `config/claude/settings.json` and `config/codex/hooks.json` with existing registrations. Merge Claude's `permissions.deny` rules as well.
 5. Copy `config/copilot` to the corresponding paths under `~/.copilot`.
 6. Keep `~/.copilot/instructions/claude.instructions.md` as a symlink to `~/.config/claude/CLAUDE.md`.
 7. Link `work.instructions.md` and `ste.instructions.md` in that directory to the shared modules.

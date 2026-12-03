@@ -25,8 +25,8 @@
     "preToolUse": [
       {
         "type": "command",
-        "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" preToolUse",
-        "timeoutSec": 60
+        "bash": "python3 \"$HOME/.config/claude/hooks/agent-cap-hook.py\" copilot \"$HOME/.copilot/hooks/claude-parity.py\"",
+        "timeoutSec": 30
       }
     ],
     "postToolUse": [

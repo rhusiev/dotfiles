@@ -1,93 +1,98 @@
-"""Replay native launch hooks against a disposable cap file and ledger."""
+"""Replay cap hook registrations and failures with disposable input."""
 
 import contextlib
 import io
 import json
-import os
 import runpy
 import shlex
+import subprocess
 import sys
-import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import agent_caps
+import plan_state
 
-HOOK = Path(__file__).with_name("pre-tool-use.py")
+HOOK = Path(__file__).with_name("agent-cap-hook.py")
 CONFIG = HOOK.parents[2]
 
 
 class NativeAdmissionTest(unittest.TestCase):
-    """Exercise the runtime argument from each checked-in hook registration."""
+    """Exercise the command and failure policy registered by each runtime."""
 
-    def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
-        self.caps = root / "caps.json"
-        self.slots = root / "slots.json"
-        self.workers = root / "workers"
-        self.caps.write_text(json.dumps({
-            "codex": 1, "claude": 1, "reservation_max_age_s": 30,
-        }))
-        patch = mock.patch.multiple(
-            agent_caps, CAPS=self.caps, SLOTS=self.slots, WORKERS=self.workers,
-        )
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def pre_tool(self, backend: str, tool: str) -> str:
+    def registration(self, backend: str) -> dict:
         filename = "hooks.json" if backend == "codex" else "settings.json"
         config = CONFIG / backend / filename
         matchers = json.loads(config.read_text())["hooks"]["PreToolUse"]
         registrations = [hook for entry in matchers for hook in entry["hooks"]
-                         if "pre-tool-use.py" in hook.get("command", "")]
+                         if HOOK.name in hook.get("command", "")]
         self.assertEqual(len(registrations), 1)
-        registration = registrations[0]
-        self.assertGreater(registration["timeout"], agent_caps.LOCK_TIMEOUT_S)
+        return registrations[0]
+
+    def pre_tool(self, backend: str, tool: str, **fields: object) -> dict:
+        registration = self.registration(backend)
         argv = shlex.split(registration["command"])
         event = {"session_id": "fixture", "agent_id": "nested", "tool_name": tool,
-                 "hook_event_name": "PreToolUse", "tool_input": {}}
+                 "hook_event_name": "PreToolUse", "tool_input": {}, **fields}
+        result = subprocess.run(
+            [sys.executable, "-B", str(HOOK), argv[2]], input=json.dumps(event),
+            capture_output=True, text=True, timeout=registration["timeout"], check=True,
+        )
+        self.assertEqual(result.stderr, "")
+        return json.loads(result.stdout).get("hookSpecificOutput", {})
+
+    def test_native_launch_without_terminal_identity_is_refused(self) -> None:
+        for backend, tool in (("codex", "functions.spawn_agent"), ("claude", "Agent"),
+                              ("claude", "Task")):
+            with self.subTest(backend=backend, tool=tool):
+                decision = self.pre_tool(backend, tool)
+                self.assertEqual(decision["permissionDecision"], "deny")
+                self.assertIn("cannot confirm terminal state", decision["permissionDecisionReason"])
+        self.assertEqual(self.pre_tool("codex", "wait_agent"), {})
+
+    def test_native_denial_survives_plan_gate_io_error(self) -> None:
+        plan_hook = HOOK.with_name("pre-tool-use.py")
+        event = {"session_id": "fixture", "tool_name": "spawn_agent", "tool_input": {}}
         output = io.StringIO()
         with (
+            mock.patch.object(plan_state, "load_gate", side_effect=PermissionError),
             mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))),
-            mock.patch.object(sys, "argv", [str(HOOK), *argv[2:]]),
             contextlib.redirect_stdout(output),
+            self.assertRaises(SystemExit) as failure,
         ):
-            runpy.run_path(str(HOOK), run_name="__main__")
-        if not output.getvalue():
-            return ""
-        decision = json.loads(output.getvalue())["hookSpecificOutput"]
+            runpy.run_path(str(plan_hook), run_name="__main__")
+        self.assertEqual(failure.exception.code, 0)
+        self.assertEqual(output.getvalue(), "")
+        decision = self.pre_tool("codex", "spawn_agent", agent_id=None)
         self.assertEqual(decision["permissionDecision"], "deny")
-        return decision["permissionDecisionReason"]
 
-    def test_native_launches_share_caps_by_backend_until_expiry(self) -> None:
-        self.assertEqual(self.pre_tool("codex", "spawn_agent"), "")
-        self.assertIn("codex 1/1 busy", self.pre_tool("codex", "Agent"))
-        self.assertEqual(self.pre_tool("claude", "Task"), "")
-        self.assertIn("claude 1/1 busy", self.pre_tool("claude", "Agent"))
-        self.assertEqual(self.pre_tool("codex", "wait_agent"), "")
-        slots = json.loads(self.slots.read_text())
-        self.assertCountEqual([slot["kind"] for slot in slots.values()], ["codex", "claude"])
-        for slot in slots.values():
-            if slot["kind"] == "codex":
-                slot["reserved_at"] = time.time() - 31
-        self.slots.write_text(json.dumps(slots))
-        self.assertEqual(self.pre_tool("codex", "spawn_agent"), "")
-        self.assertIn("claude 1/1 busy", self.pre_tool("claude", "Agent"))
+    def test_claude_registration_blocks_on_hook_failure(self) -> None:
+        self.assertEqual(self.registration("claude").get("onFailure"), "block")
+        self.assertTrue(self.registration("codex")["command"].endswith("|| exit 2"))
 
-    def test_native_launch_counts_registered_headless_turn(self) -> None:
-        worker = self.workers / "headless"
-        worker.mkdir(parents=True)
-        (worker / "config.json").write_text(json.dumps({"backend": "codex"}))
-        (worker / "turn.pid").write_text(str(os.getpid()))
-        self.assertIn("codex 1/1 busy", self.pre_tool("codex", "spawn_agent"))
-        self.assertFalse(self.slots.exists())
+    def test_watchdog_denies_hung_check_before_host_timeout(self) -> None:
+        module = runpy.run_path(str(HOOK))
+        timeout = module["CHECK_TIMEOUT_S"]
+        self.assertLess(agent_caps.LOCK_TIMEOUT_S, timeout)
+        copilot = json.loads((CONFIG / "copilot/hooks/claude-parity.json").read_text())
+        registration = copilot["hooks"]["preToolUse"][0]
+        self.assertIn(HOOK.name, registration["bash"])
+        for backend, host_timeout in (
+            ("claude", self.registration("claude")["timeout"]),
+            ("codex", self.registration("codex")["timeout"]),
+            ("copilot", registration["timeoutSec"]),
+        ):
+            with self.subTest(backend=backend):
+                self.assertLess(timeout, host_timeout)
+                supervise = module["supervise"]
+                with mock.patch.dict(supervise.__globals__, CHECK_TIMEOUT_S=0.1):
+                    output = supervise(backend, ["-c", "import signal; signal.pause()"])
+                decision = output if backend == "copilot" else output["hookSpecificOutput"]
+                self.assertEqual(decision["permissionDecision"], "deny")
+                self.assertIn("timed out", decision["permissionDecisionReason"])
 
-    def test_native_lock_timeout_denies_launch(self) -> None:
-        with mock.patch.object(agent_caps, "LOCK_TIMEOUT_S", 0):
-            with agent_caps.slot_lock():
-                self.assertIn("lock timed out", self.pre_tool("claude", "Agent"))
-        self.assertFalse(self.slots.exists())
+    def test_malformed_check_output_is_a_denial(self) -> None:
+        module = runpy.run_path(str(HOOK))
+        decision = module["supervise"]("copilot", ["-c", "print('not JSON')"])
+        self.assertEqual(decision["permissionDecision"], "deny")

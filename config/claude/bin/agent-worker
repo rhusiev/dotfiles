@@ -43,9 +43,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from agent_caps import WORKERS, admission_slots, load_caps, slot_lock, slot_refusal, turn_pid
+from agent_caps import (
+    WORKERS, WORKER_BACKENDS, load_caps, load_slots, new_slot, save_slots, slot_lock,
+    slot_refusal, turn_pid,
+)
+from plan_state import write_atomically
 
 DEFAULT_ROOT = WORKERS
 ROOT = Path(os.environ.get("AGENT_WORKER_HOME", DEFAULT_ROOT))
@@ -199,6 +204,8 @@ def worker(name: str) -> tuple[Path, dict]:
     cfg = read_json(d / "config.json")
     if not cfg:
         sys.exit(f"no worker {name}: run init first")
+    if cfg.get("backend") not in WORKER_BACKENDS:
+        sys.exit(f"{name}: unknown worker backend")
     return d, cfg
 
 
@@ -216,13 +223,6 @@ def cmd_init(a: argparse.Namespace) -> int:
     return 0
 
 
-def check_capacity(backend: str) -> None:
-    caps = load_caps()
-    refusal = slot_refusal(backend, caps, admission_slots(caps), workers=DEFAULT_ROOT)
-    if refusal:
-        raise ValueError(refusal)
-
-
 def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen]:
     d, cfg = worker(a.name)
     if turn_pid(d):
@@ -232,16 +232,23 @@ def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen
         sys.exit(f"{a.name}: turn {unread} ended unread; run `last {a.name}` first or pass --force")
     check_model(cfg)
     text = Path(a.text[1:]).read_text() if a.text.startswith("@") else a.text
-    check_capacity(cfg["backend"])
+    backend = cfg["backend"]
+    slots = load_slots()
+    if refusal := slot_refusal(backend, load_caps(), slots, workers=DEFAULT_ROOT):
+        raise ValueError(refusal)
     n = turn_number(d) + 1
     prompt = d / f"prompt-{n}.txt"
     prompt.write_text(text)
     with open(prompt, "rb") as stdin, open(d / f"out-{n}.jsonl", "wb") as out, \
             open(d / f"err-{n}.log", "wb") as err:
-        proc = subprocess.Popen(turn_command(cfg, d, n, text), cwd=cfg["cwd"], stdin=stdin,
+        command = turn_command(cfg, d, n, text)
+        key = f"worker:{a.name}:{uuid4().hex}"
+        slots[key] = new_slot(backend, f"agent-worker {a.name}")
+        save_slots(slots)
+        proc = subprocess.Popen(command, cwd=cfg["cwd"], stdin=stdin,
                                 stdout=out, stderr=err, start_new_session=True)
     try:
-        (d / "turn.pid").write_text(str(proc.pid))
+        write_atomically(d / "turn.pid", str(proc.pid).encode())
     except OSError:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -249,6 +256,8 @@ def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen
             pass
         proc.wait()
         raise
+    del slots[key]
+    save_slots(slots)
     return d, cfg, n, proc
 
 
@@ -353,7 +362,7 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init")
     i.add_argument("name")
-    i.add_argument("--backend", choices=("claude", "codex", "opencode"), required=True)
+    i.add_argument("--backend", choices=sorted(WORKER_BACKENDS), required=True)
     i.add_argument("--cwd", required=True)
     i.add_argument("--model", default="")
     i.add_argument("--effort", default="high")

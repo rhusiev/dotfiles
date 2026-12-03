@@ -1502,7 +1502,9 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                         "2" if index is None else "1"
                     )
                     code = (
-                        "import agent_lock_test, pathlib; "
+                        "import pathlib, sys; "
+                        f"sys.path.insert(0, {str(self.LOCK_PATH.parent)!r}); "
+                        "import agent_lock_test; "
                         "lock = agent_lock_test.load_lock_module(); "
                         f"run = lock.RunRecord(**{lock.asdict(run)!r}); "
                         f"pathlib.Path({str(second_marker)!r}).write_text("

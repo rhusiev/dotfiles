@@ -20,7 +20,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from agent_caps import reserve_native, tool_refusal
 from plan_state import (  # noqa: E402
     GATE_BATCH_WINDOW_S,
     GATE_MAX_AGE_S,
@@ -188,10 +187,7 @@ def denial_reason(gate: dict) -> str:
 
 
 def pre_tool_refusal(event: dict) -> str | None:
-    """Apply the shared pre-tool gates before charging a native launch."""
-    refusal = tool_refusal(event)
-    if refusal:
-        return refusal
+    """Apply the shared plan, wait and push gates."""
     if has_unchecked_push(event):
         return unchecked_push_reason()
     if event.get("agent_id"):
@@ -250,16 +246,16 @@ def pre_tool_refusal(event: dict) -> str | None:
     return denial_reason(gate)
 
 
-def main(backend: str = "") -> None:
-    """Allow or deny one tool call and charge native launches."""
+def main() -> None:
+    """Allow or deny one tool call based on the shared gates."""
     event = json.load(sys.stdin)
-    refusal = pre_tool_refusal(event) or reserve_native(backend, event)
+    refusal = pre_tool_refusal(event)
     if refusal:
         deny(refusal)
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1] if len(sys.argv) == 2 else "")
+        main()
     except BaseException:  # noqa: BLE001 - a broken gate must never block work
         sys.exit(ALLOW)

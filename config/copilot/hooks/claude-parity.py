@@ -341,12 +341,14 @@ def main() -> None:
         elif action == "preCompact":
             output = pre_compact(event)
         elif action == "preToolUse":
+            if not event["tool_name"]:
+                raise ValueError("Missing Copilot tool name")
             output = pre_tool(event)
             if output.get("permissionDecision") != "deny":
                 try:
                     refusal = agent_admission.reserve(event)
-                except (OSError, ValueError, TypeError) as error:
-                    refusal = str(error)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    refusal = f"Agent admission refused: {error}"
                 if refusal:
                     output.update(permissionDecision="deny", permissionDecisionReason=refusal)
         elif action == "postToolUse":
@@ -357,20 +359,15 @@ def main() -> None:
             output = {}
         elif action == "agentStop":
             output = agent_stop(event)
-            if not event["agent_id"] and output.get("decision") != "block":
-                agent_admission.stop_session(event)
         elif action == "subagentStop":
             output = reader_stop(event)
-            if output.get("decision") != "block":
-                agent_admission.stop_subagent(event)
         else:
             raise ValueError(f"Unsupported hook event: {action}")
     except Exception as error:
-        message = f"COPILOT PLAN HOOK FAILED ({action}): {type(error).__name__}: {error}"
+        hook = "ADMISSION" if action == "preToolUse" else "PLAN"
+        message = f"COPILOT {hook} HOOK FAILED ({action}): {type(error).__name__}: {error}"
         print(message, file=sys.stderr)
-        if action == "preToolUse" and event.get("tool_name") in {
-            "Agent", "write_agent", "send_session_message", "create_session",
-        }:
+        if action == "preToolUse":
             output = {"permissionDecision": "deny", "permissionDecisionReason": message}
         elif action in {"sessionStart", "postToolUse", "postToolUseFailure"}:
             output = {"additionalContext": message}

@@ -8,7 +8,18 @@
     "sessionUrl": false
   },
   "permissions": {
-    "defaultMode": "auto"
+    "defaultMode": "auto",
+    "deny": [
+      "Agent",
+      "Task",
+      "SendMessage",
+      "TeamCreate",
+      "Edit(~/.config/agent-caps.json)",
+      "Edit(~/.local/state/pt-agent-slots.json)",
+      "Edit(~/.local/state/pt-agent-slots.lock)",
+      "Edit(~/.local/share/ai-sessions/.workers/**)",
+      "Edit(~/.copilot/session-state/**)"
+    ]
   },
   "model": "opus[1m]",
   "hooks": {
@@ -38,8 +49,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.config/claude/hooks/pre-tool-use.py\" claude",
-            "timeout": 60
+            "command": "python3 \"$HOME/.config/claude/hooks/agent-cap-hook.py\" claude",
+            "timeout": 30,
+            "onFailure": "block"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.config/claude/hooks/pre-tool-use.py\""
           }
         ]
       },

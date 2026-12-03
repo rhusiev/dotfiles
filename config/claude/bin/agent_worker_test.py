@@ -135,7 +135,7 @@ class AgentWorkerTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("opencode 1/1 busy", error)
         self.assertEqual(self.calls(), [])
-        pid.write_text("0")
+        pid.write_text("99999999")
         self.assertEqual(self.run_cli("run", "oc", "hello")[0], 0)
 
     def test_denied_ps_counts_live_turn_without_blocking_below_cap(self) -> None:
@@ -172,16 +172,42 @@ class AgentWorkerTest(unittest.TestCase):
         self.assertIn("unreadable PID record", error)
         self.assertEqual(self.calls(), [])
 
-    def test_worker_counts_native_reservations_in_its_backend(self) -> None:
+    def test_worker_counts_legacy_native_reservations_without_expiry(self) -> None:
         import agent_caps
 
         self.caps.write_text(json.dumps({"codex": 1}))
         self.assertEqual(self.run_cli("init", "cx", "--backend", "codex",
                                       "--cwd", str(self.cwd))[0], 0)
-        self.assertIsNone(agent_caps.reserve_native("codex", {"tool_name": "spawn_agent"}))
+        agent_caps.save_slots({
+            "legacy": {**agent_caps.new_slot("codex", "spawn_agent"), "reserved_at": 1},
+        })
         code, _, error = self.run_cli("send", "cx", "work")
         self.assertEqual(code, 1)
         self.assertIn("codex 1/1 busy", error)
+
+    def test_launch_interruption_before_pid_registration_holds_capacity(self) -> None:
+        import agent_caps
+
+        self.assertEqual(self.init()[0], 0)
+        with (
+            mock.patch.object(self.module.subprocess, "Popen", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.run_cli("send", "oc", "first")
+        self.assertEqual([slot["kind"] for slot in agent_caps.load_slots().values()],
+                         ["opencode"])
+        code, _, error = self.run_cli("send", "oc", "second")
+        self.assertEqual(code, 1)
+        self.assertIn("opencode 1/1 busy", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_empty_ledger_denies_admission(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        (self.base / "slots.json").touch()
+        code, _, error = self.run_cli("send", "oc", "first")
+        self.assertEqual(code, 1)
+        self.assertIn("Refused:", error)
+        self.assertEqual(self.calls(), [])
 
     def test_alternate_home_cannot_move_policy_or_worker_admission(self) -> None:
         hook = Path(self.module.__file__).resolve().parents[1] / "hooks/agent_caps.py"

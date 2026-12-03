@@ -25,18 +25,19 @@ class EscalationHookTest(unittest.TestCase):
     def test_native_patch_cannot_edit_the_cap_file(self) -> None:
         from agent_caps import CAPS
 
-        hook = Path(__file__).resolve().parents[2] / "claude/hooks/pre-tool-use.py"
+        hook = Path(__file__).resolve().parents[2] / "claude/hooks/agent-cap-hook.py"
         for operation in ("Add File", "Update File", "Delete File", "Move to"):
             with self.subTest(operation=operation):
                 patch = f"*** Begin Patch\n*** {operation}: {CAPS}\n*** End Patch\n"
                 event = {"tool_name": "apply_patch", "tool_input": {"command": patch},
                          "hook_event_name": "PreToolUse", "agent_id": "nested"}
                 stdout = io.StringIO()
+                module = runpy.run_path(str(hook))
                 with (
                     mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))),
                     contextlib.redirect_stdout(stdout),
                 ):
-                    runpy.run_path(str(hook), run_name="__main__")
+                    module["main"](["codex", "--check"])
                 result = json.loads(stdout.getvalue())["hookSpecificOutput"]
                 self.assertEqual(result["permissionDecision"], "deny")
                 self.assertIn("Only the user may edit", result["permissionDecisionReason"])

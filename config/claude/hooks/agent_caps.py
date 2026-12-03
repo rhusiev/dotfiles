@@ -13,7 +13,6 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
-from uuid import uuid4
 
 from plan_state import write_atomically
 
@@ -21,8 +20,8 @@ USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 CAPS = USER_HOME / ".config/agent-caps.json"
 SLOTS = USER_HOME / ".local/state/pt-agent-slots.json"
 WORKERS = USER_HOME / ".local/share/ai-sessions/.workers"
-MAX_AGE_KEY = "reservation_max_age_s"
-DEFAULT_MAX_AGE_S = 3 * 60 * 60
+WORKER_BACKENDS = {"claude", "codex", "opencode"}
+BACKENDS = WORKER_BACKENDS | {"copilot"}
 LOCK_TIMEOUT_S = 5
 LOCK_POLL_S = 0.05
 PS_TIMEOUT_S = 1
@@ -32,15 +31,15 @@ SHELL_TOKEN = re.compile(
 TIMEOUT_DURATION = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?")
 TIMEOUT_VALUE_OPTIONS = {"-k", "--kill-after", "-s", "--signal"}
 WRAPPERS = {"command", "exec", "env", "nohup", "time"}
-HEADLESS_ARGUMENTS = {
-    "codex": {"exec", "e"},
-    "claude": {"-p", "--print"},
-    "opencode": {"run"},
-}
 PATCH_TARGET = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE,
 )
-NATIVE_TOOLS = {"codex": {"spawn_agent", "Agent"}, "claude": {"Agent", "Task"}}
+NATIVE_TOOLS = {
+    "codex": {"Agent", "spawn_agent", "resume_agent", "send_input", "steer_agent"},
+    "claude": {"Agent", "Task", "SendMessage", "TeamCreate"},
+}
+CALLBACK_SCRIPTS = {"claude-parity.py", "agent-cap-hook.py"}
+SCRIPT_RUNNERS = {"python", "python3", "uv", "bash", "sh", "zsh"}
 
 
 def load_caps() -> dict[str, int]:
@@ -48,13 +47,13 @@ def load_caps() -> dict[str, int]:
     try:
         caps = json.loads(CAPS.read_text())
         if not isinstance(caps, dict) or any(
-            type(value) is not int or value < (1 if key == MAX_AGE_KEY else 0)
-            for key, value in caps.items()
+            type(value) is not int or value < 0
+            for key, value in caps.items() if key in BACKENDS
         ):
-            raise ValueError(f"expected nonnegative integer caps and positive {MAX_AGE_KEY}")
+            raise ValueError("expected nonnegative integer caps")
     except (OSError, ValueError) as error:
         raise ValueError(f"{CAPS}: ask the user to configure agent caps ({error})") from error
-    return caps
+    return {key: value for key, value in caps.items() if key in BACKENDS}
 
 
 @contextmanager
@@ -81,11 +80,11 @@ def slot_lock() -> Iterator[None]:
 def load_slots() -> dict:
     """Read the ledger while its file lock is held."""
     try:
-        slots = json.loads(SLOTS.read_text() or "{}")
+        slots = json.loads(SLOTS.read_text())
     except FileNotFoundError:
         return {}
     if not isinstance(slots, dict) or any(
-        not isinstance(slot, dict) or not isinstance(slot.get("kind"), str)
+        not isinstance(slot, dict) or slot.get("kind") not in BACKENDS
         for slot in slots.values()
     ):
         raise ValueError(f"{SLOTS}: invalid agent slot ledger")
@@ -98,34 +97,11 @@ def save_slots(slots: dict) -> None:
 
 
 def new_slot(backend: str, tool: str) -> dict:
-    """Record the time of admission for display and expiry."""
+    """Record the time of admission for display."""
     return {
         "kind": backend, "task": tool, "t": time.strftime("%d %b %H:%M"),
         "reserved_at": time.time(),
     }
-
-
-def admission_slots(caps: dict[str, int]) -> dict:
-    """Expire reservations and give pre-upgrade entries a finite lifetime."""
-    slots = load_slots()
-    if not slots:
-        return slots
-    now = time.time()
-    legacy_time = min(now, SLOTS.stat().st_mtime)
-    max_age = caps.get(MAX_AGE_KEY, DEFAULT_MAX_AGE_S)
-    current = {}
-    changed = False
-    for key, slot in slots.items():
-        if type(slot.get("reserved_at")) not in (int, float) or not (
-            0 < slot["reserved_at"] <= now
-        ):
-            slot["reserved_at"] = legacy_time
-            changed = True
-        if now - slot["reserved_at"] < max_age:
-            current[key] = slot
-    if changed or len(current) != len(slots):
-        save_slots(current)
-    return current
 
 
 def _pid_exists(pid: int) -> bool:
@@ -142,9 +118,11 @@ def turn_pid(worker: Path) -> int | None:
     """Identify a live worker turn. An unreadable record refuses admission."""
     try:
         pid = int((worker / "turn.pid").read_text())
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    if pid <= 0 or not _pid_exists(pid):
+    if pid <= 0:
+        raise ValueError(f"{worker / 'turn.pid'}: expected a positive PID")
+    if not _pid_exists(pid):
         return None
     try:
         result = subprocess.run(
@@ -167,7 +145,11 @@ def worker_count(root: Path, backend: str) -> int:
         try:
             config = json.loads((worker / "config.json").read_text())
         except (FileNotFoundError, NotADirectoryError):
+            if turn_pid(worker):
+                raise ValueError(f"{worker}: live PID without a backend")
             continue
+        if config["backend"] not in WORKER_BACKENDS:
+            raise ValueError(f"{worker}: unknown worker backend")
         if config["backend"] == backend and turn_pid(worker):
             busy += 1
     return busy
@@ -187,23 +169,11 @@ def slot_refusal(backend: str, caps: dict[str, int], slots: dict,
     return None
 
 
-def reserve_native(backend: str, event: dict) -> str | None:
-    """Charge a native spawn until its time-bounded reservation expires."""
+def native_refusal(backend: str, event: dict) -> str | None:
+    """Refuse native tools without verified terminal evidence."""
     tool = event.get("tool_name", "").removeprefix("functions.")
-    if tool not in NATIVE_TOOLS.get(backend, ()):
-        return None
-    try:
-        with slot_lock():
-            caps = load_caps()
-            slots = admission_slots(caps)
-            refusal = slot_refusal(backend, caps, slots, workers=WORKERS)
-            if refusal:
-                return refusal
-            key = f"{backend}:{event.get('session_id', '')}:{uuid4().hex}"
-            slots[key] = new_slot(backend, tool)
-            save_slots(slots)
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        return f"Agent admission refused: {error}"
+    if tool in NATIVE_TOOLS.get(backend, ()):
+        return f"{backend} {tool} cannot confirm terminal state. Use agent-worker."
     return None
 
 
@@ -247,10 +217,10 @@ def unwrapped(words: list[str]) -> list[str]:
 def write_targets(command: str, args: list[str], cwd: Path) -> list[str]:
     """Recognize file operands of literal shell writers."""
     operands = [word for word in args if word and not word.startswith("-")]
-    if command in {"mv", "rm", "unlink", "chmod", "chown", "chgrp",
-                   "touch", "tee", "truncate", "sponge"}:
+    if command in {"mv", "ln", "rm", "rmdir", "unlink", "chmod", "chown", "chgrp",
+                   "chflags", "touch", "tee", "truncate", "sponge", "mkdir"}:
         targets = operands
-    elif command in {"cp", "install", "ln"}:
+    elif command in {"cp", "install"}:
         targets = operands[-1:]
     elif command in {"sed", "perl"} and any(
         word.startswith("--in-place") or re.match(r"-[a-zA-Z]*i", word) for word in args
@@ -263,7 +233,10 @@ def write_targets(command: str, args: list[str], cwd: Path) -> list[str]:
     if command in {"cp", "mv", "install", "ln"} and len(operands) >= 2:
         destination = cwd / Path(expand_home(operands[-1]))
         if destination.is_dir():
-            return targets + [str(destination / Path(source).name) for source in operands[:-1]]
+            sources = operands[:-1]
+            return (sources if command in {"mv", "ln"} else []) + [
+                str(destination / Path(source).name) for source in sources
+            ]
     return targets
 
 
@@ -273,16 +246,38 @@ def expand_home(path: str) -> str:
 
 
 def protected_path(path: str, cwd: Path) -> bool:
-    """Recognize the cap file, including relative paths and existing aliases."""
-    try:
-        candidate = cwd / Path(expand_home(path)).expanduser()
-        return candidate.resolve() == CAPS.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return False
+    """Recognize admission inputs, their ancestors and existing aliases."""
+    candidate = cwd / Path(expand_home(path)).expanduser()
+    candidates = {Path(os.path.abspath(candidate)), candidate.resolve()}
+    trees = (
+        WORKERS, USER_HOME / ".copilot/session-state",
+        USER_HOME / ".config/claude/hooks", USER_HOME / ".config/claude/bin",
+        USER_HOME / ".copilot/hooks",
+    )
+    files = (
+        CAPS, SLOTS, SLOTS.with_suffix(".lock"),
+        USER_HOME / ".config/claude/settings.json",
+        USER_HOME / ".claude/settings.json",
+        USER_HOME / ".config/codex/hooks.json", USER_HOME / ".codex/hooks.json",
+        USER_HOME / ".config/codex/config.toml", USER_HOME / ".codex/config.toml",
+    )
+    for path in (*files, *trees):
+        for target in {path, path.resolve()}:
+            if any(candidate == target or candidate in target.parents
+                   or (path in trees and target in candidate.parents)
+                   for candidate in candidates):
+                return True
+    for path in files:
+        try:
+            if candidate.samefile(path):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return False
 
 
 def tool_refusal(event: dict) -> str | None:
-    """Refuse direct cap writes and raw worker launches in observed tools."""
+    """Refuse direct admission writes and raw launches in observed tools."""
     name = event.get("tool_name")
     args = event.get("tool_input") or {}
     cwd = Path(args.get("workdir") or event.get("cwd") or ".")
@@ -296,22 +291,29 @@ def tool_refusal(event: dict) -> str | None:
                 words = []
             if words:
                 if ">" in previous_separator and protected_path(words[0], cwd):
-                    return f"Only the user may edit {CAPS}."
+                    return "Only the user may edit agent admission files."
                 if previous_separator in {"<", ">", ">>", ">|"}:
                     words = words[1:]
                 words = unwrapped(words)
             if words:
                 command_name = Path(words[0]).name
-                if HEADLESS_ARGUMENTS.get(command_name, set()).intersection(words[1:]):
-                    return "Start headless agent turns through agent-worker."
+                if command_name in BACKENDS and words[1:] not in (["--help"], ["--version"]):
+                    return "Start agent turns through agent-worker."
+                if command_name in CALLBACK_SCRIPTS or (
+                    command_name in SCRIPT_RUNNERS and
+                    any(Path(word).name in CALLBACK_SCRIPTS for word in words[1:])
+                ):
+                    return "Only the host may invoke agent admission hooks."
                 targets = write_targets(command_name, words[1:], cwd)
                 if any(protected_path(path, cwd) for path in targets):
-                    return f"Only the user may edit {CAPS}."
+                    return "Only the user may edit agent admission files."
+                if command_name == "agent-slots" and words[1:] not in ([], ["status"]):
+                    return "Agent tools may only read agent slot status."
             previous_separator = separator
     if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "functions.apply_patch"}:
         patch = args.get("input") or args.get("patch") or args.get("patch_text") or args.get("command") or ""
         paths = PATCH_TARGET.findall(patch)
         paths.extend(args[key] for key in ("file_path", "path", "notebook_path") if args.get(key))
         if any(protected_path(path, cwd) for path in paths):
-            return f"Only the user may edit {CAPS}."
+            return "Only the user may edit agent admission files."
     return None
