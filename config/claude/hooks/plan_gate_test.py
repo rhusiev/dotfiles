@@ -145,6 +145,17 @@ class PlanGateTest(unittest.TestCase):
         self.read(1, 10)
         self.assertFalse(self.armed())
 
+    def test_oversized_write_cannot_drop_a_live_decision(self) -> None:
+        decision = "## Decisions\n<!-- decision-records:v1 -->\n- D-review | user: msg-1 | Reviewed only\n"
+        self.plan.write_text(decision + "## History\n" + "x" * plan_gate.PLAN_MAX_BYTES)
+        write = {"file_path": str(self.plan), "content": PLAN_TEXT}
+        self.assertIn("deny", self.pre(write, "Write"))
+        with mock.patch.object(plan_gate, "plan_for", return_value=self.plan):
+            with self.assertRaisesRegex(SystemExit, "D-review"):
+                plan_gate.replace_plan(SESSION, PLAN_TEXT)
+            plan_gate.replace_plan(SESSION, decision)
+        self.assertEqual(self.plan.read_text(), decision)
+
 
 if __name__ == "__main__":
     unittest.main()

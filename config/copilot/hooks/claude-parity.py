@@ -104,6 +104,7 @@ def normalize(event: dict) -> dict:
         "tool_input": args,
         "_copilot_native_view": name == "view",
         "_copilot_native_bash": name == "bash",
+        "_copilot_native_patch": name == "apply_patch",
         "cwd": event.get("cwd", event.get("workingDirectory", "")),
         "agent_id": event.get("agentId", event.get("agent_id")),
         "agent_type": event.get("agentName") or event.get("agentType")

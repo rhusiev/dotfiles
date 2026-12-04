@@ -22,6 +22,7 @@ SHARED_HOOKS = Path(os.environ.get(
 SESSION = "00000000-0000-4000-8000-000000000001"
 KEY = f"copilot-{SESSION}"
 CHILD = "00000000-0000-4000-8000-000000000002"
+RUNTIME = "00000000-0000-4000-8000-000000000003"
 # Override the password database in fixture processes, not the production hook.
 FIXTURE_RUNNER = """
 import os, pwd, runpy, sys
@@ -134,6 +135,51 @@ class ClaudeParityTest(unittest.TestCase):
             "copilot": cap, **settings,
         }))
 
+    def test_main_agent_may_edit_installed_hooks_after_code_style_read(self) -> None:
+        target = self.home / ".copilot/hooks/agent_admission.py"
+        target.parent.mkdir()
+        target.write_text("before\n")
+        update = f"*** Update File: {target}\n@@\n-before\n+after\n"
+
+        def patch_result(body: str, **fields: str) -> dict:
+            return self.hook(
+                "preToolUse", toolName="apply_patch",
+                toolArgs=f"*** Begin Patch\n{body}*** End Patch\n", **fields,
+            )
+
+        self.assertIn("TASK INSTRUCTIONS UNREAD", patch_result(update)["permissionDecisionReason"])
+        self.read_code_style()
+        self.assertEqual(patch_result(update), {})
+        self.assertEqual(target.read_text(), "before\n")
+        for path in (
+            target.with_name("claude-parity.py"),
+            self.home / ".config/claude/hooks/fixture-hook.py",
+        ):
+            with self.subTest(path=path):
+                body = f"*** Update File: {path}\n@@\n-before\n+after\n"
+                self.assertEqual(patch_result(body), {})
+        self.assertEqual(
+            patch_result(update + f"*** Delete File: {self.ledger}\n")[
+                "permissionDecision"
+            ],
+            "deny",
+        )
+        self.assertEqual(patch_result(update, agentId="child"), {})
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="edit",
+            toolArgs={"path": str(self.home / ".config/claude/bin/agent-worker")},
+        )["permissionDecision"], "deny")
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="bash",
+            toolArgs={
+                "command": f"cp change.py '{self.home / '.config/claude/bin/agent-worker'}'",
+            },
+        )["permissionDecision"], "deny")
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="bash",
+            toolArgs={"command": f"cp change.py '{target}'"},
+        ), {})
+
     @property
     def ledger(self) -> Path:
         return self.home / ".local/state/pt-agent-slots.json"
@@ -149,6 +195,258 @@ class ClaudeParityTest(unittest.TestCase):
     def pre_work(self, tool: str, call: str, **args: object) -> dict:
         return self.hook("preToolUse", toolName=f"functions.{tool}", toolCallId=call,
                          toolArgs=json.dumps(args), agentId="parent")
+
+    def desktop_send(self, call: str) -> Path:
+        """Record a Desktop send whose receipt names a distinct runtime ID."""
+        args = {"session_id": CHILD, "message": "Do the work"}
+        path = self.transcript({"type": "tool.execution_start", "data": {
+            "toolName": "send_session_message", "toolCallId": call, "arguments": args,
+        }})
+        self.assertEqual(self.pre_work("send_session_message", call, **args), {})
+        self.transcript({"type": "tool.execution_complete", "data": {
+            "toolCallId": call, "success": True, "result": {"content": (
+                "Message accepted for priority delivery to session Child.\n"
+                f"Session ID: {RUNTIME}."
+            )},
+        }})
+        return path
+
+    def desktop_create(self, call: str) -> None:
+        args = {"kickoff": {"prompt": "Do the work"}}
+        self.transcript({"type": "tool.execution_start", "data": {
+            "toolName": "create_session", "toolCallId": call, "arguments": args,
+        }})
+        self.assertEqual(self.pre_work("create_session", call, **args), {})
+        self.transcript({"type": "tool.execution_complete", "data": {
+            "toolCallId": call, "success": True, "result": {"content": (
+                f'Created session "Child" (id: {RUNTIME}) in project "Folder". '
+                "Its kickoff is pending; the session is available now. "
+                f"Link to it with ghapp://sessions/{RUNTIME}."
+            )},
+        }})
+
+    def desktop_turn(
+        self, call: str, *, owner: str = SESSION, completion: bool = True, kickoff: bool = False,
+        resume_source: str | None = None,
+    ) -> Path:
+        """Link the delivery envelope and the child's task-complete event."""
+        def event(kind: str, data: dict, **fields: str) -> dict:
+            return {"type": kind, "timestamp": "2026-12-04T09:50:00.001Z",
+                    "data": data, **fields}
+
+        resume = [event("user.message", {
+            "source": resume_source, "messageId": "resume-input", "interactionId": "resume",
+        })] if resume_source else []
+        latest = "resume" if resume_source else "interaction"
+        return self.transcript(
+            event("session.start", {"sessionId": RUNTIME}),
+            event("user.message", {
+                "source": f"agent-{owner}", "messageId": "input",
+                "interactionId": "interaction", "content": "Do the work",
+                "hasSubmittedTask": True,
+                "transformedContent": "Do the work" if kickoff else (
+                    "<cross_session_message>\n"
+                    f"from_session_id: {owner}\nsource_tool_call_id: {call}\n"
+                    "</cross_session_message>\n\nDo the work"
+                ),
+            }),
+            *resume,
+            event("assistant.message", {
+                "originatingMessageId": "input", "interactionId": latest,
+                "toolRequests": [{"name": "task_complete", "toolCallId": "finish"}],
+            }),
+            event("tool.execution_complete", {
+                "toolCallId": "finish", "interactionId": latest, "success": True,
+            }, id="completed"),
+            event("session.task_complete" if completion else "assistant.turn_end",
+                  {"success": True}, parentId="completed"),
+            session=RUNTIME,
+        )
+
+    def desktop_status(
+        self, call: str, stamp: str, state: str, listed: bool = True,
+    ) -> None:
+        row = {
+            "id": RUNTIME if listed else CHILD, "activity": {"status": state},
+            "coordinating_creator_session_id": SESSION, "is_running": False,
+            "awaiting_user_input": False, "awaiting_plan_approval": False,
+        }
+        self.transcript(
+            {"type": "tool.execution_start", "timestamp": stamp, "data": {
+                "toolName": "get_sessions_status", "toolCallId": call,
+            }},
+            {"type": "tool.execution_complete", "data": {
+                "toolCallId": call, "success": True,
+                "result": {"content": json.dumps({"sessions": [row]})},
+            }},
+        )
+
+    def test_desktop_reclaims_only_after_task_complete_and_idle(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        self.desktop_status("queued", "2026-12-04T09:49:00.000Z", "idle")
+        denied = self.pre_work("task", "still-queued")
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn("missing or invalid child transcript", str(denied))
+        self.assertNotIn("Do the work", str(denied))
+        path = self.desktop_turn("send", completion=False)
+        self.desktop_status("intermediate", "2026-12-04T09:51:00.000Z", "idle")
+        self.assertEqual(self.pre_work("task", "still-working")["permissionDecision"], "deny")
+        path.unlink()
+        self.desktop_turn("send")
+        self.desktop_status("stale", "2026-12-04T09:49:00.000Z", "idle")
+        self.assertEqual(self.pre_work("task", "stale-status")["permissionDecision"], "deny")
+        self.desktop_status("busy", "2026-12-04T09:51:00.000Z", "busy")
+        self.assertEqual(self.pre_work("task", "still-busy")["permissionDecision"], "deny")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            calls = list(executor.map(lambda call: self.pre_work("task", call), ("one", "two")))
+        self.assertEqual(sum(call == {} for call in calls), 1)
+        self.assertNotIn(f"{KEY}:send", json.loads(self.ledger.read_text()))
+
+    def test_desktop_counts_consumed_handoff_and_kickoff_as_one_runtime(self) -> None:
+        self.set_cap(2)
+        self.desktop_create("kickoff")
+        self.desktop_send("handoff")
+        self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
+        delivery = self.desktop_turn("different", completion=False)
+        self.assertEqual(self.pre_work("task", "unmatched")["permissionDecision"], "deny")
+        delivery.unlink()
+        delivery = self.desktop_turn("handoff", completion=False)
+        header, _, tail = delivery.read_bytes().partition(b"\n")
+        previous = json.dumps({"type": "fixture.output", "data": {"text": "x" * (8 * 1024 * 1024)}})
+        delivery.write_bytes(header + b"\n" + previous.encode() + b"\n" + tail)
+        self.assertEqual(self.pre_work("task", "second-runtime"), {})
+        self.assertEqual(self.pre_work("task", "third-runtime")["permissionDecision"], "deny")
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {
+            f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
+        })
+
+    def test_consumed_send_unblocks_queue_not_capacity(self) -> None:
+        self.set_cap(2)
+        self.desktop_send("original")
+        args = {"session_id": CHILD, "message": "Follow-up"}
+        self.assertIn("queued-turn reservation", str(self.pre_work("send_session_message", "pending", **args)))
+        unrelated = self.desktop_turn("unrelated", completion=False)
+        self.assertIn("queued-turn reservation", str(self.pre_work("send_session_message", "mismatch", **args)))
+        unrelated.unlink()
+        self.desktop_turn("original", completion=False)
+        self.set_cap(1)
+        self.assertIn("1/1 busy", str(self.pre_work("send_session_message", "full", **args)))
+        self.set_cap(2)
+
+        def send_from_peer(call: str) -> dict:
+            return self.hook("preToolUse", sessionId="peer", toolName="functions.send_session_message",
+                             toolCallId=call, toolArgs=json.dumps(args), agentId="parent")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(send_from_peer, ("follow-a", "follow-b")))
+        self.assertEqual(results.count({}), 1)
+        self.assertIn("queued-turn reservation", str(results))
+        self.assertIn(f"{KEY}:original", json.loads(self.ledger.read_text()))
+
+    def test_consumed_sends_to_same_runtime_without_kickoff_count_once(self) -> None:
+        self.set_cap(2)
+        self.desktop_send("first")
+        child = self.desktop_turn("first", completion=False)
+        self.desktop_send("second")
+        self.assertIn("2/2 busy", str(self.pre_work("task", "second-pending")))
+        original = next(json.loads(line) for line in child.read_text().splitlines()
+                        if json.loads(line)["type"] == "user.message")
+        data = original["data"]
+        data["transformedContent"] = data["transformedContent"].replace(
+            "source_tool_call_id: first", "source_tool_call_id: second",
+        )
+        data.update(messageId="second-input", interactionId="second-interaction")
+        self.transcript(original, session=RUNTIME)
+        self.assertEqual(self.pre_work("task", "spare-slot"), {})
+        self.assertIn("2/2 busy", str(self.pre_work("task", "no-more")))
+
+    def test_desktop_counts_a_handoff_once_after_the_runtime_transcript_grows(self) -> None:
+        self.set_cap(2)
+        self.desktop_create("kickoff")
+        self.desktop_send("handoff")
+        delivery = self.desktop_turn("handoff", completion=False)
+        output = {"type": "fixture.output", "data": {"text": "x" * (9 * 1024 * 1024)}}
+        delivery.write_bytes(delivery.read_bytes() + json.dumps(output).encode() + b"\n")
+        self.assertEqual(self.pre_work("task", "second-runtime"), {})
+        self.assertEqual(self.pre_work("task", "third-runtime")["permissionDecision"], "deny")
+
+    def test_desktop_reclaims_kickoff_only_after_exact_completion_and_idle(self) -> None:
+        self.set_cap(1)
+        self.desktop_create("kickoff")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
+        for owner, completion, source in (
+            (CHILD, True, None), (SESSION, False, None),
+            (SESSION, True, "user"), (SESSION, True, "autopilot"),
+        ):
+            with self.subTest(owner=owner, completion=completion, source=source):
+                turn = self.desktop_turn(
+                    "kickoff", owner=owner, completion=completion, kickoff=True, resume_source=source,
+                )
+                result = self.pre_work("task", "new-runtime")
+                if source == "autopilot":
+                    self.assertEqual(result, {})
+                else:
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    turn.unlink()
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:new-runtime"})
+
+    def test_desktop_reclaims_a_long_running_child_past_the_tail_bound(self) -> None:
+        self.set_cap(1)
+        self.desktop_create("kickoff")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        turn = self.desktop_turn("kickoff", kickoff=True)
+        header, _, tail = turn.read_bytes().partition(b"\n")
+        output = {"type": "fixture.output", "data": {"text": "x" * (9 * 1024 * 1024)}}
+        turn.write_bytes(header + b"\n" + json.dumps(output).encode() + b"\n" + tail)
+        self.assertEqual(self.pre_work("task", "new-runtime"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:new-runtime"})
+
+    def test_desktop_reclaims_an_archived_child_after_task_complete(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        self.desktop_turn("send")
+        self.desktop_status("archived", "2026-12-04T09:52:00.000Z", "idle", listed=False)
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.assertNotIn(f"{KEY}:send", json.loads(self.ledger.read_text()))
+
+    def test_desktop_keeps_an_archived_child_without_task_complete(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        self.desktop_turn("send", completion=False)
+        self.desktop_status("archived", "2026-12-04T09:52:00.000Z", "idle", listed=False)
+        self.assertEqual(self.pre_work("task", "next")["permissionDecision"], "deny")
+
+    def test_desktop_legacy_slot_rejects_unrelated_or_incomplete_delivery(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        slots = json.loads(self.ledger.read_text())
+        slots[f"{KEY}:send"]["position"] = None
+        self.ledger.write_text(json.dumps(slots))
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        for call, owner in (("other", SESSION), ("send", CHILD)):
+            with self.subTest(call=call, owner=owner):
+                path = self.desktop_turn(call, owner=owner)
+                self.assertEqual(self.pre_work("task", "next")["permissionDecision"], "deny")
+                path.unlink()
+        path = self.desktop_turn("send")
+        original = path.read_bytes()
+        path.write_bytes(original + b'{"incomplete":')
+        self.assertEqual(self.pre_work("task", "partial")["permissionDecision"], "deny")
+        path.write_bytes(original)
+        self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_desktop_keeps_reservation_if_parent_transcript_is_replaced(self) -> None:
+        self.set_cap(1)
+        path = self.desktop_send("send")
+        self.desktop_turn("send")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        replacement = path.with_suffix(".old")
+        path.rename(replacement)
+        path.write_bytes(replacement.read_bytes())
+        self.assertEqual(self.pre_work("task", "next")["permissionDecision"], "deny")
 
     def test_lost_ledger_denies_admission(self) -> None:
         self.set_cap(1)
@@ -241,6 +539,73 @@ class ClaudeParityTest(unittest.TestCase):
              "data": {"toolCallId": "old"}},
         )
         self.assertEqual(self.pre_work("task", "next").get("permissionDecision"), "deny")
+
+    def resumed_write_events(self, **args: str) -> tuple[dict, ...]:
+        """Return the host records that link one write to a consumed turn."""
+        request = {"name": "write_agent", "toolCallId": "resume", "arguments": args}
+        agent = args["agent_id"]
+        return (
+            {"type": "assistant.message", "data": {
+                "messageId": "parent-reply", "toolRequests": [request],
+            }},
+            {"type": "tool.execution_complete", "data": {
+                "toolCallId": "resume", "success": True, "interactionId": "interaction",
+            }},
+            {"type": "user.message", "agentId": agent, "data": {
+                "source": f"agent-{SESSION}", "causalDependencies": ["parent-reply"],
+                "messageId": "consumed", "interactionId": "interaction",
+            }},
+            {"type": "assistant.message", "agentId": agent, "data": {
+                "originatingMessageId": "consumed", "messageId": "final",
+                "interactionId": "interaction", "phase": "final_answer", "toolRequests": [],
+            }},
+            {"type": "system.notification", "data": {
+                "causalDependencies": ["final"],
+                "kind": {"type": "agent_idle", "agentId": agent},
+            }},
+        )
+
+    def test_consumed_write_is_recovered_even_when_new_admission_is_refused(self) -> None:
+        self.set_cap(1)
+        args = {"agent_id": "worker", "message": "continue"}
+        request, *completion = self.resumed_write_events(**args)
+        self.transcript(request)
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(*completion)
+        self.transcript({"type": "later", "data": {"padding": "x" * (1024 * 1024)}})
+        self.set_cap(0)
+        refused = self.pre_work("task", "next")
+        self.assertEqual(refused.get("permissionDecision"), "deny")
+        self.assertIn("copilot 0/0 busy", refused["permissionDecisionReason"])
+        self.assertEqual(json.loads(self.ledger.read_text()), {})
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "retry"), {})
+
+    def test_write_needs_an_unambiguous_consumed_turn_and_completion(self) -> None:
+        self.set_cap(1)
+        args = {"agent_id": "worker", "message": "continue"}
+        cases = (
+            (0, "toolRequests", [{"name": "task"}, {"name": "write_agent",
+                                                   "toolCallId": "resume", "arguments": args}]),
+            (1, "success", False),
+            (2, "causalDependencies", ["other-request"]),
+            (3, "originatingMessageId", "other-input"),
+            (4, "causalDependencies", ["other-final"]),
+            (4, "kind", {"type": "agent_idle", "agentId": "other-agent"}),
+        )
+        for index, field, wrong in cases:
+            with self.subTest(field=field, wrong=wrong):
+                path = self.transcript()
+                path.unlink()
+                self.ledger.write_text("{}")
+                records = self.resumed_write_events(**args)
+                records[index]["data"][field] = wrong
+                self.transcript(records[0])
+                self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+                self.transcript(*records[1:])
+                self.assertEqual(self.pre_work("task", "blocked").get("permissionDecision"),
+                                 "deny")
+                self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:resume"})
 
     def test_admission_state_writes_are_denied(self) -> None:
         self.set_cap(1)
@@ -380,6 +745,50 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(self.pre_work("create_session", "other", kickoff=kickoff)
                          ["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:launch"})
+
+    def test_child_invalid_workspace_does_not_reserve_slot(self) -> None:
+        self.set_cap(1)
+        result = self.pre_work("create_session", "invalid", workspace_type="folder",
+                               kickoff={"prompt": "work"})
+        self.assertEqual(result["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:next"})
+
+    def test_desktop_reclaims_only_exact_create_validation_failure(self) -> None:
+        self.set_cap(2)
+        self.desktop_send("other")
+        kickoff = {"prompt": "work"}
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff), {})
+        error = {
+            "code": "failure",
+            "message": "create_session workspace_type must be 'worktree' or 'branch', got 'folder'",
+        }
+        for workspace, completion in (
+            ("folder", {"success": False, "error": {"code": "failure", "message": "timeout"}}),
+            ("branch", {"success": False, "error": error}),
+            ("folder", {"success": True, "error": error}),
+            ("folder", {"success": False, "error": error, "result": {"session_id": CHILD}}),
+            ("folder", {"success": False, "error": error}),
+        ):
+            with self.subTest(workspace=workspace, completion=completion):
+                path = self.transcript()
+                previous = path.read_bytes()
+                self.transcript(
+                    {"type": "tool.execution_start", "data": {
+                        "toolName": "create_session", "toolCallId": "launch",
+                        "arguments": {"workspace_type": workspace, "kickoff": kickoff},
+                    }},
+                    {"type": "tool.execution_complete", "data": {
+                        "toolCallId": "launch", **completion,
+                    }},
+                )
+                result = self.pre_work("task", "next")
+                if workspace == "folder" and completion == {"success": False, "error": error}:
+                    self.assertEqual(result, {})
+                else:
+                    self.assertEqual(result["permissionDecision"], "deny")
+                path.write_bytes(previous)
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:other", f"{KEY}:next"})
 
     def test_child_dispatch_needs_a_call_and_exact_target(self) -> None:
         self.set_cap(2)
