@@ -1,7 +1,7 @@
 ---
 name: careful-reader
 description: Reader for large-file questions that need understanding but no decisions - errors, retries, call sites, execution paths, and relationships. Default to this over bulk-reader when unsure.
-model: gpt-6.2-sol
+model: mai-code-2
 reasoning-effort: medium
 tools: ["read", "search"]
 ---

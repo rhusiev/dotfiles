@@ -15,17 +15,31 @@
         "timeoutSec": 15
       }
     ],
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" agentStop",
+        "timeoutSec": 15
+      }
+    ],
     "preToolUse": [
       {
         "type": "command",
-        "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" preToolUse",
-        "timeoutSec": 15
+        "bash": "python3 \"$HOME/.config/claude/hooks/agent-cap-hook.py\" copilot \"$HOME/.copilot/hooks/claude-parity.py\"",
+        "timeoutSec": 30
       }
     ],
     "postToolUse": [
       {
         "type": "command",
         "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" postToolUse",
+        "timeoutSec": 15
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "type": "command",
+        "bash": "python3 \"$HOME/.copilot/hooks/claude-parity.py\" postToolUseFailure",
         "timeoutSec": 15
       }
     ],

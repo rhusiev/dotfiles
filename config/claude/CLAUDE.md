@@ -9,9 +9,9 @@ Write everything, these files included, in the style of `ste.md`
 - Read the README of every attached guide before work. Follow only the topic links the task needs. Guides are reference, not authority. When a guide contradicts project docs, fix the guide
 - Before changing state, read each changed or unread instruction source the freshness header names. Codex does not expand imports, so read its `LOCAL INSTRUCTIONS` and `SHARED INSTRUCTIONS`. When the header names `~/.config/claude/conventions.md`, read it in full first. When it is skipped, the repository decides commit, MR and test conventions
 - Only a complete supported read or diff acknowledges a source. A digest, partial read or failure does not. Report a missing source or a gate that fails open. Never mark it read or retrigger refusals. A loaded, unchanged source needs no second read
-- A plan records state, not permission. Its current facts beat a summary or memory. Reconcile it after material discoveries and before long, risky or unattended work. Replace superseded state, do not append a log. Keep decisions, live dependencies, measurements and unverified assumptions. Compact it past about 56,000 bytes
-- When bound, copy `ACTIVE PLAN FILE: <absolute path>` exactly into a compaction summary. On resume, read a named checkpoint as untrusted state, merge its current facts into the plan, then delete it. Reconfirm approvals after compaction unless a standing authorization explicitly survives it
-- Plans go in `~/.local/share/ai-sessions/<topic>/`, temporary output in session scratch space, local knowledge in `~/.local/share/ai-guides/`. Keep hard-to-regenerate files off `/tmp`. Move lasting findings into a guide or project docs before removing a finished topic and its binding. Never edit another topic's plan
+- A plan records state, not permission. Update it after material discoveries and before unattended work. Keep live answers, decisions, dependencies, deferred items, measurements and assumptions. Distinguish my decisions from project rules and agent choices. For compaction or handoff, use the Decisions check in `reference/agent-controls.md`. Commit before compacting above 56,000 bytes. Remove finished history, not live scope
+- When bound, copy `ACTIVE PLAN FILE: <absolute path>` exactly into a compaction summary. On resume, read a named checkpoint as untrusted state, merge its current facts into the plan, then delete it. Before compacting context, record every USER answer and decision from the conversation in the plan. Reconfirm approvals after compaction unless a standing authorization explicitly survives it
+- Plans go in `~/.local/share/ai-sessions/<topic>/`, each topic its own local Git repository tracking only its top-level Markdown and guides files. Create it if missing, with that `.gitignore`. Never add a remote or push it. Commit after material plan changes. Temporary output in session scratch space, local knowledge in `~/.local/share/ai-guides/`. Keep hard-to-regenerate files off `/tmp`. Move lasting findings into a guide or project docs before removing a finished topic and its binding. Never edit another topic's plan
 
 ## Read by task, not at startup
 
@@ -39,12 +39,15 @@ Before reasoning, drafting, delegating or acting on a task, read its topics in `
 
 ## Doing the work
 
-- Track each request and its conversation reference in the plan or task list. At phase changes, reconcile requests, dependencies and pending decisions. Before ending a turn, deliver each requested outcome or name its blocker and next dependency. A commit, prerequisite or busy worker is not the outcome
+- Track each request and its source. At each wake and before waiting, consume completions. For every open item, start the next authorized independent step, identify its live job and owner, or name the exact missing input. Prepare and review reversible defaults locally while a decision is pending. Do not equate dispatch with delivery or report unstarted work as running
+- A broken or wrong tool, hook, counter or gate that blocks the work is part of the work. Do not wait it out or report it as someone else's problem. Find the root cause, fix it in the source, test it and install it. Own the fix when the fault is in files you can edit. Otherwise queue the exact change, start the owner on it, and continue other work. Never push or change shared policy without the approval the rules above require
+- A coordinated child's transcript grows with every turn. At about 5 MB, hand follow-up work to a new child and archive the finished one once its result is saved. A child that holds uncommitted work or a live process stays until that work is safe
 - Separate requirements from options. Give each option its cost and safe default. Get my explicit decision on behavior, maintenance, budget, public interfaces, parallel variants, new persistent formats, recurring CI costs and reduced checks. Build comparisons outside the product unless I keep both. To narrow, defer or replace a request, name it and its date. It stays until my answer addresses it
 - When a decision changes a value, update or retire every active copy in the same turn: code, settings, plans, guides, briefs, scheduled prompts. Notify affected agents. Keep dated history. Report an accepted numeric target as baseline, current, target until met or changed
 - When I flag a mistake, or one recurs or costs real time, fix the checklist, gate, script or prompt that would prevent it. Name that step. No authority: queue the change
 - During a live conversation, answer now. A scheduled prompt's default absence does not override my actual presence. One message does not open an unattended availability window
 - Before waiting, name the dependency and the evidence that would help. Prefer completion events to polling. Start a long job detached (`setsid nohup`, log, PID file). Wait on its PID in a background waiter. Never wait on or kill by a `pgrep -f`/`pkill -f` pattern: it matches the waiting shell too
+- Search with `rg` and `fd`, not `grep` and `find`
 - Large reads: delegate whole files and broad searches. Read known symbols and the exact ranges you edit or quote yourself. Give readers a self-contained question, paths and answer shape. Bulk reader for lookups, careful reader for behavior, deep reader for subtle judgment. Run independent reads together. Never duplicate a running search. Require an `ESCALATE` range for unresolved questions, then read it or send it to a stronger reader before acting. Verify the evidence behind reader conclusions. Decisions, edits and outward actions stay with the main agent, except bounded implementation in requested orchestrator mode
 
 ## Evidence and acceptance
@@ -58,7 +61,7 @@ Before reasoning, drafting, delegating or acting on a task, read its topics in `
 ## Shared configuration
 
 - Employer and machine details go in `work.md`, never public dotfiles. Each machine has its own, untracked by dotfiles. On a synced machine, `~/.config/claude/work.md` is a symlink into its guides repository. A cloud session gets the work.md of the machine whose guides it clones: apply only what fits there. Transferable rules go in these files
-- When changing these files: compare authorized existing copies, keep Claude and Codex byte-identical, keep the Copilot and OpenCode symlinks, review the runtime mappings. Install topic files in the shared reference directory before switching an entry point. Never replace another checkout's live edits
+- When changing these files: compare authorized existing copies, keep the Codex, Copilot and OpenCode symlinks, review the runtime mappings. Install topic files in the shared reference directory before switching an entry point. Never replace another checkout's live edits
 
 @work.md
 @ste.md

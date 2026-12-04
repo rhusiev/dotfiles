@@ -1,147 +1,42 @@
-# Agent controls reference
+# Agent controls
 
-Claude, Codex and Copilot use these hooks. OpenCode uses its own local port. The shared policy defines outcomes, approvals and resource ownership. The hooks detect changed global instructions at supported tool boundaries. The optional evidence helper checks declared execution identities. Neither grants approval or replaces project launchers
+Hooks detect observable events. They do not grant permission, prove a review sufficient or decide which tasks are independent
 
-## Action boundaries
+## On-demand topic reads
 
-The rules are `action_boundary_rules` in `CLAUDE.md`. Hooks check instruction reads, not approval scope. Examples:
+If a gate names a source, read the reported diff or every unread range of that version. A filename, digest or truncated result is not a read. If a read fails, report what is missing and continue unrelated work. Do not switch tools to bypass a refusal. A fail-open warning is not clearance
 
-- Approval to implement a CI job does not authorize opening an MR/PR. Implement locally, keep publication pending
-- Permission to review or merge video changes does not cover an unrelated repository
-- An unchanged, approved, scoped post needs no reapproval while its operation, target, limits and approval stay valid
-- Before publishing, inspect the target and full diff. Separate prerequisites, stacked commits and unrelated history. Check selected tests and simulated versus real hardware. Disclose scope and coverage first
-- A conditional budget allowance does not cancel optimization or raise other caps. Ask before broadcasting broader scope. Retract a corrected rule with every affected recipient
-- A shared signature change needs its callers and build modes from repository and CI config. Run the cheapest affected non-default checks. Name unexercised modes
-- An installed wrapper is not a deployed guard. Trace active callers, trigger the prevented failure, check bypasses and existing locks
-- A delay or speedup claim needs the configured bound, observed sample, queue time and execution under comparable conditions. An 18 ms sample does not dismiss a permitted six-second delay. Commit percentages do not measure scheduler speedup
+## Compaction and handoff
 
-These checks use the existing plan or task state. No approval database, permission tokens, shell parser or automatic test skipping. Ordinary local coding, review and status messages need no protected-action relay
+Keep stable decisions in the existing plan. Under `## Decisions`, put `<!-- decision-records:v1 -->` on the next line. Give each decision one line:
 
-## Instruction freshness
-
-State per runtime lives in `~/.local/share/ai-sessions/.instructions`: JSON with acknowledged SHA256 digests and pending read identities, plus owner-only snapshots of acknowledged source bytes, the injected startup baseline included. These files contain instruction text: never copy them into logs or publish them
-
-Each callback holds a per-runtime/session lock for its whole state transaction (atomic replacement alone does not protect concurrent updates), but not while the tool reads the source. Parallel chunks and different files keep separate pending records and coverage. Only cooperating callbacks use this advisory lock. Never delete a shared lock inode. The legacy plan gate is separate, with its own bounded fail-open policy
-
-1. A real session-start event sets the injected baseline
-2. Before each supported main-agent tool call, the hook compares global sources with it
-3. A changed source permits read-only recovery and refuses state-changing tools
-4. With an acknowledged snapshot, the refusal names a unified diff with both digests and the current line count
-5. A complete verified diff read acknowledges the source only if its digest still matches, and refreshes the snapshot
-6. Another edit before acknowledgment regenerates the diff from the same snapshot
-
-Without a matching snapshot, the refusal names the source size and exact unread line ranges. Only complete, gap-free coverage of that version acknowledges the source and creates its snapshot. Copilot refusals recommend `view_range` chunks of at most ~15 KB and give the final line number. A range end past EOF clamps to the last line; the text must still match every requested byte through EOF. Truncated or failed reads never count, diff reads included
-
-Observed sources:
-
-- Claude: `~/.config/claude/CLAUDE.md`, `work.md`, `ste.md`
-- Codex: its active `AGENTS.md` plus the two shared modules. Codex does not import modules, so its first supported startup needs explicit reads of `work.md` and `ste.md`. `CODEX_HOME` is honored; fallback order: `CODEX_HOME`, an existing `~/.codex`, `~/.config/codex`
-- Copilot: also `~/.copilot/copilot-instructions.md`
-- Every runtime: `~/.config/claude/conventions.md` when the working directory is outside a Git repository, or in one whose top level tracks neither `AGENTS.md` nor `CLAUDE.md`. A Git failure counts as no team file. No runtime imports it, so it always needs an explicit complete read. Elsewhere it is not observed and the session-start header says it is skipped
-
-Optional modules may be absent at first. Removing a loaded module or required entry point marks it unread. Mutation then blocks, within the bounded recovery below. Nested agent events with `agent_id` neither read, acknowledge nor arm the parent's gates; this needs host support. Without a startup event, all present sources stay unread. Printing another header never acknowledges a source. Manufactured Copilot compaction recovery is not an injection event: with absent state it marks every present source unread, and existing valid state stays intact
-
-### On-demand topic reads
-
-The shared pre-tool hook checks the current digest only for the topics a recognized main-agent action needs. Topics are never in the startup baseline. `TASK INSTRUCTIONS UNREAD` names missing reads and denies the call; repeating the call does not clear it. Unrelated work and recovery reads stay available. A current, complete read counts even if made before the first refusal. Result shapes are the same as for global instructions. A workspace copy must have the installed reference's filename and bytes
-
-| Observable action | Required topic |
-| --- | --- |
-| Structured edit or patch of a recognized source file (move destination included) | Code style; also design for known UI suffixes |
-| Structured edit under the local `ai-guides` root | Guide maintenance |
-| Recognized Git subcommand, e.g. `add`, `merge`, `commit` | Git; `commit` also reviews |
-| PR/thread authoring tools or literal `gh`/`glab` review commands | Reviews; PR creation and CLI merge also Git |
-| `agent-lock acquire`, `run` or `break` | Locks. `release` and `status` are not gated |
-| Creating a child session, running a dynamic workflow, responding to a child plan | Orchestration |
-
-A changed or deleted acknowledged file blocks its next matching action. A startup, resume or compact callback discards topic acknowledgments, partial coverage and unfinished reads, but keeps the global baseline. The bounded global fail-open never releases an unread topic. Missing installed file or usable post-tool result: report the dependency. Never switch tools to dodge a refusal
-
-This is not intent detection or a shell interpreter. It misses design discussions, chat-only reviews, arbitrary scripts and aliases, unlisted languages and direct device access. A nested agent's operation does not use the parent's read state. Some applications run their own tools without callbacks. OpenCode's machine-local plugin is not part of this. On those paths the entry point still binds
-
-Installation check: in a disposable session, edit a disposable Python file before reading code style. The pre-tool event refuses and names `code-style.md`. Read it in full, repeat the edit, compact. The next matching edit requires the file again. A fixture replay does not prove the host emitted those events
-
-### Copied-source recovery
-
-A constrained workspace can forbid reading installed sources. A coordinator with access can place an exact current copy in that workspace, and the agent reads it in the same bounded ranges
-
-- The copy's whole SHA256 must equal a currently changed source's. Before the read, the hook records source path and digest and snapshot path and digest. After it, both whole digests must be unchanged and the bytes must match the requested source range
-- Only complete verified coverage acknowledges the actual source. A stale or tampered copy, a matching prefix or a path mention does not
-- This is recovery, not an injected baseline or permission to read outside the workspace. No alias allowlist or agent-selected acknowledgment. Host permissions and boundaries stay unchanged
-
-### Supported read results
-
-Requests: bounded `Read` ranges and exact single-file `cat`. Use consecutive ranges for files larger than a transport's result limit; tests cover a 52,600-byte source through results under 20,000 bytes. Copilot's `view_range: [first, last]` maps to offset and limit; `-1` or the final line number reads through EOF
-
-Shell: only `cat path` and `cat -- path`. Operators, substitutions and compound commands are rejected; this is not a shell parser. Other known read tools stay usable for recovery. An unknown tool or shell command counts as state-changing
-
-Delimiter exceptions, all else byte-exact (CR bytes and blank lines included):
-
-- Copilot native `view` omits one terminal LF, EOF included (live captures, 2026-11-16). The adapter tags native view requests; for a paired native range or whole-file request the hook accepts that one omission. Generic reads stay strict
-- Copilot native `bash` appends `<shellId: N completed with exit code 0>`. For a paired exact `cat`, the hook strips it and permits one added LF. Nonzero exit, incomplete output or a truncation flag never acknowledges
-- Claude Read omits the terminal LF when a range ends before the last line. Claude splits lines on LF, so a file ending in LF has one more line in `numLines` and `totalLines` than LF-terminated lines. The omission is accepted only when `startLine + numLines - 1 < totalLines`
-- Claude Bash has no exit code and strips trailing LF bytes from `stdout`. Required: `interrupted: false`, empty `stderr`, `stdout` equal to the source minus trailing LFs. A large output saved to a file returns a non-matching preview and never acknowledges
-- Codex desktop Bash sends bare text in `tool_response` for success, failure and truncation alike (live capture, 12 Nov 2026), with no exit status. Acknowledgment needs a paired exact `cat` and every unchanged source byte. Errors, truncated previews and a missing final newline fail the comparison. This proves content delivery, not exit status. Claude and Copilot rules reject this shape. Contract: [OpenAI hook docs](https://learn.chatgpt.com/docs/hooks#posttooluse)
-
-| Runtime | Accepted successful result |
-| --- | --- |
-| Claude | `tool_response` with the requested Read text, or `file.content` with `startLine`, `numLines`, `totalLines` (LF-split count) |
-| Claude Bash | `tool_response` without `exit_code`, `interrupted: false`, empty `stderr`, matching `stdout` except trailing LFs |
-| Claude/Codex structured shell | `tool_response` with `exit_code: 0` and complete `stdout` or `output` |
-| Codex desktop Bash | `PostToolUse` bare text for an exact single-file `cat`, paired, every byte matching |
-| Copilot | Native `toolResult`, `resultType: "success"`, matching `textResultForLlm`, native framing above allowed |
-| Copilot captured envelope | Explicit `success: true`, matching `result.content`, paired request arguments |
-
-Rules for all:
-
-- Requests and results pair through the same normalized tool input and any call ID. The source digest stays unchanged across chunks. Each result matches its requested byte range
-- Exact raw text and explicit `L<number>:` prefixes are supported. Line numbers and metadata must agree with the range. Missing metadata is never inferred as success. Without line metadata, an explicit success envelope plus exact bytes suffices
-- Never acknowledges: a filename in an edit, a fabricated post event, incomplete coverage, normalized CRLF, a failed read, missing bytes beyond the exceptions above, explicit error or truncation flags
-- The hook cannot detect host truncation after the post-tool event. Supported framing does not prove enforcement on every host or recovery path: qualify the installed runtime through its real callbacks
-
-## Coverage and failures
-
-### Blocking waits and unchecked pushes
-
-`pre-tool-use.py` refuses main-agent synchronous shell calls with blocking sleeps, long Copilot waits and unchecked pushes
-
-| Pattern or event | Result |
-| --- | --- |
-| Literal `sleep N` over 30 s, `s`/`m`/`h`/`d` suffixes included | Deny |
-| `while`/`until` loop with a literal `sleep` in its `do` body | Deny, any duration |
-| Claude Bash `run_in_background: true`, Copilot bash `mode: "async"` | Allowed by this guard |
-| Nested event with `agent_id` | Exempt from wait checks |
-| `sleep 30`, unrelated commands, `timeout` durations, `wait` builtin | Not a target |
-| Copilot `read_bash` `delay` over 60 s | Deny |
-| Copilot native bash not `mode: "async"` with `initial_wait` over 300 s | Deny |
-| `git push` after `;`, `\|\|` or a newline in the same command, outside quotes | Deny, nested agents included |
-| `git push` alone or joined only by `&&` | Not a target |
-
-- Claude Bash is synchronous without `run_in_background: true`. Copilot bash is synchronous when `mode` is absent or `"sync"`. The adapter keeps these arguments and tags native bash with `_copilot_native_bash`
-- Instead: run the command as an async/background shell, end the turn, act on the completion notification
-- Enforces "start a long job detached, wait on its PID in a background waiter", "prefer completion events to polling", "never wait in a blocking call" and "never chain a push after a check". Child sessions are separate Copilot sessions, so the guard applies to them. Quoted text is blanked before the push check, so a `;` in a commit message does not trigger it
-- Pattern check, not a shell parser: literal numeric sleeps at command boundaries and simple loop bodies. Quoted text can match. Aliases, variables, wrappers, scripts and complex syntax can escape. No denial-count or age escape. Other gates and host permissions still apply
-
-### Runtime coverage
-
-- Claude registers `SessionStart`, `PreToolUse`, `PostToolUse`. Copilot uses native lower-camel-case events through `claude-parity.py`, which normalizes tool names, JSON arguments, inclusive view ranges and results. Its `preCompact` adapter provides recovery because Copilot emits no `sessionStart` after compaction
-- Codex support depends on the installed host. The checked-in registration does not prove the host emits these events, and printing success cannot emulate a missing one. Without hooks, apply the shared policy and compare sources explicitly. Pre-tool hooks without complete successful chunk content cannot acknowledge that read path: never disable the gate silently or claim parity; fix the adapter against a captured non-sensitive event schema
-- The freshness gate stops denying after four mutation refusals or one hour (from the first refusal) for the same changed-source set, then emits `INSTRUCTION FRESHNESS UNGUARDED` on mutations. This is bounded recovery for an unsupported transport: sources stay unread and policy still requires reading them. Read-only recovery stays available. The plan gate keeps its own limits. Host permissions, security controls and locks stay separate
-- Fixture tests cover supported schemas, not every host or live permission flow. No hook observes a tool that bypasses it. A source can change between the check and the action. These hooks are forcing functions, not a sandbox
-
-### Recovery
-
-- `INSTRUCTIONS CHANGED OR UNREAD` names each pending diff or full source. Read it through a supported complete result path. Restore a deleted source rather than acknowledge its absence
-- `INSTRUCTION FRESHNESS FAILED` names an adapter or state error. Read-only recovery stays available while it blocks mutation. Preserve the exact session state file before repairing corruption. Never delete another session's state or bypass a host permission denial
-
-## Validation
-
-From the checkout:
-
-```sh
-python3 -m unittest discover -s config/claude/hooks -p '*_test.py'
-python3 -m unittest discover -s config/claude/bin -p '*_test.py'
-python3 -m unittest discover -s config/codex/hooks -p '*_test.py'
-python3 -m unittest discover -s config/copilot/hooks -p '*_test.py'
+```
+- D-land | user: message ID and date | Named holder and target; conditions; exclusions; expiry
+- D-host | agent: design note and date | Run the permitted CLI directly
 ```
 
-Live check in a disposable session: edit one instruction source from outside it. The next mutation refuses, recovery reads work, a complete successful read permits the mutation. Restore the source. Repeat after compaction and with a nested agent. Fixture success is not live-host qualification
+Use `project:` for a project rule. Cite the actual source. Verify the terms against it: a message ID alone cannot prove attribution. To retire an entry, give its replacement a new ID and source. Put `replaces: D-old |` before the new terms. A user decision requires a user-sourced replacement. Do not convert a permission named for a session into a grant to a role
+
+Before handing off or committing a compacted plan, compare the pre-change committed plan with the candidate. From the topic root:
+
+```sh
+python3 ~/.config/claude/hooks/plan_decisions.py --git-base HEAD plan.md
+```
+
+If the change is already committed, use the pre-change commit ID instead of `HEAD`. The oversized-plan helper also checks before replacing the file. Unmarked legacy sections have no mechanical coverage: reconcile them manually before adoption. The checker compares records, not permission. A fresh coordinator must be able to identify who may act, the required review, how workers run, and the next ready item
+
+If recovery reports an oversized plan, use the bounded reads and atomic replacement command in the refusal. Then read the new plan. Never remove another session's binding
+
+## Worker admission
+
+Reserve before launch. A queued turn can lack a PID. One exact delivery clears the pending-message check for that recipient, not the capacity charge. A follow-up still needs capacity. Reclaim a slot only with terminal evidence. A timeout, quiet child or old reservation alone proves nothing. If delivery or completion is uncertain, identify the owner, call and missing proof. Never raise caps or edit the ledger to get past a refusal
+
+`agent-slots status` shows raw reservations, not necessarily distinct workers. `agent-worker unread` identifies completed headless turns not yet consumed. A cap change requires the user's approval. Maintenance affecting other workers requires confirmation that their turns and queued work stopped
+
+If the original coordinator stopped checking, read `get_sessions_status` in the sending session. A newer host result must explicitly list the idle child under the original coordinator. It does not replace the exact completion receipt. A child missing from a peer's list is not proof of archival
+
+## Hook maintenance
+
+Check the installed runtime, not just the checkout. Preserve shared settings, permissions, locks, registration and symlinks. Before installation, compare the live bytes with the reviewed base. Use the dotfiles README for install steps. Test the original fault and its ordinary success case, then distinguish fixture coverage from a verified live callback
+
+For exact read formats, timeout behavior, limits, recovery, platform differences and regression commands, see [the maintainer reference](agent-controls-internals.md). Read the relevant section before changing a hook or relying on a host-specific guarantee

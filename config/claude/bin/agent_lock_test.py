@@ -1477,6 +1477,8 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                 run = None
                 first_marker = state / "first"
                 second_marker = state / "second"
+                first_log = state / "first.log"
+                second_log = state / "second.log"
                 try:
                     if index is not None:
                         (state / "res.limit").write_text("5")
@@ -1484,12 +1486,10 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                             lock.try_lock(lock.Resource("res", state, i).lock)
                             for i in range(index)
                         ]
-                    first = self._start(
-                        state, "res", first_marker, sleep_s=30
+                    first = self._start_code(
+                        state, "res", self._child_code(first_marker, 30), output=first_log,
                     )
-                    self.assertTrue(
-                        self._wait_for(first_marker.exists, self.START_TIMEOUT_S)
-                    )
+                    self._require_marker(first_marker, first, first_log)
                     orphan = lock.Resource("res", state, index)
                     run = lock.run_records(orphan)[0][1]
                     first.kill()
@@ -1502,16 +1502,16 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                         "2" if index is None else "1"
                     )
                     code = (
-                        "import agent_lock_test, pathlib; "
+                        "import pathlib, sys; "
+                        f"sys.path.insert(0, {str(self.LOCK_PATH.parent)!r}); "
+                        "import agent_lock_test; "
                         "lock = agent_lock_test.load_lock_module(); "
                         f"run = lock.RunRecord(**{lock.asdict(run)!r}); "
                         f"pathlib.Path({str(second_marker)!r}).write_text("
                         "'overlap' if lock.signal_recorded_group(run, 0) else 'safe')"
                     )
-                    second = self._start_code(state, "res", code)
-                    self.assertTrue(
-                        self._wait_for(second_marker.exists, self.START_TIMEOUT_S)
-                    )
+                    second = self._start_code(state, "res", code, output=second_log)
+                    self._require_marker(second_marker, second, second_log)
                     self.assertEqual(second_marker.read_text(), "safe")
                     self.assertEqual(lock.run_records(orphan), [])
                 finally:
@@ -1520,6 +1520,19 @@ class AgentLockSemaphoreTest(unittest.TestCase):
                         lock.terminate_group(run.cmd_pid, run)
                     for fd in fds:
                         os.close(fd)
+
+    def test_marker_failure_reports_child_exit_and_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            output = state / "child.log"
+            child = self._start_code(
+                state, "res", "raise SystemExit('fixture diagnostic')", output=output,
+            )
+            try:
+                with self.assertRaisesRegex(AssertionError, r"(?s)exit=1.*fixture diagnostic"):
+                    self._require_marker(state / "missing", child, output)
+            finally:
+                self._stop([child])
 
     def test_limit_increase_preserves_the_legacy_mutex_lease(self) -> None:
         lock = load_lock_module()
@@ -1639,12 +1652,24 @@ class AgentLockSemaphoreTest(unittest.TestCase):
             f"time.sleep({sleep_s})"
         )
 
+    def _require_marker(
+        self, marker: Path, child: subprocess.Popen[bytes], output: Path,
+    ) -> None:
+        self._wait_for(
+            lambda: marker.exists() or child.poll() is not None, self.START_TIMEOUT_S,
+        )
+        if not marker.exists():
+            diagnostic = output.read_text(errors="replace")
+            self.fail(f"{marker.name} absent, exit={child.poll()}, output={diagnostic}")
+
     def _start_code(
         self: AgentLockSemaphoreTest,
         state: Path,
         name: str,
         code: str,
         priority: int | None = None,
+        *,
+        output: Path | None = None,
     ) -> subprocess.Popen[bytes]:
         command = [
             sys.executable,
@@ -1660,9 +1685,11 @@ class AgentLockSemaphoreTest(unittest.TestCase):
             command += ["--priority", str(priority)]
         command += ["--", sys.executable, "-c", code]
         env = {**os.environ, "AGENT_LOCK_DIR": str(state)}
-        return subprocess.Popen(
-            command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
+        log = output.open("wb") if output else contextlib.nullcontext(subprocess.DEVNULL)
+        with log as stream:
+            return subprocess.Popen(
+                command, env=env, stdout=stream, stderr=subprocess.STDOUT,
+            )
 
     def _start(
         self: AgentLockSemaphoreTest,

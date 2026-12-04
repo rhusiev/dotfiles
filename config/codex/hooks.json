@@ -26,6 +26,11 @@
         "hooks": [
           {
             "type": "command",
+            "command": "python3 \"$HOME/.config/claude/hooks/agent-cap-hook.py\" codex || exit 2",
+            "timeout": 30
+          },
+          {
+            "type": "command",
             "command": "python3 \"$HOME/.config/claude/hooks/pre-tool-use.py\""
           }
         ]

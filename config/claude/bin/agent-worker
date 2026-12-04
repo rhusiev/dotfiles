@@ -4,17 +4,22 @@
 init NAME --backend claude|codex|opencode --cwd DIR [--model M] [--effort E]
          [--add-dir DIR ...] [--allow-paid]
 send NAME TEXT|@FILE     start one turn detached (new session, or resume the worker's session)
+run NAME TEXT|@FILE      send, then wait: run it in an async shell so its exit notifies you
 status NAME              print the status record and whether a turn is running
 last NAME                print the final message of the latest turn in full
 wait NAME [--timeout S]  block until the running turn ends, then print `last`
 stop NAME                stop the running turn
 list                     list the workers and their state
+unread                   list ended turns whose result `last`, `wait` or `run` never printed
+
+`send` refuses while the previous turn's result is unread (`--force` overrides), so a
+finished turn cannot be skipped silently.
 
 Each turn is one non-interactive CLI run that ends on its own; the next `send` resumes the
 same session with its full context. Claude: `claude -p --output-format stream-json
 [--resume ID]`. Codex: `codex exec [resume ID] --json -o last-N.txt`. OpenCode:
 `opencode run --model M --auto --format json [--session ID] TEXT`. State lives in
-$AGENT_WORKER_HOME (default ~/.local/share/ai-sessions/.workers)/NAME: config.json,
+~/.local/share/ai-sessions/.workers/NAME: config.json,
 session_id, turn.pid, prompt-N.txt, out-N.jsonl, err-N.log, last-N.txt.
 
 A headless turn cannot answer permission prompts, so all backends run without them
@@ -38,9 +43,17 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
-ROOT = Path(os.environ.get("AGENT_WORKER_HOME",
-                           Path.home() / ".local/share/ai-sessions/.workers"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+from agent_caps import (
+    WORKERS, WORKER_BACKENDS, load_caps, load_slots, new_slot, save_slots, slot_lock,
+    slot_refusal, turn_pid,
+)
+from plan_state import write_atomically
+
+DEFAULT_ROOT = WORKERS
+ROOT = Path(os.environ.get("AGENT_WORKER_HOME", DEFAULT_ROOT))
 CODEX_APP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
                  "/Contents/MacOS/codex")
 OPENCODE_LOCAL = Path.home() / ".opencode/bin/opencode"
@@ -90,18 +103,15 @@ def session_of(d: Path) -> str:
     return ""
 
 
-def turn_pid(d: Path) -> int | None:
-    try:
-        pid = int((d / "turn.pid").read_text())
-        os.kill(pid, 0)
-    except (OSError, ValueError):
-        return None
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    return None if out.stdout.strip().startswith("Z") else pid
-
-
 def turn_number(d: Path) -> int:
     return len(list(d.glob("out-*.jsonl")))
+
+
+def unread_turn(d: Path) -> int | None:
+    n = turn_number(d)
+    if n and not turn_pid(d) and not (d / f"read-{n}").exists():
+        return n
+    return None
 
 
 def summarize(d: Path, n: int, backend: str) -> dict:
@@ -172,7 +182,7 @@ def turn_command(cfg: dict, d: Path, n: int, text: str) -> list[str]:
             cmd += ["--session", session]
         return [*cmd, text]
     opts = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
-            "-o", str(d / f"last-{n}.txt")]
+            "-c", "agents.enabled=false", "-o", str(d / f"last-{n}.txt")]
     if cfg.get("effort"):
         opts += ["-c", f"model_reasoning_effort={cfg['effort']}"]
     if cfg.get("model"):
@@ -182,16 +192,25 @@ def turn_command(cfg: dict, d: Path, n: int, text: str) -> list[str]:
     return [binary("codex"), "exec", "-C", cfg["cwd"], *opts, "-"]
 
 
-def worker(name: str) -> tuple[Path, dict]:
+def worker_dir(name: str) -> Path:
     d = ROOT / name
+    if not name or Path(name).name != name or d.resolve().parent != ROOT.resolve():
+        sys.exit(f"Invalid worker name: {name}")
+    return d
+
+
+def worker(name: str) -> tuple[Path, dict]:
+    d = worker_dir(name)
     cfg = read_json(d / "config.json")
     if not cfg:
         sys.exit(f"no worker {name}: run init first")
+    if cfg.get("backend") not in WORKER_BACKENDS:
+        sys.exit(f"{name}: unknown worker backend")
     return d, cfg
 
 
 def cmd_init(a: argparse.Namespace) -> int:
-    d = ROOT / a.name
+    d = worker_dir(a.name)
     if (d / "config.json").exists():
         sys.exit(f"{a.name} exists: pick another name or remove {d}")
     cfg = {"backend": a.backend, "cwd": str(Path(a.cwd).resolve()), "model": a.model,
@@ -204,20 +223,58 @@ def cmd_init(a: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_send(a: argparse.Namespace) -> int:
+def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen]:
     d, cfg = worker(a.name)
     if turn_pid(d):
         sys.exit(f"{a.name}: a turn is still running; wait or stop it first")
+    unread = unread_turn(d)
+    if unread and not a.force:
+        sys.exit(f"{a.name}: turn {unread} ended unread; run `last {a.name}` first or pass --force")
     check_model(cfg)
     text = Path(a.text[1:]).read_text() if a.text.startswith("@") else a.text
+    backend = cfg["backend"]
+    caps = load_caps()
+    slots = load_slots()
+    if refusal := slot_refusal(backend, caps, slots, workers=DEFAULT_ROOT):
+        raise ValueError(refusal)
     n = turn_number(d) + 1
     prompt = d / f"prompt-{n}.txt"
+    command = turn_command(cfg, d, n, text)
     prompt.write_text(text)
     with open(prompt, "rb") as stdin, open(d / f"out-{n}.jsonl", "wb") as out, \
             open(d / f"err-{n}.log", "wb") as err:
-        proc = subprocess.Popen(turn_command(cfg, d, n, text), cwd=cfg["cwd"], stdin=stdin,
-                                stdout=out, stderr=err, start_new_session=True)
-    (d / "turn.pid").write_text(str(proc.pid))
+        key = f"worker:{a.name}:{uuid4().hex}"
+        slots[key] = new_slot(backend, f"agent-worker {a.name}")
+        save_slots(slots)
+        try:
+            proc = subprocess.Popen(command, cwd=cfg["cwd"], stdin=stdin,
+                                    stdout=out, stderr=err, start_new_session=True)
+        except (OSError, ValueError, TypeError):
+            del slots[key]
+            save_slots(slots)
+            raise
+    try:
+        write_atomically(d / "turn.pid", str(proc.pid).encode())
+    except OSError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+    del slots[key]
+    save_slots(slots)
+    return d, cfg, n, proc
+
+
+def cmd_send(a: argparse.Namespace) -> int:
+    if ROOT.resolve() != DEFAULT_ROOT.resolve():
+        sys.exit(f"Start turns in {DEFAULT_ROOT}; AGENT_WORKER_HOME selects legacy state only")
+    try:
+        with slot_lock():
+            d, cfg, n, proc = start_turn(a)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        sys.exit(f"Refused: {error}")
     if not session_of(d):
         for _ in range(SESSION_WAIT_S):
             session = summarize(d, n, cfg["backend"])["session_id"]
@@ -248,6 +305,8 @@ def cmd_last(a: argparse.Namespace) -> int:
     n = turn_number(d)
     info = summarize(d, n, cfg["backend"])
     print(info["final"] if info["final"] else f"(turn {n} has no final message yet)")
+    if n and not turn_pid(d):
+        (d / f"read-{n}").touch()
     if info["error"]:
         print("ERROR:", info["error"])
         err = d / f"err-{n}.log"
@@ -271,6 +330,19 @@ def cmd_wait(a: argparse.Namespace) -> int:
     return cmd_last(a)
 
 
+def cmd_run(a: argparse.Namespace) -> int:
+    rc = cmd_send(a)
+    return rc if rc else cmd_wait(a)
+
+
+def cmd_unread(_: argparse.Namespace) -> int:
+    for d in sorted(ROOT.glob("*/config.json")):
+        n = unread_turn(d.parent)
+        if n:
+            print(f"{d.parent.name}\tturn {n} ended unread")
+    return 0
+
+
 def cmd_stop(a: argparse.Namespace) -> int:
     d, _ = worker(a.name)
     pid = turn_pid(d)
@@ -285,7 +357,8 @@ def cmd_list(_: argparse.Namespace) -> int:
         cfg = read_json(d)
         w = d.parent
         print(f"{w.name}\t{cfg.get('backend')}\t{cfg.get('model') or '-'}\t"
-              f"turns={turn_number(w)}\trunning={bool(turn_pid(w))}\t{cfg.get('cwd')}")
+              f"turns={turn_number(w)}\trunning={bool(turn_pid(w))}\t"
+              f"unread={bool(unread_turn(w))}\t{cfg.get('cwd')}")
     return 0
 
 
@@ -295,25 +368,30 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init")
     i.add_argument("name")
-    i.add_argument("--backend", choices=("claude", "codex", "opencode"), required=True)
+    i.add_argument("--backend", choices=sorted(WORKER_BACKENDS), required=True)
     i.add_argument("--cwd", required=True)
     i.add_argument("--model", default="")
     i.add_argument("--effort", default="high")
     i.add_argument("--add-dir", action="append", default=[])
     i.add_argument("--allow-paid", action="store_true",
                    help="allow an OpenCode model that is not free")
-    s = sub.add_parser("send")
-    s.add_argument("name")
-    s.add_argument("text")
+    for c in ("send", "run"):
+        s = sub.add_parser(c)
+        s.add_argument("name")
+        s.add_argument("text")
+        s.add_argument("--force", action="store_true")
+    sub.choices["run"].add_argument("--timeout", type=float, default=43200)
     for c in ("status", "last", "stop"):
         sub.add_parser(c).add_argument("name")
     w = sub.add_parser("wait")
     w.add_argument("name")
     w.add_argument("--timeout", type=float, default=3600)
     sub.add_parser("list")
+    sub.add_parser("unread")
     a = p.parse_args()
     handlers = {"init": cmd_init, "send": cmd_send, "status": cmd_status, "last": cmd_last,
-                "wait": cmd_wait, "stop": cmd_stop, "list": cmd_list}
+                "wait": cmd_wait, "stop": cmd_stop, "list": cmd_list,
+                "run": cmd_run, "unread": cmd_unread}
     return handlers[a.cmd](a)
 
 

@@ -645,4 +645,6 @@ def startup_status(event: dict, runtime: str) -> str:
         return "GLOBAL INSTRUCTIONS CHANGED OR UNREAD - read:\n" + read_requirements(
             changed, diffs, state, runtime,
         )
+    if event.get("source") == "compact":
+        return ""
     return "GLOBAL INSTRUCTIONS unchanged against this session's loaded baseline"

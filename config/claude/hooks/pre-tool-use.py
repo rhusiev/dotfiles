@@ -3,14 +3,11 @@
 
 An instruction can be overlooked; a wall cannot. SessionStart arms a gate
 whenever a plan is bound, and this hook denies tool calls until one of them
-names the plan file. That turns "re-read the plan after compaction" from a rule
-the agent has to remember into the only move available
+reads the whole plan file, verified byte for byte. Oversized plans must be
+compacted first with bounded recovery tools
 
-The gate fails open on purpose. A deadlocked session is worse than the bug it
-prevents, so it arms only when a plan is actually bound, disarms itself after a
-few refused batches and after an hour, and treats any internal error as
-permission to proceed. The worst case is one wasted round trip. Refusals of one
-parallel batch count once, so a single batch cannot spend every denial
+The full-read gate fails open after a few refused batches or an hour. Refusals
+of one parallel batch count once. Internal errors also fail open
 """
 
 from __future__ import annotations
@@ -32,6 +29,16 @@ from plan_state import (  # noqa: E402
     write_atomically,
 )
 from plan_state import gate_path as gate_file  # noqa: E402
+from plan_gate import (  # noqa: E402
+    PLAN_MAX_BYTES,
+    allows_compaction_tool,
+    compaction_reason,
+    is_plan_read,
+    plan_size,
+    record_read,
+    save_gate,
+    unread_summary,
+)
 
 ALLOW = 0
 MAX_SYNC_SLEEP_S = 30
@@ -136,22 +143,6 @@ def blocking_sleep_reason(event: dict) -> str:
     )
 
 
-def mentions(payload: object, needle: str) -> bool:
-    """Whether a tool input names this path anywhere inside it.
-
-    The input is walked rather than string-matched as a whole, so a Read with
-    ``file_path`` and a Bash with ``cat <path>`` both satisfy the gate. That is
-    deliberate: the point is a forcing function, not an adversarial control.
-    """
-    if isinstance(payload, str):
-        return needle in payload
-    if isinstance(payload, dict):
-        return any(mentions(value, needle) for value in payload.values())
-    if isinstance(payload, list):
-        return any(mentions(value, needle) for value in payload)
-    return False
-
-
 def deny(reason: str) -> None:
     """Refuse this tool call and tell the agent exactly how to clear the gate."""
     print(
@@ -173,7 +164,7 @@ def denial_reason(gate: dict) -> str:
     tail = gate.get("tail")
     lines = [
         "BLOCKED: you have not read this session's plan from disk yet.",
-        f"Read it now, and nothing else first: cat {plan}",
+        f"Read all of it now, and nothing else first: {plan}",
     ]
     if tail:
         lines.append(
@@ -187,40 +178,54 @@ def denial_reason(gate: dict) -> str:
         )
     lines.append(
         "The plan body is not in your context: the SessionStart channel "
-        "truncates, so it was never sent. This gate clears as soon as a tool "
-        "call names the plan path.",
+        "truncates, so it was never sent. This gate clears only after verified, "
+        "gap-free reads of the whole current version. A path mention, a partial "
+        "or truncated read, or a read of an older version does not count. "
+        + unread_summary(gate),
     )
     return " ".join(lines)
 
 
-def main() -> None:
-    """Allow or deny one tool call, failing open on anything unexpected."""
-    event = json.load(sys.stdin)
+def pre_tool_refusal(event: dict) -> str | None:
+    """Apply the shared plan, wait and push gates."""
     if has_unchecked_push(event):
-        deny(unchecked_push_reason())
-        return
+        return unchecked_push_reason()
     if event.get("agent_id"):
-        return
+        return None
     if has_long_wait(event):
-        deny(long_wait_reason())
-        return
+        return long_wait_reason()
     if has_blocking_sleep(event):
-        deny(blocking_sleep_reason(event))
-        return
+        return blocking_sleep_reason(event)
     session_id = event.get("session_id", "")
     gate = load_gate(session_id)
     if gate is None or "plan" not in gate:
-        return
+        return None
 
+    plan = Path(gate["plan"])
+    size = plan_size(plan)
     now = datetime.now().timestamp()
+    if size > PLAN_MAX_BYTES:
+        if not gate.get("compaction_required"):
+            gate["compaction_required"] = True
+            save_gate(session_id, gate)
+        if not allows_compaction_tool(event, plan):
+            return f"BLOCKED: {compaction_reason(plan, size, session_id)}"
+        return None
+
+    if gate.pop("compaction_required", False):
+        for key in ("pending", "coverage", "batch_started_at"):
+            gate.pop(key, None)
+        gate.update(armed_at=now, denials=0)
+        save_gate(session_id, gate)
+
     age_s = now - gate.get("armed_at", 0)
     if age_s > GATE_MAX_AGE_S:
         disarm_gate(session_id)
-        return
+        return None
 
-    if mentions(event.get("tool_input"), gate["plan"]):
-        disarm_gate(session_id)
-        return
+    if is_plan_read(event, gate):
+        record_read(event, gate)
+        return None
 
     same_batch = now - gate.get("batch_started_at", 0) < GATE_BATCH_WINDOW_S
     denials = int(gate.get("denials", 0)) + (0 if same_batch else 1)
@@ -232,13 +237,21 @@ def main() -> None:
             f"You still have not read {gate['plan']}",
             file=sys.stderr,
         )
-        return
+        return None
 
     gate["denials"] = denials
     if not same_batch:
         gate["batch_started_at"] = now
     write_atomically(gate_file(session_id), json.dumps(gate).encode())
-    deny(denial_reason(gate))
+    return denial_reason(gate)
+
+
+def main() -> None:
+    """Allow or deny one tool call based on the shared gates."""
+    event = json.load(sys.stdin)
+    refusal = pre_tool_refusal(event)
+    if refusal:
+        deny(refusal)
 
 
 if __name__ == "__main__":

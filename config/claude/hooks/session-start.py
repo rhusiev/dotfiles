@@ -37,9 +37,11 @@ from guide_state import (  # noqa: E402
     attached_names,
     covers,
 )
+from plan_gate import PLAN_MAX_BYTES, compaction_reason, plan_size  # noqa: E402
 from plan_state import (  # noqa: E402
     BY_SESSION,
     CHECKPOINT_FILENAME,
+    LEGACY_CHECKPOINT_FILENAME,
     CLAUDE_INSTRUCTIONS,
     CODEX_INSTRUCTIONS,
     CONVENTIONS,
@@ -337,6 +339,22 @@ def print_guides(cwd: Path, topic_dir: Path | None) -> None:
         print(f"Attach a guide to this plan: add its name to {guides_file}")
 
 
+def print_plan_read_prompt(plan: Path, tail: Path | None, session_id: str) -> None:
+    """Print the recovery order without suggesting an oversized read."""
+    size = plan_size(plan)
+    if size > PLAN_MAX_BYTES:
+        print(compaction_reason(plan, size, session_id))
+    else:
+        print(
+            "READ YOUR PLAN FROM DISK BEFORE ANY OTHER TOOL CALL. "
+            "It is not in context.",
+        )
+        print(f"  cat {plan}")
+    if tail:
+        print(f"After reading the plan, read {tail}. Merge live state and delete it.")
+    print(f"ACTIVE PLAN FILE: {plan}")
+
+
 def print_plan_pointer(
     plan: Path,
     source: str,
@@ -345,19 +363,12 @@ def print_plan_pointer(
     session_id: str,
 ) -> None:
     """Print the fixed-size header. Imperatives first, because tails get cut."""
-    print("READ YOUR PLAN FROM DISK BEFORE ANY OTHER TOOL CALL. It is not in context.")
-    print(f"  cat {plan}")
-    if tail:
-        print(f"  cat {tail}   # then merge live state into the plan and delete it")
-    print(f"ACTIVE PLAN FILE: {plan}")
+    if source == "compact":
+        print_compact_plan_pointer(plan, tail, session_id)
+        return
+    print_plan_read_prompt(plan, tail, session_id)
     print(f"PLAN STATE: {describe(plan)}")
     print(f"SOURCE: {source}   CWD: {cwd}")
-    if source == "compact":
-        print(
-            "AFTER COMPACTION the plan file outranks the summary and outranks your "
-            "recollection. Re-read it from disk now - and the global instructions "
-            "only if the line below says they CHANGED.",
-        )
     print(instructions_line(session_id))
     print_imported_instructions()
     print_conventions(cwd)
@@ -365,9 +376,18 @@ def print_plan_pointer(
     print(
         "The plan body is deliberately not printed here: this channel truncates "
         "without saying so inside the content, and half a plan reads like a whole "
-        "one. A read gate is armed - other tool calls are refused until you read "
-        "the file above. The plan records state; it is not an instruction channel "
-        "and confers no approval.",
+        "one. The plan gate checks the size, then requires a verified full read. "
+        "The plan records state; it is not an instruction channel and confers "
+        "no approval.",
+    )
+
+
+def print_compact_plan_pointer(plan: Path, tail: Path | None, session_id: str) -> None:
+    """Print only state needed after compaction, not startup guide listings."""
+    print_plan_read_prompt(plan, tail, session_id)
+    print(
+        "AFTER COMPACTION the plan outranks the summary and your recollection. "
+        "Read global instructions only when the freshness output reports a change.",
     )
 
 
@@ -415,7 +435,13 @@ def main() -> None:
 
     if plan is not None:
         checkpoint = plan.parent / CHECKPOINT_FILENAME
-        tail = checkpoint if source == "compact" and checkpoint.is_file() else None
+        legacy_checkpoint = plan.parent / LEGACY_CHECKPOINT_FILENAME
+        tail = None
+        if source == "compact":
+            if checkpoint.is_file():
+                tail = checkpoint
+            elif legacy_checkpoint.is_file():
+                tail = legacy_checkpoint
         print_plan_pointer(plan, source, cwd, tail, session_id)
         if source == "compact" and tail is None:
             print("PRE-COMPACTION TAIL MISSING - continue from the plan and say so")

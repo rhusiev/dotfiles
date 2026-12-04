@@ -8,6 +8,8 @@ import importlib.util
 import io
 import json
 import os
+import pwd
+import runpy
 from pathlib import Path
 import sys
 import tempfile
@@ -19,6 +21,8 @@ FAKE_OPENCODE = '''#!/usr/bin/env python3
 """Fake `opencode run`: JSON lines on stdout, argv log for resume checks."""
 import json
 import os
+import pwd
+import runpy
 import sys
 
 args = sys.argv[1:]
@@ -60,7 +64,13 @@ class AgentWorkerTest(unittest.TestCase):
         self.cwd = self.base / "work"
         self.cwd.mkdir()
         self.module = load_worker_module()
-        self.module.ROOT = self.workers
+        self.module.ROOT = self.module.DEFAULT_ROOT = self.workers
+        self.caps = self.base / "agent-caps.json"
+        self.caps.write_text(json.dumps({"opencode": 1}))
+        patch = mock.patch.multiple("agent_caps", CAPS=self.caps, SLOTS=self.base / "slots.json")
+        patch.start()
+        self.addCleanup(patch.stop)
+        (self.base / "slots.json").write_text("{}")
         self.module.POLL_S = 0.05
         self.module.SESSION_WAIT_S = 20
         self.environment = mock.patch.dict(os.environ, {
@@ -104,6 +114,164 @@ class AgentWorkerTest(unittest.TestCase):
         if not self.log.exists():
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_missing_caps_refuse_send_and_run(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        self.caps.unlink()
+        for verb in ("send", "run"):
+            with self.subTest(verb=verb):
+                code, _, error = self.run_cli(verb, "oc", "hello", "--force")
+                self.assertEqual(code, 1)
+                self.assertIn("ask the user to configure agent caps", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_live_turn_counts_and_dead_turn_does_not(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        other = self.workers / "other"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
+        pid = other / "turn.pid"
+        pid.write_text(str(os.getpid()))
+        code, _, error = self.run_cli("run", "oc", "hello", "--force")
+        self.assertEqual(code, 1)
+        self.assertIn("opencode 1/1 busy", error)
+        self.assertEqual(self.calls(), [])
+        pid.write_text("99999999")
+        self.assertEqual(self.run_cli("run", "oc", "hello")[0], 0)
+
+    def test_denied_ps_counts_live_turn_without_blocking_below_cap(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        other = self.workers / "other"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
+        (other / "turn.pid").write_text(str(os.getpid()))
+        with mock.patch.object(self.module.subprocess, "run", side_effect=PermissionError):
+            code, _, error = self.run_cli("run", "oc", "first")
+            self.assertEqual(code, 1)
+            self.assertIn("opencode 1/1 busy", error)
+            self.caps.write_text(json.dumps({"opencode": 2}))
+            code, _, error = self.run_cli("run", "oc", "second")
+            self.assertEqual(code, 0, error)
+        self.assertEqual(self.wait()[0], 0)
+
+    def test_unreadable_pid_record_refuses_without_crashing(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        other = self.workers / "other"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
+        pid_file = other / "turn.pid"
+        read_text = Path.read_text
+
+        def guarded_read(path: Path, *args, **kwargs) -> str:
+            if path == pid_file:
+                raise PermissionError(f"unreadable PID record: {path}")
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", guarded_read):
+            code, _, error = self.run_cli("send", "oc", "first")
+        self.assertEqual(code, 1)
+        self.assertIn("unreadable PID record", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_worker_counts_legacy_native_reservations_without_expiry(self) -> None:
+        import agent_caps
+
+        self.caps.write_text(json.dumps({"codex": 1}))
+        self.assertEqual(self.run_cli("init", "cx", "--backend", "codex",
+                                      "--cwd", str(self.cwd))[0], 0)
+        agent_caps.save_slots({
+            "legacy": {**agent_caps.new_slot("codex", "spawn_agent"), "reserved_at": 1},
+        })
+        code, _, error = self.run_cli("send", "cx", "work")
+        self.assertEqual(code, 1)
+        self.assertIn("codex 1/1 busy", error)
+
+    def test_launch_interruption_before_pid_registration_holds_capacity(self) -> None:
+        import agent_caps
+
+        self.assertEqual(self.init()[0], 0)
+        with (
+            mock.patch.object(self.module.subprocess, "Popen", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.run_cli("send", "oc", "first")
+        self.assertEqual([slot["kind"] for slot in agent_caps.load_slots().values()],
+                         ["opencode"])
+        code, _, error = self.run_cli("send", "oc", "second", "--force")
+        self.assertEqual(code, 1)
+        self.assertIn("opencode 1/1 busy", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_failed_spawn_releases_only_its_reservation(self) -> None:
+        import agent_caps
+
+        for backend in ("claude", "codex"):
+            with self.subTest(backend=backend):
+                env = f"AGENT_WORKER_{backend.upper()}"
+                self.caps.write_text(json.dumps({backend: 1}))
+                self.assertEqual(self.run_cli("init", backend, "--backend", backend,
+                                              "--cwd", str(self.cwd))[0], 0)
+                other = {"other": agent_caps.new_slot("copilot", "Agent")}
+                agent_caps.save_slots(other)
+                with mock.patch.dict(os.environ, {env: str(self.base / "missing")}):
+                    code, _, error = self.run_cli("send", backend, "work")
+                self.assertEqual(code, 1)
+                self.assertIn("No such file", error)
+                self.assertEqual(agent_caps.load_slots(), other)
+
+    def test_invalid_opencode_prompt_releases_only_its_reservation(self) -> None:
+        import agent_caps
+
+        self.assertEqual(self.init()[0], 0)
+        other = {"other": agent_caps.new_slot("copilot", "Agent")}
+        agent_caps.save_slots(other)
+        prompt = self.base / "invalid-prompt.txt"
+        prompt.write_bytes(b"hello\x00world")
+
+        code, _, error = self.run_cli("send", "oc", f"@{prompt}")
+
+        self.assertEqual(code, 1)
+        self.assertIn("embedded null byte", error)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(agent_caps.load_slots(), other)
+        code, _, error = self.run_cli("run", "oc", "valid", "--force")
+        self.assertEqual(code, 0, error)
+        self.assertEqual([args[-1] for args in self.calls()], ["valid"])
+
+    def test_codex_worker_disables_native_delegation_on_start_and_resume(self) -> None:
+        name = "cx"
+        self.assertEqual(self.run_cli("init", name, "--backend", "codex",
+                                      "--cwd", str(self.cwd))[0], 0)
+        directory, config = self.module.worker(name)
+        with mock.patch.dict(os.environ, {"AGENT_WORKER_CODEX": "fixture"}):
+            self.assertIn("agents.enabled=false", self.module.turn_command(
+                config, directory, 1, "work",
+            ))
+            (directory / "session_id").write_text("fixture-session")
+            self.assertIn("agents.enabled=false", self.module.turn_command(
+                config, directory, 2, "work",
+            ))
+
+    def test_empty_ledger_denies_admission(self) -> None:
+        self.assertEqual(self.init()[0], 0)
+        (self.base / "slots.json").write_text("")
+        code, _, error = self.run_cli("send", "oc", "first")
+        self.assertEqual(code, 1)
+        self.assertIn("Refused:", error)
+        self.assertEqual(self.calls(), [])
+
+    def test_alternate_home_cannot_move_policy_or_worker_admission(self) -> None:
+        hook = Path(self.module.__file__).resolve().parents[1] / "hooks/agent_caps.py"
+        with mock.patch.dict(os.environ, {"HOME": str(self.base)}):
+            policy = runpy.run_path(str(hook))
+            worker = load_worker_module()
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.assertEqual(policy["CAPS"], real_home / ".config/agent-caps.json")
+        self.assertEqual(policy["SLOTS"], real_home / ".local/state/pt-agent-slots.json")
+        self.assertEqual(worker.DEFAULT_ROOT, real_home / ".local/share/ai-sessions/.workers")
+        self.module.ROOT = self.base / "legacy"
+        error = self.run_cli("send", "oc", "test")[2]
+        self.assertIn("AGENT_WORKER_HOME selects legacy state only", error)
 
     def test_paid_model_is_refused_without_allow_paid(self) -> None:
         """A paid model id stops init before any state is written."""

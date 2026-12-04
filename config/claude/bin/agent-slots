@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Inspect or maintain the machine-local agent slot ledger."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+from agent_caps import init_slots, load_caps, load_slots, recover_slot, slot_lock
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse status and user maintenance commands."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("status")
+    initialize = commands.add_parser("init")
+    initialize.add_argument("--confirm-drained", action="store_true", required=True,
+                            help="confirm all work and pending launches have stopped")
+    recover = commands.add_parser("recover")
+    recover.add_argument("key", help="exact reservation ID from status")
+    recover.add_argument("--confirm-stopped", action="store_true", required=True,
+                         help="confirm this turn and its pending launch have stopped")
+    return parser.parse_args()
+
+
+def main() -> None:
+    """Use the same lock as admission for inspection and maintenance."""
+    args = parse_args()
+    try:
+        with slot_lock():
+            caps = load_caps()
+            if args.command == "init":
+                init_slots(caps)
+                print("Initialized agent slot ledger.")
+                return
+            if args.command == "recover":
+                recover_slot(args.key, caps)
+                print(f"Released {args.key}.")
+                return
+            slots = load_slots()
+            for backend in sorted(caps.keys() | {slot["kind"] for slot in slots.values()}):
+                held = {key: slot for key, slot in slots.items() if slot["kind"] == backend}
+                print(f"{backend}: {len(held)}/{caps.get(backend, 'unset')}")
+                for key, slot in held.items():
+                    print(f"  {key} {slot['task']} since {slot['t']}")
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit(f"Refused: {error}")
+
+
+if __name__ == "__main__":
+    main()
