@@ -35,7 +35,7 @@ Use `HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew uninstall macis
 3. Keep configured delays and polling tick counts separate from measured elapsed time
 
 ## AI agents
-Claude, Codex and Copilot share `config/claude/CLAUDE.md` (= `config/codex/AGENTS.md`) and the hooks in `config/claude/hooks`.
+Claude, Codex and Copilot share `config/claude/CLAUDE.md` (`config/codex/AGENTS.md` is a symlink to it) and the hooks in `config/claude/hooks`.
 OpenCode loads the same file through `~/.config/opencode/AGENTS.md` and uses its own plan-gate plugin in `config/opencode/plugins`. Its config, agents and plugin source are tracked, while `config/opencode/service.json` and the installed `node_modules` stay local
 Copilot's portable mappings, adapters and custom agents live in `config/copilot`
 Codex's default active configuration is `~/.codex`, not `~/.config/codex`
@@ -67,7 +67,6 @@ The [shared entry point](config/claude/CLAUDE.md#read-by-task-not-at-startup) na
 Before landing instruction changes, check the tracked, always-loaded Copilot text from the repository root. The 17 KiB review threshold leaves a little room for core rules. Move task details into references instead of raising it. This counts source bytes, not runtime tokens. It excludes machine-local `work.md` and conditionally read files
 
 ```sh
-cmp config/claude/CLAUDE.md config/codex/AGENTS.md &&
 test "$(cat config/claude/CLAUDE.md config/claude/ste.md config/copilot/copilot-instructions.md | wc -c)" -le 17408
 ```
 
@@ -76,17 +75,15 @@ test "$(cat config/claude/CLAUDE.md config/claude/ste.md config/copilot/copilot-
 Requirements: Python 3.10 or later and Git. The state locks use POSIX `flock` on Linux and macOS. Windows needs a state-lock adapter. The execution helper supports Linux and macOS process groups, not Windows.
 Use one checkout for the shared policy, hooks and runtime adapters. Do not install over another session's live configuration without checking its current bytes. Use a session whose workspace includes the target checkout. A permission prompt does not expand that workspace. Allow old callbacks to finish before updating their shared state protocol.
 
-1. Compare `config/claude/CLAUDE.md` with `config/codex/AGENTS.md` using `cmp`.
-2. Install the files in `config/claude/reference/` under `~/.config/claude/reference/` before updating any entry point. All four runtimes read topics from that path. Install the rest of `config/claude` at `~/.config/claude`. Preserve the untracked `work.md`. Do not add the topic files to startup imports, runtime instruction globs or `~/.copilot/instructions/`.
-3. Link `~/.claude` to `~/.config/claude` when Claude uses its default directory.
-4. Install the Codex mirror and adapters at the active `CODEX_HOME`, normally `~/.codex`.
-5. Merge the hook registrations from `config/claude/settings.json` and `config/codex/hooks.json` with existing registrations.
-6. Copy `config/copilot` to the corresponding paths under `~/.copilot`.
-7. Keep `~/.copilot/instructions/claude.instructions.md` as a symlink to `~/.config/claude/CLAUDE.md`.
-8. Link `work.instructions.md` and `ste.instructions.md` in that directory to the shared modules.
-9. Keep machine-specific content in the untracked `work.md`.
-10. Start disposable sessions in each runtime and check the coverage in the agent controls reference before relying on enforcement.
+1. Install the files in `config/claude/reference/` under `~/.config/claude/reference/` before updating any entry point. All four runtimes read topics from that path. Install the rest of `config/claude` at `~/.config/claude`. Preserve the untracked `work.md`. Do not add the topic files to startup imports, runtime instruction globs or `~/.copilot/instructions/`.
+2. Link `~/.claude` to `~/.config/claude` when Claude uses its default directory.
+3. Install the Codex adapters at the active `CODEX_HOME`, normally `~/.codex`, and link its `AGENTS.md` to `~/.config/claude/CLAUDE.md`.
+4. Merge the hook registrations from `config/claude/settings.json` and `config/codex/hooks.json` with existing registrations.
+5. Copy `config/copilot` to the corresponding paths under `~/.copilot`.
+6. Keep `~/.copilot/instructions/claude.instructions.md` as a symlink to `~/.config/claude/CLAUDE.md`.
+7. Link `work.instructions.md` and `ste.instructions.md` in that directory to the shared modules.
+8. Keep machine-specific content in the untracked `work.md`.
+9. Start disposable sessions in each runtime and check the coverage in the agent controls reference before relying on enforcement.
 
-On systems that link `~/.config/codex` and `~/.codex`, update the shared target once. On systems with a separate active copy, synchronize `~/.codex/AGENTS.md`.
 Do not replace an existing Codex or Copilot directory to install these files. The move scripts do not install Copilot or migrate separate runtime copies.
-Before replacing a live file, compare its hash with the reviewed original. Stop on a mismatch. Apply only the task delta when the checkout has staged or unstaged work. Preserve the index, unrelated files, symlinks and executable modes. Patches preserve executable bits, not every POSIX permission. Restore the reviewed modes after a task overlay. Repeat `cmp` against the active Codex copy after installation.
+Before replacing a live file, compare its hash with the reviewed original. Stop on a mismatch. Apply only the task delta when the checkout has staged or unstaged work. Preserve the index, unrelated files, symlinks and executable modes. Patches preserve executable bits, not every POSIX permission. Restore the reviewed modes after a task overlay.

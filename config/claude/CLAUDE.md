@@ -60,7 +60,7 @@ Before reasoning, drafting, delegating or acting on a task, read its topics in `
 ## Shared configuration
 
 - Employer and machine details go in `work.md`, never public dotfiles. Each machine has its own, untracked by dotfiles. On a synced machine, `~/.config/claude/work.md` is a symlink into its guides repository. A cloud session gets the work.md of the machine whose guides it clones: apply only what fits there. Transferable rules go in these files
-- When changing these files: compare authorized existing copies, keep Claude and Codex byte-identical, keep the Copilot and OpenCode symlinks, review the runtime mappings. Install topic files in the shared reference directory before switching an entry point. Never replace another checkout's live edits
+- When changing these files: compare authorized existing copies, keep the Codex, Copilot and OpenCode symlinks, review the runtime mappings. Install topic files in the shared reference directory before switching an entry point. Never replace another checkout's live edits
 
 @work.md
 @ste.md
