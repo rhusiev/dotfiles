@@ -33,6 +33,8 @@ Reserve before launch. A queued turn can lack a PID. One exact delivery clears t
 
 `agent-slots status` shows raw reservations, not necessarily distinct workers. `agent-worker unread` identifies completed headless turns not yet consumed. A cap change requires the user's approval. Maintenance affecting other workers requires confirmation that their turns and queued work stopped
 
+If the original coordinator stopped checking, read `get_sessions_status` in the sending session. A newer host result must explicitly list the idle child under the original coordinator. It does not replace the exact completion receipt. A child missing from a peer's list is not proof of archival
+
 ## Hook maintenance
 
 Check the installed runtime, not just the checkout. Preserve shared settings, permissions, locks, registration and symlinks. Before installation, compare the live bytes with the reviewed base. Use the dotfiles README for install steps. Test the original fault and its ordinary success case, then distinguish fixture coverage from a verified live callback

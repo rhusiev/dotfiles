@@ -265,10 +265,11 @@ class ClaudeParityTest(unittest.TestCase):
 
     def desktop_status(
         self, call: str, stamp: str, state: str, listed: bool = True,
+        reader: str = SESSION, coordinator: str = SESSION,
     ) -> None:
         row = {
             "id": RUNTIME if listed else CHILD, "activity": {"status": state},
-            "coordinating_creator_session_id": SESSION, "is_running": False,
+            "coordinating_creator_session_id": coordinator, "is_running": False,
             "awaiting_user_input": False, "awaiting_plan_approval": False,
         }
         self.transcript(
@@ -279,7 +280,39 @@ class ClaudeParityTest(unittest.TestCase):
                 "toolCallId": call, "success": True,
                 "result": {"content": json.dumps({"sessions": [row]})},
             }},
+            session=reader,
         )
+
+    def test_peer_status_needs_exact_completed_input_and_explicit_owned_idle_row(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("original")
+        self.desktop_status("owner", "2026-12-04T09:49:00.000Z", "busy")
+        child = self.desktop_turn("original", completion=False)
+        peer = "00000000-0000-4000-8000-000000000004"
+        self.hook("sessionStart", source="startup", sessionId=peer)
+
+        def attempt(call: str) -> dict:
+            return self.hook("preToolUse", sessionId=peer, toolName="functions.send_session_message",
+                             toolCallId=call, toolArgs=json.dumps({"session_id": CHILD, "message": "Next"}))
+
+        def status(call: str, stamp: str = "2026-12-04T09:52:00.000Z", **kw) -> None:
+            self.desktop_status(call, stamp, kw.pop("state", "idle"), reader=peer, **kw)
+
+        status("unfinished")
+        self.assertIn("1/1 busy", str(attempt("no-completion")))
+        child.unlink()
+        self.desktop_turn("original")
+        status("stale", "2026-12-04T09:49:59.000Z")
+        self.assertIn("1/1 busy", str(attempt("no-fresh-read")))
+        status("omitted", listed=False)
+        self.assertIn("1/1 busy", str(attempt("no-archive-inference")))
+        status("wrong-owner", coordinator=peer)
+        self.assertIn("1/1 busy", str(attempt("wrong-relationship")))
+        status("busy", state="busy")
+        self.assertIn("1/1 busy", str(attempt("not-idle")))
+        status("idle")
+        self.assertEqual(attempt("next-turn"), {})
+        self.assertNotIn(f"{KEY}:original", json.loads(self.ledger.read_text()))
 
     def test_desktop_reclaims_only_after_task_complete_and_idle(self) -> None:
         self.set_cap(1)

@@ -298,14 +298,14 @@ def desktop_kickoff(events: tuple[dict, dict] | None) -> tuple[str, str] | None:
     return (receipt[1], prompt) if receipt else None
 
 
-def desktop_idle(owner: str) -> DesktopStatus:
-    """Use the last complete status read, with its start time as a lower bound.
+def desktop_idle(owner: str, reader: str) -> DesktopStatus:
+    """Use the reader's last complete status read, filtered to the dispatch owner.
 
     Returns the read time, the idle children and every listed child. A child
     that finished and was archived is absent from the list.
     """
     none = (0.0, {}, frozenset())
-    raw = desktop_records(owner, TRANSCRIPT_TAIL_BYTES)
+    raw = desktop_records(reader, TRANSCRIPT_TAIL_BYTES)
     # The post-tool hook receives an elided result. The host writes the full
     # result after that hook ends.
     events = desktop_events(raw)
@@ -380,7 +380,9 @@ def child_proof(slot: dict, runtime: str, message: str) -> dict:
     return proof
 
 
-def desktop_terminal(slot: dict, snapshots: dict[str, DesktopStatus]) -> bool:
+def desktop_terminal(
+    slot: dict, snapshots: dict[tuple[str, str], DesktopStatus], reader: str,
+) -> bool:
     if not slot.get("call"):
         return False
     task = slot.get("task")
@@ -402,22 +404,27 @@ def desktop_terminal(slot: dict, snapshots: dict[str, DesktopStatus]) -> bool:
         if not dispatch:
             return False
     elif task == "send_session_message":
-        dispatch = None
+        dispatch = desktop_dispatch(slot)
     else:
         return False
-    owner = slot["owner"]
-    if owner not in snapshots:
-        snapshots[owner] = desktop_idle(owner)
-    read_at, idle, listed = snapshots[owner]
-    if task == "send_session_message":
-        if not listed:
-            slot["missing"] = f"fresh get_sessions_status from reservation owner {owner}"
-            return False
-        dispatch = desktop_dispatch(slot)
     if not dispatch:
         return False
+    owner = slot["owner"]
+
+    def snapshot(source: str) -> DesktopStatus:
+        key = (owner, source)
+        if key not in snapshots:
+            snapshots[key] = desktop_idle(owner, source)
+        return snapshots[key]
+
+    read_at, idle, listed = snapshot(owner)
     runtime = dispatch[0]
-    slot["missing"] = "fresh owner status showing idle or archived child"
+    if reader != owner:
+        peer_at, peer_idle, peer_listed = snapshot(reader)
+        # A scoped peer list cannot prove archival. Only use an explicit row.
+        if runtime in peer_listed and peer_at >= read_at:
+            read_at, idle, listed = peer_at, peer_idle, peer_listed
+    slot["missing"] = "fresh status naming the idle child and its coordinator, or owner archive evidence"
     if runtime not in idle and not (listed and runtime not in listed):
         return False
     proof = child_proof(slot, *dispatch)
@@ -506,11 +513,11 @@ def reserve(event: dict) -> str | None:
         previous = json.dumps(slots)
         if key in slots:
             return "This Copilot request already holds a slot."
-        snapshots: dict[str, DesktopStatus] = {}
+        snapshots: dict[tuple[str, str], DesktopStatus] = {}
         remaining = {
             key: slot for key, slot in slots.items()
             if slot["kind"] != "copilot" or not (
-                terminal(slot) or desktop_terminal(slot, snapshots)
+                terminal(slot) or desktop_terminal(slot, snapshots, owner)
             )
         }
         target = args["session_id"] if tool == "send_session_message" else None
