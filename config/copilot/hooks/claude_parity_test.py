@@ -22,6 +22,7 @@ SHARED_HOOKS = Path(os.environ.get(
 SESSION = "00000000-0000-4000-8000-000000000001"
 KEY = f"copilot-{SESSION}"
 CHILD = "00000000-0000-4000-8000-000000000002"
+RUNTIME = "00000000-0000-4000-8000-000000000003"
 # Override the password database in fixture processes, not the production hook.
 FIXTURE_RUNNER = """
 import os, pwd, runpy, sys
@@ -149,6 +150,118 @@ class ClaudeParityTest(unittest.TestCase):
     def pre_work(self, tool: str, call: str, **args: object) -> dict:
         return self.hook("preToolUse", toolName=f"functions.{tool}", toolCallId=call,
                          toolArgs=json.dumps(args), agentId="parent")
+
+    def desktop_send(self, call: str) -> Path:
+        """Record a Desktop send whose receipt names a distinct runtime ID."""
+        args = {"session_id": CHILD, "message": "Do the work"}
+        path = self.transcript({"type": "tool.execution_start", "data": {
+            "toolName": "send_session_message", "toolCallId": call, "arguments": args,
+        }})
+        self.assertEqual(self.pre_work("send_session_message", call, **args), {})
+        self.transcript({"type": "tool.execution_complete", "data": {
+            "toolCallId": call, "success": True, "result": {"content": (
+                "Message accepted for priority delivery to session Child.\n"
+                f"Session ID: {RUNTIME}."
+            )},
+        }})
+        return path
+
+    def desktop_turn(
+        self, call: str, *, owner: str = SESSION, completion: bool = True,
+    ) -> Path:
+        """Link the delivery envelope and the child's task-complete event."""
+        def event(kind: str, data: dict, **fields: str) -> dict:
+            return {"type": kind, "timestamp": "2026-12-04T09:50:00.001Z",
+                    "data": data, **fields}
+
+        return self.transcript(
+            event("session.start", {"sessionId": RUNTIME}),
+            event("user.message", {
+                "source": f"agent-{owner}", "messageId": "input",
+                "interactionId": "interaction", "content": "Do the work",
+                "hasSubmittedTask": True,
+                "transformedContent": (
+                    "<cross_session_message>\n"
+                    f"from_session_id: {owner}\nsource_tool_call_id: {call}\n"
+                    "</cross_session_message>\n\nDo the work"
+                ),
+            }),
+            event("assistant.message", {
+                "originatingMessageId": "input", "interactionId": "interaction",
+                "toolRequests": [{"name": "task_complete", "toolCallId": "finish"}],
+            }),
+            event("tool.execution_complete", {
+                "toolCallId": "finish", "interactionId": "interaction", "success": True,
+            }, id="completed"),
+            event("session.task_complete" if completion else "assistant.turn_end",
+                  {"success": True}, parentId="completed"),
+            session=RUNTIME,
+        )
+
+    def desktop_status(self, call: str, stamp: str, state: str) -> None:
+        row = {
+            "id": RUNTIME, "activity": {"status": state},
+            "coordinating_creator_session_id": SESSION, "is_running": False,
+            "awaiting_user_input": False, "awaiting_plan_approval": False,
+        }
+        self.transcript(
+            {"type": "tool.execution_start", "timestamp": stamp, "data": {
+                "toolName": "get_sessions_status", "toolCallId": call,
+            }},
+            {"type": "tool.execution_complete", "data": {
+                "toolCallId": call, "success": True,
+                "result": {"content": json.dumps({"sessions": [row]})},
+            }},
+        )
+
+    def test_desktop_reclaims_only_after_task_complete_and_idle(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        self.desktop_status("queued", "2026-12-04T09:49:00.000Z", "idle")
+        self.assertEqual(self.pre_work("task", "still-queued")["permissionDecision"], "deny")
+        path = self.desktop_turn("send", completion=False)
+        self.desktop_status("intermediate", "2026-12-04T09:51:00.000Z", "idle")
+        self.assertEqual(self.pre_work("task", "still-working")["permissionDecision"], "deny")
+        path.unlink()
+        self.desktop_turn("send")
+        self.desktop_status("stale", "2026-12-04T09:49:00.000Z", "idle")
+        self.assertEqual(self.pre_work("task", "stale-status")["permissionDecision"], "deny")
+        self.desktop_status("busy", "2026-12-04T09:51:00.000Z", "busy")
+        self.assertEqual(self.pre_work("task", "still-busy")["permissionDecision"], "deny")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            calls = list(executor.map(lambda call: self.pre_work("task", call), ("one", "two")))
+        self.assertEqual(sum(call == {} for call in calls), 1)
+        self.assertNotIn(f"{KEY}:send", json.loads(self.ledger.read_text()))
+
+    def test_desktop_legacy_slot_rejects_unrelated_or_incomplete_delivery(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        slots = json.loads(self.ledger.read_text())
+        slots[f"{KEY}:send"]["position"] = None
+        self.ledger.write_text(json.dumps(slots))
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        for call, owner in (("other", SESSION), ("send", CHILD)):
+            with self.subTest(call=call, owner=owner):
+                path = self.desktop_turn(call, owner=owner)
+                self.assertEqual(self.pre_work("task", "next")["permissionDecision"], "deny")
+                path.unlink()
+        path = self.desktop_turn("send")
+        original = path.read_bytes()
+        path.write_bytes(original + b'{"incomplete":')
+        self.assertEqual(self.pre_work("task", "partial")["permissionDecision"], "deny")
+        path.write_bytes(original)
+        self.assertEqual(self.pre_work("task", "next"), {})
+
+    def test_desktop_keeps_reservation_if_parent_transcript_is_replaced(self) -> None:
+        self.set_cap(1)
+        path = self.desktop_send("send")
+        self.desktop_turn("send")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        replacement = path.with_suffix(".old")
+        path.rename(replacement)
+        path.write_bytes(replacement.read_bytes())
+        self.assertEqual(self.pre_work("task", "next")["permissionDecision"], "deny")
 
     def test_lost_ledger_denies_admission(self) -> None:
         self.set_cap(1)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,8 +14,17 @@ import agent_caps
 SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
+DESKTOP_TRANSCRIPT_BYTES = 8 * TRANSCRIPT_TAIL_BYTES
 SESSION_DISPATCH = {"create_session", "send_session_message"}
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+DESKTOP_RECEIPT = re.compile(
+    rf"Message accepted for priority delivery to session [^\n]+\n"
+    rf"Session ID: ({SESSION_ID.pattern})\.\s*",
+)
+DESKTOP_ENVELOPE = re.compile(
+    r"^<cross_session_message>\n(.*?)\n</cross_session_message>\n\n",
+    re.MULTILINE | re.DOTALL,
+)
 
 
 def call_id(event: dict) -> str:
@@ -177,6 +187,197 @@ def terminal(slot: dict) -> bool:
     )
 
 
+def desktop_records(session: str, limit: int, *, complete: bool = False) -> bytes:
+    """Read whole records, or refuse a partial child transcript."""
+    path = transcript_path(session)
+    try:
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            start = max(0, info.st_size - limit)
+            if start and complete:
+                return b""
+            if start:
+                stream.seek(start - 1)
+            aligned = start == 0 or stream.read(1) == b"\n"
+            data = stream.read(info.st_size - start)
+        if complete:
+            current = path.stat()
+            if (not os.path.samestat(info, current) or current.st_size != info.st_size
+                    or current.st_mtime_ns != info.st_mtime_ns or not data.endswith(b"\n")):
+                return b""
+    except FileNotFoundError:
+        return b""
+    return data if aligned else data.partition(b"\n")[2]
+
+
+def desktop_events(raw: bytes, match: bytes = b"") -> list[tuple[dict, dict]]:
+    """Decode root events. A malformed matching record invalidates the proof."""
+    events = []
+    try:
+        for line in raw.split(b"\n")[:-1]:
+            if match not in line:
+                continue
+            record = json.loads(line)
+            if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
+                return []
+            if record.get("agentId") is None:
+                events.append((record, record["data"]))
+    except (ValueError, UnicodeError):
+        return []
+    return events
+
+
+def desktop_time(record: dict) -> float | None:
+    stamp = record.get("timestamp")
+    if not isinstance(stamp, str) or not stamp.endswith("Z"):
+        return None
+    try:
+        return datetime.fromisoformat(stamp[:-1] + "+00:00").timestamp()
+    except ValueError:
+        return None
+
+
+def desktop_dispatch(slot: dict) -> tuple[str, str] | None:
+    """Match the reserved call to the runtime named in its acceptance receipt."""
+    if slot.get("position") is None:
+        raw = desktop_records(slot["owner"], DESKTOP_TRANSCRIPT_BYTES)
+    else:
+        prefix, tail = transcript_window(slot, around_write=True)
+        raw = prefix + tail
+    starts, results = [], []
+    for record, data in desktop_events(raw, slot["call"].encode()):
+        if data.get("toolCallId") != slot["call"]:
+            continue
+        if record.get("type") == "tool.execution_start":
+            starts.append(data)
+        elif record.get("type") == "tool.execution_complete":
+            results.append(data)
+    if len(starts) != 1 or len(results) != 1:
+        return None
+    args = starts[0].get("arguments")
+    result = results[0].get("result")
+    if (starts[0].get("toolName") != "send_session_message" or not isinstance(args, dict)
+            or args.get("session_id") != slot.get("target")
+            or not isinstance(args.get("message"), str) or not args["message"]
+            or results[0].get("success") is not True or not isinstance(result, dict)):
+        return None
+    content = result.get("content")
+    receipt = DESKTOP_RECEIPT.fullmatch(content) if isinstance(content, str) else None
+    return (receipt[1], args["message"]) if receipt else None
+
+
+def desktop_idle(owner: str) -> dict[str, float]:
+    """Use the last complete status read, with its start time as a lower bound."""
+    raw = desktop_records(owner, TRANSCRIPT_TAIL_BYTES)
+    # The post-tool hook receives an elided result. The host writes the full
+    # result after that hook ends.
+    events = desktop_events(raw)
+    request, at, results = None, None, []
+    for record, data in events:
+        if (record.get("type") == "tool.execution_start"
+                and data.get("toolName") == "get_sessions_status"):
+            request, at, results = data.get("toolCallId"), desktop_time(record), []
+        elif (request and data.get("toolCallId") == request
+                and record.get("type") == "tool.execution_complete"):
+            results.append(data.get("result") if data.get("success") is True else None)
+    if len(results) != 1:
+        return {}
+    result = results[0]
+    if at is None or not isinstance(result, dict) or not isinstance(result.get("content"), str):
+        return {}
+    try:
+        status = json.loads(result["content"])
+    except ValueError:
+        return {}
+    rows = status.get("sessions") if isinstance(status, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return {}
+    ids = [row.get("id") for row in rows]
+    if not all(isinstance(value, str) for value in ids) or len(set(ids)) != len(ids):
+        return {}
+    return {
+        row["id"]: at for row in rows
+        if row.get("coordinating_creator_session_id") == owner.removeprefix("copilot-")
+        and row.get("activity") == {"status": "idle"} and row.get("is_running") is False
+        and row.get("awaiting_user_input") is False
+        and row.get("awaiting_plan_approval") is False
+        and not row.get("was_interrupted") and not row.get("last_error")
+    }
+
+
+def desktop_delivery(slot: dict, data: dict, message: str) -> bool:
+    """Read the call ID from the host envelope, never from the message body."""
+    owner = slot["owner"].removeprefix("copilot-")
+    text = data.get("transformedContent")
+    if (data.get("source") != f"agent-{owner}" or data.get("content") != message
+            or data.get("hasSubmittedTask") is not True or not isinstance(text, str)):
+        return False
+    envelope = DESKTOP_ENVELOPE.search(text)
+    if not envelope or not text.startswith(message, envelope.end()):
+        return False
+    fields = envelope[1].splitlines()
+    expected = {"from_session_id: ": owner, "source_tool_call_id: ": slot["call"]}
+    return all(
+        [line for line in fields if line.startswith(key)] == [key + value]
+        for key, value in expected.items()
+    )
+
+
+def desktop_completed(
+    slot: dict, runtime: str, message: str, idle_at: float,
+) -> bool:
+    """Require a successful task completion for the exact consumed interaction."""
+    events = desktop_events(desktop_records(runtime, DESKTOP_TRANSCRIPT_BYTES, complete=True))
+    if (not events or events[0][0].get("type") != "session.start"
+            or events[0][1].get("sessionId") != runtime):
+        return False
+    origin = interaction = completed_call = None
+    requests = set()
+    done = False
+    for record, data in events:
+        kind = record.get("type")
+        if kind in {"user.message", "assistant.turn_start", "session.task_complete"}:
+            at = desktop_time(record)
+            if at is None or at >= idle_at:
+                return False
+        if kind == "user.message" and desktop_delivery(slot, data, message):
+            if origin is not None or not data.get("messageId") or not data.get("interactionId"):
+                return False
+            origin, interaction = data["messageId"], data["interactionId"]
+        elif origin and data.get("interactionId") == interaction:
+            if kind == "assistant.message" and data.get("originatingMessageId") == origin:
+                tools = data.get("toolRequests", [])
+                if not isinstance(tools, list):
+                    return False
+                requests.update(
+                    request["toolCallId"] for request in tools
+                    if isinstance(request, dict) and request.get("name") == "task_complete"
+                    and isinstance(request.get("toolCallId"), str)
+                )
+            elif (kind == "tool.execution_complete" and data.get("toolCallId") in requests
+                    and data.get("success") is True):
+                if completed_call is not None or not isinstance(record.get("id"), str):
+                    return False
+                completed_call = record["id"]
+        if (kind == "session.task_complete" and completed_call
+                and record.get("parentId") == completed_call and data.get("success") is True):
+            done = True
+    return done
+
+
+def desktop_terminal(slot: dict, snapshots: dict[str, dict[str, float]]) -> bool:
+    if slot.get("task") != "send_session_message" or not slot.get("call"):
+        return False
+    owner = slot["owner"]
+    if owner not in snapshots:
+        snapshots[owner] = desktop_idle(owner)
+    idle = snapshots[owner]
+    dispatch = desktop_dispatch(slot) if idle else None
+    return bool(dispatch and dispatch[0] in idle and desktop_completed(
+        slot, *dispatch, idle[dispatch[0]],
+    ))
+
+
 def dispatch_refusal(event: dict) -> str | None:
     """Limit queued turns to identifiable requests on the local host."""
     tool, args = event["tool_name"], event["tool_input"]
@@ -214,20 +415,31 @@ def reserve(event: dict) -> str | None:
         slots = agent_caps.load_slots()
         if key in slots:
             return "This Copilot request already holds a slot."
+        snapshots: dict[str, dict[str, float]] = {}
         remaining = {
             key: slot for key, slot in slots.items()
-            if slot["kind"] != "copilot" or not terminal(slot)
+            if slot["kind"] != "copilot" or not (
+                terminal(slot) or desktop_terminal(slot, snapshots)
+            )
         }
         target = args["session_id"] if tool == "send_session_message" else None
         if target and any(slot.get("target") == target for slot in remaining.values()):
-            refusal = f"Session {target} already has a queued-turn reservation."
+            refusal = (
+                f"Session {target} already has a queued-turn reservation. "
+                "If the child finished, read get_sessions_status before retrying."
+            )
         else:
             refusal = agent_caps.slot_refusal("copilot", caps, remaining)
+            if refusal and any(
+                slot["kind"] == "copilot" and slot.get("task") == "send_session_message"
+                for slot in remaining.values()
+            ):
+                refusal += " If a Desktop child finished, read get_sessions_status before retrying."
         if refusal:
             if remaining != slots:
                 agent_caps.save_slots(remaining)
             return refusal
-        position = None if tool in SESSION_DISPATCH else transcript_position(transcript_path(owner))
+        position = None if tool == "create_session" else transcript_position(transcript_path(owner))
         remaining[key] = {
             **agent_caps.new_slot("copilot", tool),
             "owner": owner, "call": call,
