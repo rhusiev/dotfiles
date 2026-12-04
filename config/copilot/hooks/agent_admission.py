@@ -12,6 +12,7 @@ import agent_caps
 
 SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
+WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
 SESSION_DISPATCH = {"create_session", "send_session_message"}
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -42,11 +43,11 @@ def transcript_position(path: Path) -> dict:
     return {"device": info.st_dev, "inode": info.st_ino, "offset": info.st_size}
 
 
-def transcript_tail(slot: dict) -> bytes:
-    """Read full lines from the pinned transcript or a late transcript."""
+def transcript_window(slot: dict, *, around_write: bool = False) -> tuple[bytes, bytes]:
+    """Read bounded full lines from the pinned or late transcript."""
     position = slot.get("position")
     if position is None or not slot.get("call"):
-        return b""
+        return b"", b""
     path = transcript_path(slot["owner"])
     try:
         with path.open("rb") as stream:
@@ -54,29 +55,99 @@ def transcript_tail(slot: dict) -> bytes:
             if position and (info.st_dev, info.st_ino) != (
                 position["device"], position["inode"],
             ):
-                return b""
+                return b"", b""
             offset = position.get("offset", 0)
-            start = max(offset, info.st_size - TRANSCRIPT_TAIL_BYTES)
-            if info.st_size <= start:
-                return b""
+            if around_write:
+                # The host logs the parent request before the admission hook.
+                start = max(0, offset - WRITE_REQUEST_LOOKBACK_BYTES)
+                end = min(info.st_size, offset + TRANSCRIPT_TAIL_BYTES)
+            else:
+                start = max(offset, info.st_size - TRANSCRIPT_TAIL_BYTES)
+                end = info.st_size
+            if end <= start or info.st_size <= offset:
+                return b"", b""
             if start:
                 stream.seek(start - 1)
             aligned = start == 0 or stream.read(1) == b"\n"
-            tail = stream.read(info.st_size - start)
+            prefix = stream.read(offset - start) if around_write else b""
+            tail = stream.read(end - max(start, offset))
     except FileNotFoundError:
-        return b""
-    return tail if aligned else tail.partition(b"\n")[2]
+        return b"", b""
+    if prefix:
+        if not prefix.endswith(b"\n"):
+            return b"", b""
+        return (prefix if aligned else prefix.partition(b"\n")[2]), tail
+    return b"", (tail if aligned else tail.partition(b"\n")[2])
+
+
+def is_single_write(data: dict, call: str, agent: str) -> bool:
+    """Reject ambiguous attribution when an assistant message dispatches a batch."""
+    tools = data.get("toolRequests")
+    if not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], dict):
+        return False
+    tool = tools[0]
+    args = tool.get("arguments")
+    return (
+        tool.get("name") == "write_agent" and tool.get("toolCallId") == call
+        and isinstance(args, dict) and (args.get("agent_id") or args.get("agentId")) == agent
+    )
+
+
+def resumed_write_terminal(slot: dict) -> bool:
+    """Match the dispatch, consumed input, final reply and host notice."""
+    agent = slot.get("agent")
+    if not agent or not slot.get("position") or not slot.get("call"):
+        return False
+    sender = f"agent-{slot['owner'].removeprefix('copilot-')}"
+    request = interaction = message = reply = None
+    prefix, tail = transcript_window(slot, around_write=True)
+    first_post_admission = prefix.count(b"\n")
+    for index, line in enumerate((prefix + tail).split(b"\n")[:-1]):
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            return False
+        data = record.get("data") if isinstance(record, dict) else None
+        if not isinstance(data, dict):
+            continue
+        kind, observed = record.get("type"), record.get("agentId")
+        if (kind == "assistant.message" and observed is None
+                and is_single_write(data, slot["call"], agent)):
+            request = data.get("messageId")
+        if index < first_post_admission:
+            continue
+        if (request and kind == "tool.execution_complete" and observed is None
+                and data.get("toolCallId") == slot["call"] and data.get("success") is True):
+            interaction = data.get("interactionId")
+        if (interaction and observed == agent
+                and data.get("interactionId") == interaction):
+            if (kind == "user.message" and data.get("source") == sender
+                    and data.get("causalDependencies") == [request]):
+                message = data.get("messageId")
+                reply = None
+            elif (message and kind == "assistant.message"
+                    and data.get("phase") == "final_answer"
+                    and data.get("originatingMessageId") == message
+                    and data.get("toolRequests") == []):
+                reply = data.get("messageId")
+        if (reply and kind == "system.notification" and observed is None
+                and data.get("causalDependencies") == [reply]):
+            notice = data.get("kind")
+            if isinstance(notice, dict) and notice.get("type") == "agent_idle":
+                return notice.get("agentId") == agent
+    return False
 
 
 def terminal(slot: dict) -> bool:
     """Require a start and a terminal event for the same call and agent."""
-    if slot["task"] in SESSION_DISPATCH:
+    if slot.get("task") in SESSION_DISPATCH or not slot.get("call"):
         return False
     agent = None
     state = None
     has_execution_start = bool(slot.get("position"))
     tool = "task" if slot["task"] == "Agent" else slot["task"]
-    for line in transcript_tail(slot).split(b"\n")[:-1]:
+    _, tail = transcript_window(slot)
+    for line in tail.split(b"\n")[:-1]:
         try:
             record = json.loads(line)
         except (ValueError, UnicodeError):
@@ -101,7 +172,9 @@ def terminal(slot: dict) -> bool:
             agent, state = observed, kind
         elif observed == agent and kind in SUBAGENT_TERMINAL:
             state = kind
-    return state in SUBAGENT_TERMINAL
+    return state in SUBAGENT_TERMINAL or (
+        tool == "write_agent" and resumed_write_terminal(slot)
+    )
 
 
 def dispatch_refusal(event: dict) -> str | None:
@@ -147,9 +220,12 @@ def reserve(event: dict) -> str | None:
         }
         target = args["session_id"] if tool == "send_session_message" else None
         if target and any(slot.get("target") == target for slot in remaining.values()):
-            return f"Session {target} already has a queued-turn reservation."
-        refusal = agent_caps.slot_refusal("copilot", caps, remaining)
+            refusal = f"Session {target} already has a queued-turn reservation."
+        else:
+            refusal = agent_caps.slot_refusal("copilot", caps, remaining)
         if refusal:
+            if remaining != slots:
+                agent_caps.save_slots(remaining)
             return refusal
         position = None if tool in SESSION_DISPATCH else transcript_position(transcript_path(owner))
         remaining[key] = {

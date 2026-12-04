@@ -242,6 +242,73 @@ class ClaudeParityTest(unittest.TestCase):
         )
         self.assertEqual(self.pre_work("task", "next").get("permissionDecision"), "deny")
 
+    def resumed_write_events(self, **args: str) -> tuple[dict, ...]:
+        """Return the host records that link one write to a consumed turn."""
+        request = {"name": "write_agent", "toolCallId": "resume", "arguments": args}
+        agent = args["agent_id"]
+        return (
+            {"type": "assistant.message", "data": {
+                "messageId": "parent-reply", "toolRequests": [request],
+            }},
+            {"type": "tool.execution_complete", "data": {
+                "toolCallId": "resume", "success": True, "interactionId": "interaction",
+            }},
+            {"type": "user.message", "agentId": agent, "data": {
+                "source": f"agent-{SESSION}", "causalDependencies": ["parent-reply"],
+                "messageId": "consumed", "interactionId": "interaction",
+            }},
+            {"type": "assistant.message", "agentId": agent, "data": {
+                "originatingMessageId": "consumed", "messageId": "final",
+                "interactionId": "interaction", "phase": "final_answer", "toolRequests": [],
+            }},
+            {"type": "system.notification", "data": {
+                "causalDependencies": ["final"],
+                "kind": {"type": "agent_idle", "agentId": agent},
+            }},
+        )
+
+    def test_consumed_write_is_recovered_even_when_new_admission_is_refused(self) -> None:
+        self.set_cap(1)
+        args = {"agent_id": "worker", "message": "continue"}
+        request, *completion = self.resumed_write_events(**args)
+        self.transcript(request)
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(*completion)
+        self.transcript({"type": "later", "data": {"padding": "x" * (1024 * 1024)}})
+        self.set_cap(0)
+        refused = self.pre_work("task", "next")
+        self.assertEqual(refused.get("permissionDecision"), "deny")
+        self.assertIn("copilot 0/0 busy", refused["permissionDecisionReason"])
+        self.assertEqual(json.loads(self.ledger.read_text()), {})
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "retry"), {})
+
+    def test_write_needs_an_unambiguous_consumed_turn_and_completion(self) -> None:
+        self.set_cap(1)
+        args = {"agent_id": "worker", "message": "continue"}
+        cases = (
+            (0, "toolRequests", [{"name": "task"}, {"name": "write_agent",
+                                                   "toolCallId": "resume", "arguments": args}]),
+            (1, "success", False),
+            (2, "causalDependencies", ["other-request"]),
+            (3, "originatingMessageId", "other-input"),
+            (4, "causalDependencies", ["other-final"]),
+            (4, "kind", {"type": "agent_idle", "agentId": "other-agent"}),
+        )
+        for index, field, wrong in cases:
+            with self.subTest(field=field, wrong=wrong):
+                path = self.transcript()
+                path.unlink()
+                self.ledger.write_text("{}")
+                records = self.resumed_write_events(**args)
+                records[index]["data"][field] = wrong
+                self.transcript(records[0])
+                self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+                self.transcript(*records[1:])
+                self.assertEqual(self.pre_work("task", "blocked").get("permissionDecision"),
+                                 "deny")
+                self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:resume"})
+
     def test_admission_state_writes_are_denied(self) -> None:
         self.set_cap(1)
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
