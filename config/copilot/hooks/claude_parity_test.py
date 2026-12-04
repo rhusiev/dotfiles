@@ -338,6 +338,17 @@ class ClaudeParityTest(unittest.TestCase):
                     turn.unlink()
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:new-runtime"})
 
+    def test_desktop_reclaims_a_long_running_child_past_the_tail_bound(self) -> None:
+        self.set_cap(1)
+        self.desktop_create("kickoff")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        turn = self.desktop_turn("kickoff", kickoff=True)
+        header, _, tail = turn.read_bytes().partition(b"\n")
+        output = {"type": "fixture.output", "data": {"text": "x" * (9 * 1024 * 1024)}}
+        turn.write_bytes(header + b"\n" + json.dumps(output).encode() + b"\n" + tail)
+        self.assertEqual(self.pre_work("task", "new-runtime"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:new-runtime"})
+
     def test_desktop_legacy_slot_rejects_unrelated_or_incomplete_delivery(self) -> None:
         self.set_cap(1)
         self.desktop_send("send")

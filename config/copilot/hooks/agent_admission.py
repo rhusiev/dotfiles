@@ -15,6 +15,8 @@ SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
 DESKTOP_TRANSCRIPT_BYTES = 8 * TRANSCRIPT_TAIL_BYTES
+# A child that worked for hours writes more than the tail bound. Its completion proof needs the whole file.
+DESKTOP_COMPLETE_BYTES = 64 * TRANSCRIPT_TAIL_BYTES
 SESSION_DISPATCH = {"create_session", "send_session_message"}
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 DESKTOP_RECEIPT = re.compile(
@@ -371,7 +373,7 @@ def desktop_completed(
     slot: dict, runtime: str, message: str, idle_at: float,
 ) -> bool:
     """Require a successful task completion for the exact consumed interaction."""
-    events = desktop_events(desktop_records(runtime, DESKTOP_TRANSCRIPT_BYTES, complete=True))
+    events = desktop_events(desktop_records(runtime, DESKTOP_COMPLETE_BYTES, complete=True))
     if (not events or events[0][0].get("type") != "session.start"
             or events[0][1].get("sessionId") != runtime):
         return False
