@@ -25,6 +25,10 @@ DESKTOP_ENVELOPE = re.compile(
     r"^<cross_session_message>\n(.*?)\n</cross_session_message>\n\n",
     re.MULTILINE | re.DOTALL,
 )
+DESKTOP_FOLDER_REJECTION = {
+    "code": "failure",
+    "message": "create_session workspace_type must be 'worktree' or 'branch', got 'folder'",
+}
 
 
 def call_id(event: dict) -> str:
@@ -237,8 +241,8 @@ def desktop_time(record: dict) -> float | None:
         return None
 
 
-def desktop_dispatch(slot: dict) -> tuple[str, str] | None:
-    """Match the reserved call to the runtime named in its acceptance receipt."""
+def desktop_call(slot: dict) -> tuple[dict, dict] | None:
+    """Find one start and one completion for the reserved call."""
     if slot.get("position") is None:
         raw = desktop_records(slot["owner"], DESKTOP_TRANSCRIPT_BYTES)
     else:
@@ -254,12 +258,23 @@ def desktop_dispatch(slot: dict) -> tuple[str, str] | None:
             results.append(data)
     if len(starts) != 1 or len(results) != 1:
         return None
-    args = starts[0].get("arguments")
-    result = results[0].get("result")
-    if (starts[0].get("toolName") != "send_session_message" or not isinstance(args, dict)
+    if starts[0].get("toolName") != slot["task"]:
+        return None
+    return starts[0], results[0]
+
+
+def desktop_dispatch(slot: dict) -> tuple[str, str] | None:
+    """Match the reserved call to the runtime named in its acceptance receipt."""
+    events = desktop_call(slot)
+    if not events:
+        return None
+    start, completion = events
+    args = start.get("arguments")
+    result = completion.get("result")
+    if (not isinstance(args, dict)
             or args.get("session_id") != slot.get("target")
             or not isinstance(args.get("message"), str) or not args["message"]
-            or results[0].get("success") is not True or not isinstance(result, dict)):
+            or completion.get("success") is not True or not isinstance(result, dict)):
         return None
     content = result.get("content")
     receipt = DESKTOP_RECEIPT.fullmatch(content) if isinstance(content, str) else None
@@ -366,7 +381,20 @@ def desktop_completed(
 
 
 def desktop_terminal(slot: dict, snapshots: dict[str, dict[str, float]]) -> bool:
-    if slot.get("task") != "send_session_message" or not slot.get("call"):
+    if not slot.get("call"):
+        return False
+    if slot.get("task") == "create_session":
+        events = desktop_call(slot)
+        if not events:
+            return False
+        start, completion = events
+        args = start.get("arguments")
+        return (
+            isinstance(args, dict) and args.get("workspace_type") == "folder"
+            and completion.get("success") is False and completion.get("result") is None
+            and completion.get("error") == DESKTOP_FOLDER_REJECTION
+        )
+    if slot.get("task") != "send_session_message":
         return False
     owner = slot["owner"]
     if owner not in snapshots:
@@ -386,6 +414,8 @@ def dispatch_refusal(event: dict) -> str | None:
     if tool == "create_session":
         if args.get("schedule") is not None:
             return "Scheduled child turns do not have a supported admission path."
+        if args.get("workspace_type", "worktree") not in ("worktree", "branch"):
+            return "Omit workspace_type or use 'worktree' or 'branch'."
         if (args.get("execution_location", "local") != "local" or args.get("detached")
                 or args.get("coordinate_with_creator") is False):
             return "Start a coordinated local child session."

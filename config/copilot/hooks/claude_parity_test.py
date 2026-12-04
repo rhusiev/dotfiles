@@ -596,6 +596,50 @@ class ClaudeParityTest(unittest.TestCase):
                          ["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:launch"})
 
+    def test_child_invalid_workspace_does_not_reserve_slot(self) -> None:
+        self.set_cap(1)
+        result = self.pre_work("create_session", "invalid", workspace_type="folder",
+                               kickoff={"prompt": "work"})
+        self.assertEqual(result["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:next"})
+
+    def test_desktop_reclaims_only_exact_create_validation_failure(self) -> None:
+        self.set_cap(2)
+        self.desktop_send("other")
+        kickoff = {"prompt": "work"}
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff), {})
+        error = {
+            "code": "failure",
+            "message": "create_session workspace_type must be 'worktree' or 'branch', got 'folder'",
+        }
+        for workspace, completion in (
+            ("folder", {"success": False, "error": {"code": "failure", "message": "timeout"}}),
+            ("branch", {"success": False, "error": error}),
+            ("folder", {"success": True, "error": error}),
+            ("folder", {"success": False, "error": error, "result": {"session_id": CHILD}}),
+            ("folder", {"success": False, "error": error}),
+        ):
+            with self.subTest(workspace=workspace, completion=completion):
+                path = self.transcript()
+                previous = path.read_bytes()
+                self.transcript(
+                    {"type": "tool.execution_start", "data": {
+                        "toolName": "create_session", "toolCallId": "launch",
+                        "arguments": {"workspace_type": workspace, "kickoff": kickoff},
+                    }},
+                    {"type": "tool.execution_complete", "data": {
+                        "toolCallId": "launch", **completion,
+                    }},
+                )
+                result = self.pre_work("task", "next")
+                if workspace == "folder" and completion == {"success": False, "error": error}:
+                    self.assertEqual(result, {})
+                else:
+                    self.assertEqual(result["permissionDecision"], "deny")
+                path.write_bytes(previous)
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:other", f"{KEY}:next"})
+
     def test_child_dispatch_needs_a_call_and_exact_target(self) -> None:
         self.set_cap(2)
         for args in ({"session_id": "target"}, {"session_ids": [CHILD]}):
