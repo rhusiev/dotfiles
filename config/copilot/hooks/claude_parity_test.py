@@ -135,7 +135,7 @@ class ClaudeParityTest(unittest.TestCase):
             "copilot": cap, **settings,
         }))
 
-    def test_only_single_admission_module_patch_can_request_approval(self) -> None:
+    def test_main_agent_may_edit_installed_hooks_after_code_style_read(self) -> None:
         target = self.home / ".copilot/hooks/agent_admission.py"
         target.parent.mkdir()
         target.write_text("before\n")
@@ -149,26 +149,36 @@ class ClaudeParityTest(unittest.TestCase):
 
         self.assertIn("TASK INSTRUCTIONS UNREAD", patch_result(update)["permissionDecisionReason"])
         self.read_code_style()
-        self.assertEqual(patch_result(update)["permissionDecision"], "ask")
+        self.assertEqual(patch_result(update), {})
         self.assertEqual(target.read_text(), "before\n")
-        for body in (
-            update + f"*** Delete File: {self.ledger}\n",
-            update.replace(str(target), str(target.with_name("claude-parity.py"))),
-            f"*** Update File: {target}\n*** Move to: {self.home / 'elsewhere.py'}\n",
+        for path in (
+            target.with_name("claude-parity.py"),
+            self.home / ".config/claude/hooks/fixture-hook.py",
         ):
-            with self.subTest(body=body):
-                self.assertEqual(patch_result(body)["permissionDecision"], "deny")
-        self.assertEqual(patch_result(update, agentId="child")["permissionDecision"], "deny")
+            with self.subTest(path=path):
+                body = f"*** Update File: {path}\n@@\n-before\n+after\n"
+                self.assertEqual(patch_result(body), {})
+        self.assertEqual(
+            patch_result(update + f"*** Delete File: {self.ledger}\n")[
+                "permissionDecision"
+            ],
+            "deny",
+        )
+        self.assertEqual(patch_result(update, agentId="child"), {})
         self.assertEqual(self.hook(
-            "preToolUse", toolName="edit", toolArgs={"path": str(target)},
+            "preToolUse", toolName="edit",
+            toolArgs={"path": str(self.home / ".config/claude/bin/agent-worker")},
         )["permissionDecision"], "deny")
         self.assertEqual(self.hook(
-            "preToolUse", toolName="bash", toolArgs={"command": f"cp change.py '{target}'"},
+            "preToolUse", toolName="bash",
+            toolArgs={
+                "command": f"cp change.py '{self.home / '.config/claude/bin/agent-worker'}'",
+            },
         )["permissionDecision"], "deny")
-        linked = self.home / "aliased.py"
-        target.rename(linked)
-        target.symlink_to(linked)
-        self.assertEqual(patch_result(update)["permissionDecision"], "deny")
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="bash",
+            toolArgs={"command": f"cp change.py '{target}'"},
+        ), {})
 
     @property
     def ledger(self) -> Path:

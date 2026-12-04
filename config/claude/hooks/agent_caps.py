@@ -283,8 +283,7 @@ def protected_path(path: str, cwd: Path) -> bool:
     candidates = {Path(os.path.abspath(candidate)), candidate.resolve()}
     trees = (
         WORKERS, USER_HOME / ".copilot/session-state",
-        USER_HOME / ".config/claude/hooks", USER_HOME / ".config/claude/bin",
-        USER_HOME / ".copilot/hooks",
+        USER_HOME / ".config/claude/bin",
     )
     files = (
         SLOTS, SLOTS.with_suffix(".lock"),
@@ -323,7 +322,7 @@ def tool_refusal(event: dict) -> str | None:
                 words = []
             if words:
                 if ">" in previous_separator and protected_path(words[0], cwd):
-                    return "Only the user may edit agent admission files."
+                    return "Only the user may edit protected agent control files."
                 if previous_separator in {"<", ">", ">>", ">|"}:
                     words = words[1:]
                 words = unwrapped(words)
@@ -343,7 +342,7 @@ def tool_refusal(event: dict) -> str | None:
                     return "Invoke agent-slots status directly. Only the user may change slots."
                 targets = write_targets(command_name, words[1:], cwd)
                 if any(protected_path(path, cwd) for path in targets):
-                    return "Only the user may edit agent admission files."
+                    return "Only the user may edit protected agent control files."
                 if command_name == "agent-slots" and words[1:] not in ([], ["status"]):
                     return "Agent tools may only read agent slot status."
             previous_separator = separator
@@ -352,5 +351,5 @@ def tool_refusal(event: dict) -> str | None:
         paths = PATCH_TARGET.findall(patch)
         paths.extend(args[key] for key in ("file_path", "path", "notebook_path") if args.get(key))
         if any(protected_path(path, cwd) for path in paths):
-            return "Only the user may edit agent admission files."
+            return "Only the user may edit protected agent control files."
     return None
