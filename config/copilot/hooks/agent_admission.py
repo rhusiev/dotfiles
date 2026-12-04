@@ -10,13 +10,12 @@ from pathlib import Path
 from uuid import uuid4
 
 import agent_caps
+import desktop_proof
 
 SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
 DESKTOP_TRANSCRIPT_BYTES = 8 * TRANSCRIPT_TAIL_BYTES
-# A child that worked for hours writes more than the tail bound. Its completion proof needs the whole file.
-DESKTOP_COMPLETE_BYTES = 64 * TRANSCRIPT_TAIL_BYTES
 DesktopStatus = tuple[float, dict[str, float], frozenset[str]]
 SESSION_DISPATCH = {"create_session", "send_session_message"}
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -199,41 +198,20 @@ def terminal(slot: dict) -> bool:
     )
 
 
-def desktop_records(
-    session: str, limit: int, *, complete: bool = False, keep_header: bool = False,
-    growing: bool = False,
-) -> bytes:
-    """Read whole records, optionally retaining the runtime identity with a bounded tail.
-
-    A growing read serves a live transcript. It cuts at the last whole record
-    instead of requiring an unchanged file, which suits proof of past events.
-    """
+def desktop_records(session: str, limit: int) -> bytes:
+    """Read a bounded tail for parent call or status correlation."""
     path = transcript_path(session)
-    header = b""
     try:
         with path.open("rb") as stream:
             info = os.fstat(stream.fileno())
             start = max(0, info.st_size - limit)
-            if start and complete:
-                return b""
             if start:
-                if keep_header:
-                    header = stream.readline(WRITE_REQUEST_LOOKBACK_BYTES)
-                    if not header.endswith(b"\n"):
-                        return b""
                 stream.seek(start - 1)
             aligned = start == 0 or stream.read(1) == b"\n"
             data = stream.read(info.st_size - start)
-        if growing:
-            data = data[: data.rfind(b"\n") + 1]
-        elif complete or keep_header:
-            current = path.stat()
-            if (not os.path.samestat(info, current) or current.st_size != info.st_size
-                    or current.st_mtime_ns != info.st_mtime_ns or not data.endswith(b"\n")):
-                return b""
     except FileNotFoundError:
         return b""
-    return header + (data if aligned else data.partition(b"\n")[2])
+    return data if aligned else data.partition(b"\n")[2]
 
 
 def desktop_events(raw: bytes, match: bytes = b"") -> list[tuple[dict, dict]]:
@@ -383,71 +361,31 @@ def desktop_delivery(slot: dict, data: dict, message: str) -> bool:
     )
 
 
-def desktop_completed(
-    slot: dict, runtime: str, message: str, idle_at: float,
-) -> bool:
-    """Require a successful task completion for the exact consumed interaction."""
-    events = desktop_events(desktop_records(runtime, DESKTOP_COMPLETE_BYTES, complete=True))
-    if (not events or events[0][0].get("type") != "session.start"
-            or events[0][1].get("sessionId") != runtime):
-        return False
-    origin = interaction = completed_call = None
-    autopilot_interaction = None
-    can_resume = True
-    requests = set()
-    done = False
-    kickoff = slot.get("task") == "create_session"
-    first_input = True
-    for record, data in events:
-        kind = record.get("type")
-        if kind in {"user.message", "assistant.turn_start", "session.task_complete"}:
-            at = desktop_time(record)
-            if at is None or at >= idle_at:
-                return False
-        if kind == "user.message":
-            if origin:
-                can_resume = can_resume and data.get("source") == "autopilot"
-                autopilot_interaction = data.get("interactionId") if can_resume else None
-            if kickoff:
-                owner = slot["owner"].removeprefix("copilot-")
-                delivered = (first_input and data.get("source") == f"agent-{owner}"
-                             and data.get("content") == message
-                             and data.get("hasSubmittedTask") is True)
-            else:
-                delivered = desktop_delivery(slot, data, message)
-            first_input = False
-            if delivered:
-                if origin is not None or not data.get("messageId") or not data.get("interactionId"):
-                    return False
-                origin, interaction = data["messageId"], data["interactionId"]
-        elif origin and (event_interaction := data.get("interactionId")) and (
-            event_interaction in (interaction, autopilot_interaction)
-        ):
-            if kind == "assistant.message" and data.get("originatingMessageId") == origin:
-                tools = data.get("toolRequests", [])
-                if not isinstance(tools, list):
-                    return False
-                requests.update(
-                    (event_interaction, request["toolCallId"]) for request in tools
-                    if isinstance(request, dict) and request.get("name") == "task_complete"
-                    and isinstance(request.get("toolCallId"), str)
-                )
-            elif (kind == "tool.execution_complete"
-                    and (event_interaction, data.get("toolCallId")) in requests
-                    and data.get("success") is True):
-                if completed_call is not None or not isinstance(record.get("id"), str):
-                    return False
-                completed_call = record["id"]
-        if (kind == "session.task_complete" and completed_call
-                and record.get("parentId") == completed_call and data.get("success") is True):
-            done = True
-    return done
+def child_proof(slot: dict, runtime: str, message: str) -> dict:
+    def delivered(data: dict) -> bool:
+        if slot["task"] == "send_session_message":
+            return desktop_delivery(slot, data, message)
+        owner = slot["owner"].removeprefix("copilot-")
+        return (data.get("source") == f"agent-{owner}" and data.get("content") == message
+                and data.get("hasSubmittedTask") is True)
+
+    proof, reason = desktop_proof.scan(transcript_path(runtime), slot, runtime, message,
+                                       delivered, desktop_time)
+    if reason:
+        slot["missing"] = reason
+    elif proof.get("matches") != 1:
+        slot["missing"] = "unique matching child delivery"
+    else:
+        slot["missing"] = "successful completion for delivered input"
+    return proof
 
 
 def desktop_terminal(slot: dict, snapshots: dict[str, DesktopStatus]) -> bool:
     if not slot.get("call"):
         return False
     task = slot.get("task")
+    if task in SESSION_DISPATCH:
+        slot["missing"] = "matching host request and acceptance receipt"
     if task == "create_session":
         events = desktop_call(slot)
         if not events:
@@ -471,15 +409,23 @@ def desktop_terminal(slot: dict, snapshots: dict[str, DesktopStatus]) -> bool:
     if owner not in snapshots:
         snapshots[owner] = desktop_idle(owner)
     read_at, idle, listed = snapshots[owner]
-    if task == "send_session_message" and listed:
+    if task == "send_session_message":
+        if not listed:
+            slot["missing"] = f"fresh get_sessions_status from reservation owner {owner}"
+            return False
         dispatch = desktop_dispatch(slot)
     if not dispatch:
         return False
     runtime = dispatch[0]
-    if runtime in idle:
-        return desktop_completed(slot, *dispatch, idle[runtime])
-    # An archived child leaves the status list. Its completion proof still has to predate the read.
-    return bool(listed and runtime not in listed and desktop_completed(slot, *dispatch, read_at))
+    slot["missing"] = "fresh owner status showing idle or archived child"
+    if runtime not in idle and not (listed and runtime not in listed):
+        return False
+    proof = child_proof(slot, *dispatch)
+    if proof.get("done") and proof.get("matches") == 1 and not proof.get("invalid"):
+        slot["missing"] = "status read after last child activity"
+        return bool(proof.get("origin") and proof.get("interaction")
+                    and proof["latest"] < idle.get(runtime, read_at))
+    return False
 
 
 def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
@@ -503,13 +449,7 @@ def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
         dispatch = desktop_dispatch(slot)
         if not dispatch or (slot["owner"], dispatch[0]) not in kickoffs:
             continue
-        runtime, message = dispatch
-        events = desktop_events(desktop_records(runtime, DESKTOP_COMPLETE_BYTES, growing=True))
-        if (events and events[0][0].get("type") == "session.start"
-                and events[0][1].get("sessionId") == runtime
-                and sum(record.get("type") == "user.message"
-                        and desktop_delivery(slot, data, message)
-                        for record, data in events) == 1):
+        if child_proof(slot, *dispatch).get("matches") == 1:
             del counted[key]
     return counted
 
@@ -551,6 +491,7 @@ def reserve(event: dict) -> str | None:
     with agent_caps.slot_lock():
         caps = agent_caps.load_caps()
         slots = agent_caps.load_slots()
+        previous = json.dumps(slots)
         if key in slots:
             return "This Copilot request already holds a slot."
         snapshots: dict[str, DesktopStatus] = {}
@@ -566,20 +507,28 @@ def reserve(event: dict) -> str | None:
                 f"Session {target} already has a queued-turn reservation. "
                 "If the child finished, read get_sessions_status before retrying."
             )
+            counted = {k: v for k, v in remaining.items() if v.get("target") == target}
         else:
+            counted = remaining
             refusal = agent_caps.slot_refusal("copilot", caps, remaining)
             if refusal:
-                refusal = agent_caps.slot_refusal("copilot", caps, copilot_capacity(remaining))
+                counted = copilot_capacity(remaining)
+                refusal = agent_caps.slot_refusal("copilot", caps, counted)
             if refusal and any(
                 slot["kind"] == "copilot" and slot.get("task") == "send_session_message"
                 for slot in remaining.values()
             ):
                 refusal += " If a Desktop child finished, read get_sessions_status before retrying."
         if refusal:
-            if remaining != slots:
+            details = [f"{s['owner']} {s.get('task')} {s.get('call') or '(no call ID)'}: "
+                       f"{s.get('missing', 'matching terminal receipt')}"
+                       for s in counted.values() if s["kind"] == "copilot"]
+            if details:
+                refusal += " Held: " + "; ".join(details)
+            if json.dumps(remaining) != previous:
                 agent_caps.save_slots(remaining)
             return refusal
-        position = None if tool == "create_session" else transcript_position(transcript_path(owner))
+        position = transcript_position(transcript_path(owner))
         remaining[key] = {
             **agent_caps.new_slot("copilot", tool),
             "owner": owner, "call": call,

@@ -28,6 +28,7 @@ from instruction_state import (
     sources,
 )
 from plan_state import disarm_gate, gate_path, load_gate, plan_for, write_atomically
+from plan_decisions import compare as compare_decisions
 
 COPILOT_CHUNK_BYTES = 15_000
 PLAN_MAX_BYTES = 56_000
@@ -106,9 +107,13 @@ def allows_compaction_tool(event: dict, plan: Path) -> bool:
         return False
     if name == "Write":
         text = args.get("content")
-        return args.get("file_path") == str(plan) and (
-            isinstance(text, str) and valid_replacement(text)
-        )
+        if args.get("file_path") != str(plan) or not isinstance(text, str) or not valid_replacement(text):
+            return False
+        try:
+            compare_decisions(plan.read_text(), text)
+        except ValueError:
+            return False
+        return True
     if name in {"Bash", "exec_command"}:
         command = args.get("command", args.get("cmd"))
         if command == prefix_command(plan) or is_replacement_command(
@@ -224,6 +229,10 @@ def replace_plan(session_id: str, text: str) -> None:
         raise SystemExit("No oversized regular plan is bound to this session")
     if not valid_replacement(text):
         raise SystemExit(f"Replacement must be nonempty and at most {PLAN_MAX_BYTES} bytes")
+    try:
+        compare_decisions(plan.read_text(), text)
+    except ValueError as error:
+        raise SystemExit(f"Plan decision check: {error}") from error
     write_atomically(plan, text.encode())
 
 

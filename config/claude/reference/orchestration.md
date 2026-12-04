@@ -79,7 +79,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 
 ## Headless CLI workers (Claude Code, Codex, OpenCode)
 
-- When I allow another runtime's CLI, run it from the persistent child session. The CLI turn does not replace the child session. It counts against the agent ceiling I set
+- When I allow another runtime's CLI, run it directly with `agent-worker`. No Copilot host child is required. Each running CLI worker counts against its runtime cap
 - Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`, then `send NAME @kickoff.md`. State for new turns lives in `~/.local/share/ai-sessions/.workers/NAME`. `AGENT_WORKER_HOME` can still select legacy state for inspection or stop
 - Each `send` runs one turn that ends on its own. The next `send` resumes the same session with its context: `claude -p --resume ID`, `codex exec resume ID` or `opencode run --session ID`
 - Use only the OpenCode models I allow; `work.md` lists them. `init` and `send` refuse an unapproved model id. `--allow-paid` records the exception in the worker config; a paid id added later still stops the turn
@@ -105,6 +105,8 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 
 ## Hourly review, while work runs
 
+Start with the wake check in `CLAUDE.md`, not a list of idle workers. Read current job IDs and owners from the plan, not an old timer prompt. Track delivery separately from repeated user decisions and user prompts to start authorized work. For a delayed item distinguish ready-to-start, queue, execution, terminal-to-consumed and reviewed-to-landed time. Do not treat a free slot as a reason to create a task
+
 1. Progress: update the report with what changed. Look for swapping, CPU or disk saturation, slot starvation, review backlog, merge churn, too many agents. When speed can improve without losing quality, change agent count, task split, slot count or review path, and say what and why
 2. Agents: status, last activity, worktree, branch, task, running command, slot, compactions since last review (over about six a day means outputs too large or the task needs a split). Nudge an idle agent that should run; reassign if it stays idle. Stop a command past its expected bound if stuck, looping or useless. Clean up an obsolete or stale agent's worktree, branch and owned processes, and record the outcome. Never leave an idle agent holding a branch or slot. Never kill a process or remove a workspace you do not own. If the host cannot delete a session, say so and leave it idle
 3. Background tasks: list your own shells and tasks with the host's tool (e.g. `list_bash`), and have each agent do the same. Stop each finished, exited, zombie or no longer needed entry. Record how many
@@ -117,5 +119,5 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 
 - When I ask to pause all agents, stagger the requests so they stop at about the same time. Estimate each agent's time to a safe stop. Pause the longest first, and each other agent when its estimate remains before the common target. A safe stop finishes or cleanly stops the step, releases locks and leases, stops owned processes and saves the resume point. Tell me when all have confirmed
 - After a restart, outage or pause, reconcile each owned agent's task, dependencies, authorization and resources. Resume still-valid work within capacity in the same wake. Record the gap
-- At compaction, resume or owner handback, compare open request and finding IDs with the previous plan. Keep each ID with its owner and next trigger, or link its closure evidence, successor or authorized scope decision. Carry unanswered parts into the successor. Without a compaction callback, reconcile on the next wake
+- At compaction or handoff run the Decisions comparison in `agent-controls.md` against the pre-change plan. Reconcile open request and finding IDs with owners and next triggers, or cite closure, successor or authorized deferral. On resume, recover unanswered parts before starting work. Without a compaction callback, reconcile at the next wake
 - Before ending a work period or handing over, update the plan and report: task states, branches and worktrees, running jobs and slots, open questions, next task order. Clean up owned worktrees, branches, processes and leases no longer needed
