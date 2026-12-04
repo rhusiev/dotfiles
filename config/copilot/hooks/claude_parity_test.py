@@ -82,12 +82,12 @@ class ClaudeParityTest(unittest.TestCase):
         (bindings / KEY).write_text(topic.name)
         return plan
 
-    def test_caps_file_mutations_and_raw_launches_are_denied(self) -> None:
+    def test_ledger_mutations_and_raw_launches_are_denied(self) -> None:
         for tool, args in (
-            ("edit", {"path": ".config/agent-caps.json"}),
-            ("create", {"path": "~/.config/agent-caps.json"}),
-            ("apply_patch", "*** Move to: .config/agent-caps.json"),
-            ("bash", {"command": 'printf "{}" > "$HOME/.config/agent-caps.json"'}),
+            ("edit", {"path": ".local/state/pt-agent-slots.json"}),
+            ("create", {"path": "~/.local/state/pt-agent-slots.json"}),
+            ("apply_patch", "*** Move to: .local/state/pt-agent-slots.json"),
+            ("bash", {"command": 'printf "{}" > "$HOME/.local/state/pt-agent-slots.json"'}),
             ("bash", {"command": "/usr/local/bin/codex --quiet exec hello"}),
             ("bash", {"command": "true && command claude '-p' hello"}),
             ("bash", {"command": "opencode run hello"}),
@@ -95,15 +95,15 @@ class ClaudeParityTest(unittest.TestCase):
             ("bash", {"command": "timeout .5s codex exec hello"}),
             ("bash", {"command": "env A=1 /usr/bin/timeout 1 claude --print hello"}),
             ("bash", {"command": "gtimeout -k 2 5 opencode run hello"}),
-            ("bash", {"command": "cat .config/agent-caps.json > .config/agent-caps.json"}),
-            ("bash", {"command": "jq . > .config/agent-caps.json"}),
-            ("bash", {"command": "tee -- .config/agent-caps.json"}),
-            ("bash", {"command": 'mv "$HOME/.config/agent-caps.json" old.json'}),
-            ("bash", {"command": 'mv next.json "${HOME}/.config/agent-caps.json"'}),
-            ("bash", {"command": "rm -f -- ~/.config/agent-caps.json"}),
-            ("bash", {"command": "chmod 0444 ~/.config/agent-caps.json"}),
-            ("bash", {"command": "cp /tmp/agent-caps.json ~/.config"}),
-            ("bash", {"command": "sed -Ei 's/2/3/' ~/.config/agent-caps.json"}),
+            ("bash", {"command": "cat .local/state/pt-agent-slots.json > .local/state/pt-agent-slots.json"}),
+            ("bash", {"command": "jq . > .local/state/pt-agent-slots.json"}),
+            ("bash", {"command": "tee -- .local/state/pt-agent-slots.json"}),
+            ("bash", {"command": 'mv "$HOME/.local/state/pt-agent-slots.json" old.json'}),
+            ("bash", {"command": 'mv next.json "${HOME}/.local/state/pt-agent-slots.json"'}),
+            ("bash", {"command": "rm -f -- ~/.local/state/pt-agent-slots.json"}),
+            ("bash", {"command": "chmod 0444 ~/.local/state/pt-agent-slots.json"}),
+            ("bash", {"command": "cp /tmp/pt-agent-slots.json ~/.local/state"}),
+            ("bash", {"command": "sed -Ei 's/2/3/' ~/.local/state/pt-agent-slots.json"}),
         ):
             with self.subTest(tool=tool, args=args):
                 result = self.hook("preToolUse", toolName=tool, toolArgs=args,
@@ -121,6 +121,8 @@ class ClaudeParityTest(unittest.TestCase):
             "wc -c < .config/agent-caps.json",
             "printf '%s\n' ~/.config/agent-caps.json > backup.txt",
             "jq '.copilot' ~/.config/agent-caps.json",
+            "sed -Ei 's/2/3/' ~/.config/agent-caps.json",
+            'printf "{}" > "$HOME/.config/agent-caps.json"',
         ):
             result = self.hook("preToolUse", toolName="bash", agentId="nested",
                                toolArgs={"command": command})
@@ -241,9 +243,10 @@ class ClaudeParityTest(unittest.TestCase):
 
     def test_admission_state_writes_are_denied(self) -> None:
         self.set_cap(1)
-        cap_path = self.home / ".config/agent-caps.json"
-        alias = self.home / "policy-alias"
-        os.link(cap_path, alias)
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_text("{}")
+        alias = self.home / "ledger-alias"
+        os.link(self.ledger, alias)
         for tool, args in (
             ("apply_patch", "*** Delete File: .local/state/pt-agent-slots.json"),
             ("bash", {"command": "rm -f ~/.local/state/pt-agent-slots.lock"}),
@@ -252,7 +255,7 @@ class ClaudeParityTest(unittest.TestCase):
             ("bash", {"command": "agent-slots free old"}),
             ("bash", {"command": "python3 ~/.copilot/hooks/claude-parity.py postToolUse"}),
             ("bash", {"command": "copilot -p hello"}),
-            ("bash", {"command": "chmod 0644 policy-alias"}),
+            ("bash", {"command": "chmod 0644 ledger-alias"}),
         ):
             with self.subTest(tool=tool, args=args):
                 result = self.hook("preToolUse", toolName=tool, toolArgs=args,

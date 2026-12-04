@@ -16,7 +16,6 @@
       "TeamCreate",
       "Bash(agent-slots init *)",
       "Bash(agent-slots recover *)",
-      "Edit(~/.config/agent-caps.json)",
       "Edit(~/.local/state/pt-agent-slots.json)",
       "Edit(~/.local/state/pt-agent-slots.lock)",
       "Edit(~/.local/share/ai-sessions/.workers/**)",

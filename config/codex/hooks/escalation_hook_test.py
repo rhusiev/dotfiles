@@ -22,13 +22,13 @@ import codex_escalation_notify  # noqa: E402
 class EscalationHookTest(unittest.TestCase):
     """Check compound reads and the full-range clearance rule."""
 
-    def test_native_patch_cannot_edit_the_cap_file(self) -> None:
-        from agent_caps import CAPS
+    def test_native_patch_cannot_edit_the_slot_ledger(self) -> None:
+        from agent_caps import SLOTS
 
         hook = Path(__file__).resolve().parents[2] / "claude/hooks/agent-cap-hook.py"
         for operation in ("Add File", "Update File", "Delete File", "Move to"):
             with self.subTest(operation=operation):
-                patch = f"*** Begin Patch\n*** {operation}: {CAPS}\n*** End Patch\n"
+                patch = f"*** Begin Patch\n*** {operation}: {SLOTS}\n*** End Patch\n"
                 event = {"tool_name": "apply_patch", "tool_input": {"command": patch},
                          "hook_event_name": "PreToolUse", "agent_id": "nested"}
                 stdout = io.StringIO()

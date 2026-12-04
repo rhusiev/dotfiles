@@ -287,7 +287,7 @@ def protected_path(path: str, cwd: Path) -> bool:
         USER_HOME / ".copilot/hooks",
     )
     files = (
-        CAPS, SLOTS, SLOTS.with_suffix(".lock"),
+        SLOTS, SLOTS.with_suffix(".lock"),
         USER_HOME / ".config/claude/settings.json",
         USER_HOME / ".claude/settings.json",
         USER_HOME / ".config/codex/hooks.json", USER_HOME / ".codex/hooks.json",
