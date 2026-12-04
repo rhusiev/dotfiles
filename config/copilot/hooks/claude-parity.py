@@ -104,6 +104,7 @@ def normalize(event: dict) -> dict:
         "tool_input": args,
         "_copilot_native_view": name == "view",
         "_copilot_native_bash": name == "bash",
+        "_copilot_native_patch": name == "apply_patch",
         "cwd": event.get("cwd", event.get("workingDirectory", "")),
         "agent_id": event.get("agentId", event.get("agent_id")),
         "agent_type": event.get("agentName") or event.get("agentType")
@@ -225,12 +226,32 @@ def edit_paths(event: dict) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+def admission_patch_needs_approval(event: dict) -> bool:
+    """Offer native approval for one in-place patch, not for general hook writes."""
+    from agent_caps import PATCH_TARGET, USER_HOME
+
+    if event["agent_id"] or not event["_copilot_native_patch"]:
+        return False
+    args = event["tool_input"]
+    patch = args.get("input")
+    target = USER_HOME / ".copilot/hooks/agent_admission.py"
+    if (set(args) != {"input"} or not isinstance(patch, str)
+            or PATCH_TARGET.findall(patch) != [str(target)]
+            or f"*** Update File: {target}" not in patch.splitlines()):
+        return False
+    try:
+        return target.resolve() == target and target.is_file() and target.stat().st_nlink == 1
+    except FileNotFoundError:
+        return False
+
+
 def pre_tool(event: dict) -> dict:
     """Enforce the plan gate, large-read routing, and escalated-file edit gate."""
     from agent_caps import tool_refusal
 
     refusal = tool_refusal(event)
-    if refusal:
+    approval = refusal is not None and admission_patch_needs_approval(event)
+    if refusal and not approval:
         return {"permissionDecision": "deny", "permissionDecisionReason": refusal}
     if event["agent_id"]:
         return {}
@@ -280,6 +301,11 @@ def pre_tool(event: dict) -> dict:
                 "permissionDecision": "deny",
                 "permissionDecisionReason": "\n".join(reasons),
             }, recovery)
+    if approval:
+        freshness = {
+            **freshness, "permissionDecision": "ask",
+            "permissionDecisionReason": "Approve the patch to Copilot's agent admission module?",
+        }
     return with_recovery(freshness, recovery)
 
 

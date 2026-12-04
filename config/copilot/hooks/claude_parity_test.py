@@ -135,6 +135,41 @@ class ClaudeParityTest(unittest.TestCase):
             "copilot": cap, **settings,
         }))
 
+    def test_only_single_admission_module_patch_can_request_approval(self) -> None:
+        target = self.home / ".copilot/hooks/agent_admission.py"
+        target.parent.mkdir()
+        target.write_text("before\n")
+        update = f"*** Update File: {target}\n@@\n-before\n+after\n"
+
+        def patch_result(body: str, **fields: str) -> dict:
+            return self.hook(
+                "preToolUse", toolName="apply_patch",
+                toolArgs=f"*** Begin Patch\n{body}*** End Patch\n", **fields,
+            )
+
+        self.assertIn("TASK INSTRUCTIONS UNREAD", patch_result(update)["permissionDecisionReason"])
+        self.read_code_style()
+        self.assertEqual(patch_result(update)["permissionDecision"], "ask")
+        self.assertEqual(target.read_text(), "before\n")
+        for body in (
+            update + f"*** Delete File: {self.ledger}\n",
+            update.replace(str(target), str(target.with_name("claude-parity.py"))),
+            f"*** Update File: {target}\n*** Move to: {self.home / 'elsewhere.py'}\n",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(patch_result(body)["permissionDecision"], "deny")
+        self.assertEqual(patch_result(update, agentId="child")["permissionDecision"], "deny")
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="edit", toolArgs={"path": str(target)},
+        )["permissionDecision"], "deny")
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="bash", toolArgs={"command": f"cp change.py '{target}'"},
+        )["permissionDecision"], "deny")
+        linked = self.home / "aliased.py"
+        target.rename(linked)
+        target.symlink_to(linked)
+        self.assertEqual(patch_result(update)["permissionDecision"], "deny")
+
     @property
     def ledger(self) -> Path:
         return self.home / ".local/state/pt-agent-slots.json"
