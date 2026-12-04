@@ -12,6 +12,8 @@ import agent_caps
 
 SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
+SESSION_DISPATCH = {"create_session", "send_session_message"}
+SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def call_id(event: dict) -> str:
@@ -68,6 +70,8 @@ def transcript_tail(slot: dict) -> bytes:
 
 def terminal(slot: dict) -> bool:
     """Require a start and a terminal event for the same call and agent."""
+    if slot["task"] in SESSION_DISPATCH:
+        return False
     agent = None
     state = None
     has_execution_start = bool(slot.get("position"))
@@ -100,15 +104,36 @@ def terminal(slot: dict) -> bool:
     return state in SUBAGENT_TERMINAL
 
 
+def dispatch_refusal(event: dict) -> str | None:
+    """Limit queued turns to identifiable requests on the local host."""
+    tool, args = event["tool_name"], event["tool_input"]
+    if not call_id(event):
+        return f"{tool} needs a tool call ID to reserve an agent slot."
+    if tool == "create_session":
+        if args.get("schedule") is not None:
+            return "Scheduled child turns do not have a supported admission path."
+        if (args.get("execution_location", "local") != "local" or args.get("detached")
+                or args.get("coordinate_with_creator") is False):
+            return "Start a coordinated local child session."
+    elif not isinstance(args.get("session_id"), str) or not SESSION_ID.fullmatch(
+        args["session_id"],
+    ):
+        return "Send work to a session by its full ID."
+    return None
+
+
 def reserve(event: dict) -> str | None:
     """Charge each invocation that can start a turn."""
     tool, args = event["tool_name"], event["tool_input"]
-    if tool == "send_session_message" or (tool == "create_session" and args.get("kickoff")):
-        return f"{tool} can queue a turn without confirming its terminal state."
-    if tool not in {"Agent", "write_agent"}:
+    if tool == "create_session" and not args.get("kickoff") and args.get("schedule") is None:
+        return None
+    if tool in SESSION_DISPATCH:
+        refusal = dispatch_refusal(event)
+        if refusal:
+            return refusal
+    elif tool not in {"Agent", "write_agent"}:
         return None
     owner = event["session_id"]
-    path = transcript_path(owner)
     call = call_id(event)
     key = f"{owner}:{call or uuid4().hex}"
     with agent_caps.slot_lock():
@@ -120,14 +145,19 @@ def reserve(event: dict) -> str | None:
             key: slot for key, slot in slots.items()
             if slot["kind"] != "copilot" or not terminal(slot)
         }
+        target = args["session_id"] if tool == "send_session_message" else None
+        if target and any(slot.get("target") == target for slot in remaining.values()):
+            return f"Session {target} already has a queued-turn reservation."
         refusal = agent_caps.slot_refusal("copilot", caps, remaining)
         if refusal:
             return refusal
+        position = None if tool in SESSION_DISPATCH else transcript_position(transcript_path(owner))
         remaining[key] = {
             **agent_caps.new_slot("copilot", tool),
             "owner": owner, "call": call,
             "agent": (args.get("agent_id") or args.get("agentId")) if tool == "write_agent" else None,
-            "position": transcript_position(path),
+            "target": target,
+            "position": position,
             "synchronous": tool == "Agent" and args.get("mode") == "sync",
         }
         agent_caps.save_slots(remaining)

@@ -21,6 +21,7 @@ SHARED_HOOKS = Path(os.environ.get(
 ))
 SESSION = "00000000-0000-4000-8000-000000000001"
 KEY = f"copilot-{SESSION}"
+CHILD = "00000000-0000-4000-8000-000000000002"
 # Override the password database in fixture processes, not the production hook.
 FIXTURE_RUNNER = """
 import os, pwd, runpy, sys
@@ -371,15 +372,47 @@ class ClaudeParityTest(unittest.TestCase):
         self.transcript(started, {**started, "type": "subagent.failed"})
         self.assertEqual(self.pre_work("task", "next"), {})
 
-    def test_queued_session_work_is_refused_even_below_capacity(self) -> None:
+    def test_child_kickoff_reserves_capacity_but_empty_creation_does_not(self) -> None:
         self.set_cap(1)
-        for args in ({"session_id": "target"}, {"session_ids": ["one", "two"]}):
-            self.assertEqual(self.pre_work("send_session_message", "below", message="work",
-                                           **args)["permissionDecision"], "deny")
         self.assertEqual(self.pre_work("create_session", "empty", name="empty"), {})
-        self.assertEqual(self.pre_work("create_session", "launch", kickoff="work")
+        kickoff = {"prompt": "work"}
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff), {})
+        self.assertEqual(self.pre_work("create_session", "other", kickoff=kickoff)
+                         ["permissionDecision"], "deny")
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:launch"})
+
+    def test_child_dispatch_needs_a_call_and_exact_target(self) -> None:
+        self.set_cap(2)
+        for args in ({"session_id": "target"}, {"session_ids": [CHILD]}):
+            with self.subTest(args=args):
+                result = self.pre_work("send_session_message", "send", **args)
+                self.assertEqual(result["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("send_session_message", "", session_id=CHILD)
+                         ["permissionDecision"], "deny")
+        for options in ({"execution_location": "cloud"}, {"detached": True},
+                        {"coordinate_with_creator": False}, {"schedule": {"interval": "daily"}}):
+            with self.subTest(options=options):
+                result = self.pre_work("create_session", "launch",
+                                       kickoff={"prompt": "work"}, **options)
+                self.assertEqual(result["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("create_session", "scheduled",
+                                      schedule={"interval": "daily"})
                          ["permissionDecision"], "deny")
         self.assertEqual(json.loads(self.ledger.read_text()), {})
+
+    def test_child_receipt_does_not_release_queued_work(self) -> None:
+        self.set_cap(2)
+        args = {"session_id": CHILD, "message": "work"}
+        self.assertEqual(self.pre_work("send_session_message", "send", **args), {})
+        self.hook("postToolUse", toolName="send_session_message", toolCallId="send",
+                  toolArgs=args, toolResult={"resultType": "success"})
+        self.assertEqual(self.pre_work("send_session_message", "duplicate", **args)
+                         ["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("task", "second"), {})
+        self.assertEqual(self.pre_work("task", "third")["permissionDecision"], "deny")
+        slots = json.loads(self.ledger.read_text())
+        self.assertEqual(set(slots), {f"{KEY}:send", f"{KEY}:second"})
+        self.assertEqual(slots[f"{KEY}:send"]["target"], CHILD)
 
     def test_message_purpose_does_not_exempt_work_from_capacity(self) -> None:
         self.set_cap(1)
@@ -388,7 +421,8 @@ class ClaudeParityTest(unittest.TestCase):
             for tool in ("send_session_message", "write_agent"):
                 with self.subTest(purpose=purpose, tool=tool):
                     self.assertEqual(self.pre_work(
-                        tool, purpose, purpose=purpose, agent_id="other", message="report",
+                        tool, purpose, purpose=purpose, agent_id="other", session_id=CHILD,
+                        message="report",
                     )["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:first"})
 
