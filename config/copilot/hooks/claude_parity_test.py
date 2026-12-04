@@ -279,6 +279,32 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(sum(call == {} for call in calls), 1)
         self.assertNotIn(f"{KEY}:send", json.loads(self.ledger.read_text()))
 
+    def test_desktop_counts_consumed_handoff_and_kickoff_as_one_runtime(self) -> None:
+        self.set_cap(2)
+        args = {"kickoff": {"prompt": "Take over"}}
+        self.transcript({"type": "tool.execution_start", "data": {
+            "toolName": "create_session", "toolCallId": "kickoff", "arguments": args,
+        }})
+        self.assertEqual(self.pre_work("create_session", "kickoff", **args), {})
+        self.transcript({"type": "tool.execution_complete", "data": {
+            "toolCallId": "kickoff", "success": True, "result": {"content": (
+                f'Created session "Child" (id: {RUNTIME}) in project "Folder". '
+                "Its kickoff is pending; the session is available now. "
+                f"Link to it with ghapp://sessions/{RUNTIME}."
+            )},
+        }})
+        self.desktop_send("handoff")
+        self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
+        delivery = self.desktop_turn("different", completion=False)
+        self.assertEqual(self.pre_work("task", "unmatched")["permissionDecision"], "deny")
+        delivery.unlink()
+        self.desktop_turn("handoff", completion=False)
+        self.assertEqual(self.pre_work("task", "second-runtime"), {})
+        self.assertEqual(self.pre_work("task", "third-runtime")["permissionDecision"], "deny")
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {
+            f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
+        })
+
     def test_desktop_legacy_slot_rejects_unrelated_or_incomplete_delivery(self) -> None:
         self.set_cap(1)
         self.desktop_send("send")

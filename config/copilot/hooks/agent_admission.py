@@ -21,6 +21,11 @@ DESKTOP_RECEIPT = re.compile(
     rf"Message accepted for priority delivery to session [^\n]+\n"
     rf"Session ID: ({SESSION_ID.pattern})\.\s*",
 )
+DESKTOP_CREATE_RECEIPT = re.compile(
+    rf'Created session "[^"\n]+" \(id: ({SESSION_ID.pattern})\) in project "[^"\n]+"\.\x20'
+    r"Its kickoff is pending; the session is available now\. "
+    r"Link to it with ghapp://sessions/\1\.\s*",
+)
 DESKTOP_ENVELOPE = re.compile(
     r"^<cross_session_message>\n(.*?)\n</cross_session_message>\n\n",
     re.MULTILINE | re.DOTALL,
@@ -281,6 +286,22 @@ def desktop_dispatch(slot: dict) -> tuple[str, str] | None:
     return (receipt[1], args["message"]) if receipt else None
 
 
+def desktop_kickoff_runtime(slot: dict) -> str | None:
+    """Find the runtime identified by an exact successful kickoff receipt."""
+    events = desktop_call(slot)
+    if not events:
+        return None
+    start, completion = events
+    args = start.get("arguments")
+    result = completion.get("result")
+    if (not isinstance(args, dict) or not args.get("kickoff")
+            or completion.get("success") is not True or not isinstance(result, dict)):
+        return None
+    content = result.get("content")
+    receipt = DESKTOP_CREATE_RECEIPT.fullmatch(content) if isinstance(content, str) else None
+    return receipt[1] if receipt else None
+
+
 def desktop_idle(owner: str) -> dict[str, float]:
     """Use the last complete status read, with its start time as a lower bound."""
     raw = desktop_records(owner, TRANSCRIPT_TAIL_BYTES)
@@ -406,6 +427,38 @@ def desktop_terminal(slot: dict, snapshots: dict[str, dict[str, float]]) -> bool
     ))
 
 
+def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
+    """Count a consumed message once when its runtime already holds a kickoff slot."""
+    messages = [
+        (key, slot) for key, slot in slots.items()
+        if slot["kind"] == "copilot" and slot.get("task") == "send_session_message"
+    ]
+    if not messages:
+        return slots
+    kickoffs = {
+        (slot["owner"], runtime)
+        for slot in slots.values()
+        if slot["kind"] == "copilot" and slot.get("task") == "create_session"
+        and (runtime := desktop_kickoff_runtime(slot)) is not None
+    }
+    if not kickoffs:
+        return slots
+    counted = dict(slots)
+    for key, slot in messages:
+        dispatch = desktop_dispatch(slot)
+        if not dispatch or (slot["owner"], dispatch[0]) not in kickoffs:
+            continue
+        runtime, message = dispatch
+        events = desktop_events(desktop_records(runtime, DESKTOP_TRANSCRIPT_BYTES, complete=True))
+        if (events and events[0][0].get("type") == "session.start"
+                and events[0][1].get("sessionId") == runtime
+                and sum(record.get("type") == "user.message"
+                        and desktop_delivery(slot, data, message)
+                        for record, data in events) == 1):
+            del counted[key]
+    return counted
+
+
 def dispatch_refusal(event: dict) -> str | None:
     """Limit queued turns to identifiable requests on the local host."""
     tool, args = event["tool_name"], event["tool_input"]
@@ -460,6 +513,8 @@ def reserve(event: dict) -> str | None:
             )
         else:
             refusal = agent_caps.slot_refusal("copilot", caps, remaining)
+            if refusal:
+                refusal = agent_caps.slot_refusal("copilot", caps, copilot_capacity(remaining))
             if refusal and any(
                 slot["kind"] == "copilot" and slot.get("task") == "send_session_message"
                 for slot in remaining.values()
