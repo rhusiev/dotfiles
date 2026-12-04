@@ -79,7 +79,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 
 ## Headless CLI workers (Claude Code, Codex, OpenCode)
 
-- When I allow another runtime's CLI, run it from the persistent child session. The CLI turn does not replace the child session. It counts against the agent ceiling I set
+- When I allow another runtime's CLI, the orchestrator runs it directly with `agent-worker`. No Copilot child session needed to host it. Each running CLI worker counts against the agent ceiling I set, per runtime
 - Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`, then `send NAME @kickoff.md`. State for new turns lives in `~/.local/share/ai-sessions/.workers/NAME`. `AGENT_WORKER_HOME` can still select legacy state for inspection or stop
 - Each `send` runs one turn that ends on its own. The next `send` resumes the same session with its context: `claude -p --resume ID`, `codex exec resume ID` or `opencode run --session ID`
 - Use only the OpenCode models I allow; `work.md` lists them. `init` and `send` refuse an unapproved model id. `--allow-paid` records the exception in the worker config; a paid id added later still stops the turn
