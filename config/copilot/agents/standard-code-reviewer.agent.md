@@ -1,7 +1,7 @@
 ---
 name: standard-code-reviewer
 description: Review an ordinary code change for bugs and regressions. Use complex-code-reviewer for subtle interactions or concurrency
-model: gpt-6.2-sol
+model: mai-code-2
 reasoning-effort: medium
 tools: ["read", "search"]
 ---
