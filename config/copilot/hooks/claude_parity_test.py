@@ -227,12 +227,17 @@ class ClaudeParityTest(unittest.TestCase):
 
     def desktop_turn(
         self, call: str, *, owner: str = SESSION, completion: bool = True, kickoff: bool = False,
+        resume_source: str | None = None,
     ) -> Path:
         """Link the delivery envelope and the child's task-complete event."""
         def event(kind: str, data: dict, **fields: str) -> dict:
             return {"type": kind, "timestamp": "2026-12-04T09:50:00.001Z",
                     "data": data, **fields}
 
+        resume = [event("user.message", {
+            "source": resume_source, "messageId": "resume-input", "interactionId": "resume",
+        })] if resume_source else []
+        latest = "resume" if resume_source else "interaction"
         return self.transcript(
             event("session.start", {"sessionId": RUNTIME}),
             event("user.message", {
@@ -245,12 +250,13 @@ class ClaudeParityTest(unittest.TestCase):
                     "</cross_session_message>\n\nDo the work"
                 ),
             }),
+            *resume,
             event("assistant.message", {
-                "originatingMessageId": "input", "interactionId": "interaction",
+                "originatingMessageId": "input", "interactionId": latest,
                 "toolRequests": [{"name": "task_complete", "toolCallId": "finish"}],
             }),
             event("tool.execution_complete", {
-                "toolCallId": "finish", "interactionId": "interaction", "success": True,
+                "toolCallId": "finish", "interactionId": latest, "success": True,
             }, id="completed"),
             event("session.task_complete" if completion else "assistant.turn_end",
                   {"success": True}, parentId="completed"),
@@ -301,7 +307,10 @@ class ClaudeParityTest(unittest.TestCase):
         delivery = self.desktop_turn("different", completion=False)
         self.assertEqual(self.pre_work("task", "unmatched")["permissionDecision"], "deny")
         delivery.unlink()
-        self.desktop_turn("handoff", completion=False)
+        delivery = self.desktop_turn("handoff", completion=False)
+        header, _, tail = delivery.read_bytes().partition(b"\n")
+        previous = json.dumps({"type": "fixture.output", "data": {"text": "x" * (8 * 1024 * 1024)}})
+        delivery.write_bytes(header + b"\n" + previous.encode() + b"\n" + tail)
         self.assertEqual(self.pre_work("task", "second-runtime"), {})
         self.assertEqual(self.pre_work("task", "third-runtime")["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {
@@ -313,11 +322,16 @@ class ClaudeParityTest(unittest.TestCase):
         self.desktop_create("kickoff")
         self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
         self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
-        for owner, completion in ((CHILD, True), (SESSION, False), (SESSION, True)):
-            with self.subTest(owner=owner, completion=completion):
-                turn = self.desktop_turn("kickoff", owner=owner, completion=completion, kickoff=True)
+        for owner, completion, source in (
+            (CHILD, True, None), (SESSION, False, None),
+            (SESSION, True, "user"), (SESSION, True, "autopilot"),
+        ):
+            with self.subTest(owner=owner, completion=completion, source=source):
+                turn = self.desktop_turn(
+                    "kickoff", owner=owner, completion=completion, kickoff=True, resume_source=source,
+                )
                 result = self.pre_work("task", "new-runtime")
-                if owner == SESSION and completion:
+                if source == "autopilot":
                     self.assertEqual(result, {})
                 else:
                     self.assertEqual(result["permissionDecision"], "deny")

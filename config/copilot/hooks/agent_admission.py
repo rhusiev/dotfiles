@@ -196,9 +196,12 @@ def terminal(slot: dict) -> bool:
     )
 
 
-def desktop_records(session: str, limit: int, *, complete: bool = False) -> bytes:
-    """Read whole records, or refuse a partial child transcript."""
+def desktop_records(
+    session: str, limit: int, *, complete: bool = False, keep_header: bool = False,
+) -> bytes:
+    """Read whole records, optionally retaining the runtime identity with a bounded tail."""
     path = transcript_path(session)
+    header = b""
     try:
         with path.open("rb") as stream:
             info = os.fstat(stream.fileno())
@@ -206,17 +209,21 @@ def desktop_records(session: str, limit: int, *, complete: bool = False) -> byte
             if start and complete:
                 return b""
             if start:
+                if keep_header:
+                    header = stream.readline(WRITE_REQUEST_LOOKBACK_BYTES)
+                    if not header.endswith(b"\n"):
+                        return b""
                 stream.seek(start - 1)
             aligned = start == 0 or stream.read(1) == b"\n"
             data = stream.read(info.st_size - start)
-        if complete:
+        if complete or keep_header:
             current = path.stat()
             if (not os.path.samestat(info, current) or current.st_size != info.st_size
                     or current.st_mtime_ns != info.st_mtime_ns or not data.endswith(b"\n")):
                 return b""
     except FileNotFoundError:
         return b""
-    return data if aligned else data.partition(b"\n")[2]
+    return header + (data if aligned else data.partition(b"\n")[2])
 
 
 def desktop_events(raw: bytes, match: bytes = b"") -> list[tuple[dict, dict]]:
@@ -369,6 +376,8 @@ def desktop_completed(
             or events[0][1].get("sessionId") != runtime):
         return False
     origin = interaction = completed_call = None
+    autopilot_interaction = None
+    can_resume = True
     requests = set()
     done = False
     kickoff = slot.get("task") == "create_session"
@@ -380,6 +389,9 @@ def desktop_completed(
             if at is None or at >= idle_at:
                 return False
         if kind == "user.message":
+            if origin:
+                can_resume = can_resume and data.get("source") == "autopilot"
+                autopilot_interaction = data.get("interactionId") if can_resume else None
             if kickoff:
                 owner = slot["owner"].removeprefix("copilot-")
                 delivered = (first_input and data.get("source") == f"agent-{owner}"
@@ -392,17 +404,20 @@ def desktop_completed(
                 if origin is not None or not data.get("messageId") or not data.get("interactionId"):
                     return False
                 origin, interaction = data["messageId"], data["interactionId"]
-        elif origin and data.get("interactionId") == interaction:
+        elif origin and (event_interaction := data.get("interactionId")) and (
+            event_interaction in (interaction, autopilot_interaction)
+        ):
             if kind == "assistant.message" and data.get("originatingMessageId") == origin:
                 tools = data.get("toolRequests", [])
                 if not isinstance(tools, list):
                     return False
                 requests.update(
-                    request["toolCallId"] for request in tools
+                    (event_interaction, request["toolCallId"]) for request in tools
                     if isinstance(request, dict) and request.get("name") == "task_complete"
                     and isinstance(request.get("toolCallId"), str)
                 )
-            elif (kind == "tool.execution_complete" and data.get("toolCallId") in requests
+            elif (kind == "tool.execution_complete"
+                    and (event_interaction, data.get("toolCallId")) in requests
                     and data.get("success") is True):
                 if completed_call is not None or not isinstance(record.get("id"), str):
                     return False
@@ -469,7 +484,7 @@ def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
         if not dispatch or (slot["owner"], dispatch[0]) not in kickoffs:
             continue
         runtime, message = dispatch
-        events = desktop_events(desktop_records(runtime, DESKTOP_TRANSCRIPT_BYTES, complete=True))
+        events = desktop_events(desktop_records(runtime, DESKTOP_TRANSCRIPT_BYTES, keep_header=True))
         if (events and events[0][0].get("type") == "session.start"
                 and events[0][1].get("sessionId") == runtime
                 and sum(record.get("type") == "user.message"
