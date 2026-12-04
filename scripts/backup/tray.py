@@ -8,12 +8,13 @@ window. The menu holds every action one click away.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 from PyQt6.QtCore import QLockFile, QObject, QProcess, QTimer
-from PyQt6.QtGui import QAction
+from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from tray_flash import Copier, FlashDialog
@@ -32,6 +33,9 @@ BUSY_REFRESH_MS = 2_000
 AFTER_START_MS = 1_000
 FLASH_POLL_MS = 15_000
 NOTIFY_MS = 8_000
+REPLACE_WAIT_MS = 5_000
+SIGNAL_POLL_MS = 500
+FALLBACK_ICON_THEME = "breeze"
 CANCELED_MARKER = "input canceled"
 
 
@@ -72,8 +76,8 @@ class Tray(QObject):
         self.copier.poll()
         self.flash_timer.start(FLASH_POLL_MS)
 
-    def _action(self, text: str, slot) -> QAction:
-        action = QAction(text, self.menu)
+    def _action(self, text: str, slot, icon: str = "") -> QAction:
+        action = QAction(QIcon.fromTheme(icon), text, self.menu)
         action.triggered.connect(slot)
         return action
 
@@ -81,17 +85,19 @@ class Tray(QObject):
         menu = self.menu
         menu.addActions(list(self.rows.values()))
         entries = [
-            ("Run all now", self.run_all), None, "Codes",
-            ("Unlock Codes…", lambda: self.run_codes("open")),
-            ("Seal Codes", lambda: self.run_codes("seal")), "Keys",
-            ("Release key…", lambda: self.open_key(document=False)),
-            ("Document key…", lambda: self.open_key(document=True)), None,
-            ("Copy to flash drive…", self.show_flash),
-            ("Resume lost sessions…", self.show_sessions),
-            ("Open Backups folder", lambda: subprocess.Popen(["xdg-open", STAGED_DIR])), None,
+            ("Run all now", self.run_all, "media-playback-start"), None, "Codes",
+            ("Unlock Codes…", lambda: self.run_codes("open"), "object-unlocked"),
+            ("Seal Codes", lambda: self.run_codes("seal"), "object-locked"), "Keys",
+            ("Release key…", lambda: self.open_key(document=False), "view-certificate"),
+            ("Document key…", lambda: self.open_key(document=True), "document-sign"), None,
+            ("Copy to flash drive…", self.show_flash, "drive-removable-media-usb"),
+            ("Resume lost sessions…", self.show_sessions, "view-refresh"),
+            ("Open Backups folder", lambda: subprocess.Popen(["xdg-open", STAGED_DIR]), "folder-open"),
+            None,
             ("Update system and server…",
-             lambda: open_terminal("zsh", "-c", f"source {ALIASES}; update -s")),
-            ("Quit", QApplication.quit),
+             lambda: open_terminal("zsh", "-c", f"source {ALIASES}; update -s"),
+             "system-software-update"),
+            ("Quit", QApplication.quit, "application-exit"),
         ]
         for entry in entries:
             if entry is None:
@@ -195,13 +201,38 @@ class Tray(QObject):
         process.start(str(RC_RESUME), uuids)
 
 
+def use_icon_theme() -> None:
+    """Find the system icon theme outside a KDE session too, e.g. when Qt runs offscreen."""
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    icon_dirs = [str(Path(path, "icons")) for path in data_dirs.split(":") if path]
+    QIcon.setThemeSearchPaths([*QIcon.themeSearchPaths(), *icon_dirs])
+    QIcon.setFallbackThemeName(FALLBACK_ICON_THEME)
+
+
+def replace_running(lock: QLockFile) -> bool:
+    """Stop the tray that holds the lock, so a second launch restarts it."""
+    is_known, pid, _host, _app = lock.getLockInfo()
+    if is_known and pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            lock.removeStaleLockFile()
+    return lock.tryLock(REPLACE_WAIT_MS)
+
+
 def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    # Python handles signals only between bytecodes, so wake it while Qt idles
+    wake = QTimer()
+    wake.start(SIGNAL_POLL_MS)
+    wake.timeout.connect(lambda: None)
+    use_icon_theme()
     lock = QLockFile(str(LOCK_PATH))
-    if not lock.tryLock(0):
-        print("backup tray already runs", file=sys.stderr)
-        return 0
+    if not lock.tryLock(0) and not replace_running(lock):
+        print("the running backup tray did not quit", file=sys.stderr)
+        return 1
     tray = Tray()
     tray.start()
     return app.exec()
