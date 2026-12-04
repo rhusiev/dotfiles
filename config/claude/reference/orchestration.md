@@ -12,12 +12,14 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 ## Planning and dispatch
 
 - Before dispatching, read the project's plan, agent rules and architecture. Write task order, dependencies, acceptance tests and the progress model into the plan. Start only tasks whose dependencies are met
+- Delegate to child sessions with their own history and workspace. This includes implementation, reviews and long investigations. Use a parent-bound sub-agent only for a quick read-only check
+- If the host cannot start a child session within the agent cap, name the blocker and continue independent work. Do not substitute a parent-bound or standalone worker
 - Before a wave, find tasks that touch the same files and state the merge order. No two running agents own the same files, branch, slot or mutable resource without an explicit ownership rule
 - One worktree and one branch per sub-agent, from the integration branch, named after its task: `feat/<task>-<slug>`, `fix/<task>-<slug>`, `chore/<task>-<slug>`. One task per branch. Commits follow `git.md` and the repository's conventions
 - Every brief is self-contained (the agent does not see this conversation): goal, worktree path, branch, base commit, context paths, allowed modules and files, constraints, what not to touch, verification tier and exact commands, acceptance tests, evidence and report format
 - Treat brief commands as code. Reread them when a loop slows. A command copied from an earlier brief is a lead; the repository's documented gate tiers are the truth
 - Set model and thinking level explicitly for every sub-agent. Highest for the orchestrator, architecture, subtle reviews and escalated ranges. Next level down (normally high) for implementation against an agreed brief. Lower for mechanical work and ordinary reading: bulk reader for lookups, careful reader for understanding, deep reader for subtle judgment. Never let a sub-agent silently inherit the highest level. A task that needs more judgment than its level: escalate to a stronger agent or take it yourself
-- Record each agent's full session ID (short prefixes fail as message targets), role, model and thinking level in the plan. Prefer long context for an agent expected to run over a day when the budget allows
+- Record each child's full session ID, role, model and thinking level in the plan. Verify that the host can inspect the child by ID outside the parent turn. Prefer long context for an agent expected to run over a day when the budget allows
 - Run independent tasks in parallel, dependent ones in waves. Staff the critical path first, then fill spare capacity with non-overlapping work
 - Spread each progress area over enough agents. One agent holding most open items of an area, or a review round per item, is a bottleneck: move independent items to an idle agent
 - Record each agent's restrictions in the plan (what it read, what it may author, which hosts or repositories it may touch). Check them before every assignment
@@ -77,7 +79,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 
 ## Headless CLI workers (Claude Code, Codex, OpenCode)
 
-- When I allow it, run another runtime's CLI as your own sub-agent, to use that runtime's limits. It counts against the agent ceiling I set
+- When I allow another runtime's CLI, run it from the persistent child session. The CLI turn does not replace the child session. It counts against the agent ceiling I set
 - Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`, then `send NAME @kickoff.md`. State for new turns lives in `~/.local/share/ai-sessions/.workers/NAME`. `AGENT_WORKER_HOME` can still select legacy state for inspection or stop
 - Each `send` runs one turn that ends on its own. The next `send` resumes the same session with its context: `claude -p --resume ID`, `codex exec resume ID` or `opencode run --session ID`
 - Use only the OpenCode models I allow; `work.md` lists them. `init` and `send` refuse an unapproved model id. `--allow-paid` records the exception in the worker config; a paid id added later still stops the turn
