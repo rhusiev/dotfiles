@@ -73,7 +73,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 ## Waiting and messages
 
 - A driver or waiter advances only on an explicit terminal status. An empty, malformed or error reply retries or stops; it never counts as done. After stopping a scripted step, return each worktree it touched to its branch
-- An agent that cannot wake itself (an external process, a turn-based worker) gets a check at every wake: is its job alive, and did it finish without a new turn
+- When a worker goes idle, and at each wake, check its named job or exit record before reporting "waiting". If finished, consume the result and give the existing owner its next authorized step. If still running, name who will consume it and which event wakes them. A worker handing back a finished gate reports the revision, exit status, log and unresolved failures; a shell ID alone is not a result
 - Never wait in a blocking call. Keep a queued job in an async shell, end the turn, act on the completion notification. Dropping the job or polling it with long reads is the defect; polling also hides incoming messages. Requeue a dropped job, record the gap, never duplicate its work
 - Message an agent only when it changes what the agent does. Tell agents not to acknowledge, and not to reply when nothing is pending
 
