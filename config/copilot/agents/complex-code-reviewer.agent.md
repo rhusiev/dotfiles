@@ -1,7 +1,7 @@
 ---
 name: complex-code-reviewer
 description: Review a code change that requires deeper reasoning about concurrency, ordering, recovery, or cross-component invariants
-model: gemini-4-neon
+model: gpt-6.2-astra
 reasoning-effort: medium
 tools: ["read", "search"]
 ---
