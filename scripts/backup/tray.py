@@ -87,9 +87,8 @@ class Tray(QObject):
         entries = [
             ("Run all now", self.run_all, "media-playback-start"), None, "Codes",
             ("Unlock Codes…", lambda: self.run_codes("open"), "object-unlocked"),
-            ("Seal Codes", lambda: self.run_codes("seal"), "object-locked"), "Keys",
-            ("Release key…", lambda: self.open_key(document=False), "view-certificate"),
-            ("Document key…", lambda: self.open_key(document=True), "document-sign"), None,
+            ("Seal Codes", lambda: self.run_codes("seal"), "object-locked"), None,
+            ("Open key…", self.open_key, "view-certificate"),
             ("Copy to flash drive…", self.show_flash, "drive-removable-media-usb"),
             ("Resume lost sessions…", self.show_sessions, "view-refresh"),
             ("Open Backups folder", lambda: subprocess.Popen(["xdg-open", STAGED_DIR]), "folder-open"),
@@ -167,8 +166,8 @@ class Tray(QObject):
         process.finished.connect(finished)
         process.start(sys.executable, [str(KEY_SCRIPT), mode])
 
-    def open_key(self, document: bool) -> None:
-        dialog = KeyDialog(document)
+    def open_key(self) -> None:
+        dialog = KeyDialog()
         if dialog.exec() and (name := dialog.selected()):
             open_terminal(str(RELEASE_KEYS), "open", name)
             self.notify("Terminal opened",

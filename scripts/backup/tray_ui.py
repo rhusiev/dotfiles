@@ -225,7 +225,7 @@ def _tree(headers: list[str]) -> QTreeWidget:
 class KeyDialog(QDialog):
     """Pick an encrypted key to open in a terminal."""
 
-    def __init__(self, document: bool) -> None:
+    def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Open key")
         self.setMinimumWidth(DIALOG_WIDTH)
@@ -237,8 +237,7 @@ class KeyDialog(QDialog):
             item = QTreeWidgetItem([name, use])
             item.setData(0, Qt.ItemDataRole.UserRole, path.name)
             self.tree.addTopLevelItem(item)
-            if is_document == document and self.tree.currentItem() is None:
-                self.tree.setCurrentItem(item)
+        self.tree.setCurrentItem(self.tree.topLevelItem(0))
         self.tree.itemDoubleClicked.connect(self.accept)
         hint = QLabel("A terminal asks for the passphrase and keeps the key in RAM until it closes.")
         hint.setWordWrap(True)
