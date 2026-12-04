@@ -319,6 +319,16 @@ class ClaudeParityTest(unittest.TestCase):
             f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
         })
 
+    def test_desktop_counts_a_handoff_once_after_the_runtime_transcript_grows(self) -> None:
+        self.set_cap(2)
+        self.desktop_create("kickoff")
+        self.desktop_send("handoff")
+        delivery = self.desktop_turn("handoff", completion=False)
+        output = {"type": "fixture.output", "data": {"text": "x" * (9 * 1024 * 1024)}}
+        delivery.write_bytes(delivery.read_bytes() + json.dumps(output).encode() + b"\n")
+        self.assertEqual(self.pre_work("task", "second-runtime"), {})
+        self.assertEqual(self.pre_work("task", "third-runtime")["permissionDecision"], "deny")
+
     def test_desktop_reclaims_kickoff_only_after_exact_completion_and_idle(self) -> None:
         self.set_cap(1)
         self.desktop_create("kickoff")

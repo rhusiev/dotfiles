@@ -201,8 +201,13 @@ def terminal(slot: dict) -> bool:
 
 def desktop_records(
     session: str, limit: int, *, complete: bool = False, keep_header: bool = False,
+    growing: bool = False,
 ) -> bytes:
-    """Read whole records, optionally retaining the runtime identity with a bounded tail."""
+    """Read whole records, optionally retaining the runtime identity with a bounded tail.
+
+    A growing read serves a live transcript. It cuts at the last whole record
+    instead of requiring an unchanged file, which suits proof of past events.
+    """
     path = transcript_path(session)
     header = b""
     try:
@@ -219,7 +224,9 @@ def desktop_records(
                 stream.seek(start - 1)
             aligned = start == 0 or stream.read(1) == b"\n"
             data = stream.read(info.st_size - start)
-        if complete or keep_header:
+        if growing:
+            data = data[: data.rfind(b"\n") + 1]
+        elif complete or keep_header:
             current = path.stat()
             if (not os.path.samestat(info, current) or current.st_size != info.st_size
                     or current.st_mtime_ns != info.st_mtime_ns or not data.endswith(b"\n")):
@@ -497,7 +504,7 @@ def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
         if not dispatch or (slot["owner"], dispatch[0]) not in kickoffs:
             continue
         runtime, message = dispatch
-        events = desktop_events(desktop_records(runtime, DESKTOP_TRANSCRIPT_BYTES, keep_header=True))
+        events = desktop_events(desktop_records(runtime, DESKTOP_COMPLETE_BYTES, growing=True))
         if (events and events[0][0].get("type") == "session.start"
                 and events[0][1].get("sessionId") == runtime
                 and sum(record.get("type") == "user.message"
