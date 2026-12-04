@@ -428,29 +428,41 @@ def desktop_terminal(slot: dict, snapshots: dict[str, DesktopStatus]) -> bool:
     return False
 
 
+def consumed_send(slot: dict) -> str | None:
+    """Return the receiving runtime only for one proven delivery of this call."""
+    dispatch = desktop_dispatch(slot)
+    if not dispatch:
+        slot["missing"] = "matching send and host acceptance receipt"
+        return None
+    proof = child_proof(slot, *dispatch)
+    if proof.get("matches") != 1 or proof.get("invalid"):
+        return None
+    return dispatch[0]
+
+
 def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
-    """Count a consumed message once when its runtime already holds a kickoff slot."""
+    """Count confirmed delivered turns once per serial runtime; keep pending sends separate."""
     messages = [
         (key, slot) for key, slot in slots.items()
         if slot["kind"] == "copilot" and slot.get("task") == "send_session_message"
     ]
     if not messages:
         return slots
-    kickoffs = {
-        (slot["owner"], dispatch[0])
+    represented = {
+        dispatch[0]
         for slot in slots.values()
         if slot["kind"] == "copilot" and slot.get("task") == "create_session"
         and (dispatch := desktop_kickoff(desktop_call(slot))) is not None
     }
-    if not kickoffs:
-        return slots
     counted = dict(slots)
     for key, slot in messages:
-        dispatch = desktop_dispatch(slot)
-        if not dispatch or (slot["owner"], dispatch[0]) not in kickoffs:
+        runtime = consumed_send(slot)
+        if runtime is None:
             continue
-        if child_proof(slot, *dispatch).get("matches") == 1:
+        if runtime in represented:
             del counted[key]
+        else:
+            represented.add(runtime)
     return counted
 
 
@@ -502,12 +514,13 @@ def reserve(event: dict) -> str | None:
             )
         }
         target = args["session_id"] if tool == "send_session_message" else None
-        if target and any(slot.get("target") == target for slot in remaining.values()):
-            refusal = (
-                f"Session {target} already has a queued-turn reservation. "
-                "If the child finished, read get_sessions_status before retrying."
-            )
-            counted = {k: v for k, v in remaining.items() if v.get("target") == target}
+        pending = {
+            k: v for k, v in remaining.items()
+            if target and v.get("target") == target and not consumed_send(v)
+        }
+        if pending:
+            refusal = f"Session {target} already has a queued-turn reservation; delivery is unconfirmed."
+            counted = pending
         else:
             counted = remaining
             refusal = agent_caps.slot_refusal("copilot", caps, remaining)

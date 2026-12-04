@@ -322,6 +322,46 @@ class ClaudeParityTest(unittest.TestCase):
             f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
         })
 
+    def test_consumed_send_unblocks_queue_not_capacity(self) -> None:
+        self.set_cap(2)
+        self.desktop_send("original")
+        args = {"session_id": CHILD, "message": "Follow-up"}
+        self.assertIn("queued-turn reservation", str(self.pre_work("send_session_message", "pending", **args)))
+        unrelated = self.desktop_turn("unrelated", completion=False)
+        self.assertIn("queued-turn reservation", str(self.pre_work("send_session_message", "mismatch", **args)))
+        unrelated.unlink()
+        self.desktop_turn("original", completion=False)
+        self.set_cap(1)
+        self.assertIn("1/1 busy", str(self.pre_work("send_session_message", "full", **args)))
+        self.set_cap(2)
+
+        def send_from_peer(call: str) -> dict:
+            return self.hook("preToolUse", sessionId="peer", toolName="functions.send_session_message",
+                             toolCallId=call, toolArgs=json.dumps(args), agentId="parent")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(send_from_peer, ("follow-a", "follow-b")))
+        self.assertEqual(results.count({}), 1)
+        self.assertIn("queued-turn reservation", str(results))
+        self.assertIn(f"{KEY}:original", json.loads(self.ledger.read_text()))
+
+    def test_consumed_sends_to_same_runtime_without_kickoff_count_once(self) -> None:
+        self.set_cap(2)
+        self.desktop_send("first")
+        child = self.desktop_turn("first", completion=False)
+        self.desktop_send("second")
+        self.assertIn("2/2 busy", str(self.pre_work("task", "second-pending")))
+        original = next(json.loads(line) for line in child.read_text().splitlines()
+                        if json.loads(line)["type"] == "user.message")
+        data = original["data"]
+        data["transformedContent"] = data["transformedContent"].replace(
+            "source_tool_call_id: first", "source_tool_call_id: second",
+        )
+        data.update(messageId="second-input", interactionId="second-interaction")
+        self.transcript(original, session=RUNTIME)
+        self.assertEqual(self.pre_work("task", "spare-slot"), {})
+        self.assertIn("2/2 busy", str(self.pre_work("task", "no-more")))
+
     def test_desktop_counts_a_handoff_once_after_the_runtime_transcript_grows(self) -> None:
         self.set_cap(2)
         self.desktop_create("kickoff")

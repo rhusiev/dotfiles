@@ -29,7 +29,7 @@ If recovery reports an oversized plan, use the bounded reads and atomic replacem
 
 ## Worker admission
 
-Reserve before launch. A queued turn can lack a PID. Consume an exact terminal receipt before reclaiming its slot. A timeout, quiet child or old reservation alone proves nothing. Read fresh session status on the indicated host. If a reservation still cannot be reconciled, identify its owner, call and missing proof. Never raise caps or edit the ledger to get past a refusal
+Reserve before launch. A queued turn can lack a PID. One exact delivery clears the pending-message check for that recipient, not the capacity charge. A follow-up still needs capacity. Reclaim a slot only with terminal evidence. A timeout, quiet child or old reservation alone proves nothing. If delivery or completion is uncertain, identify the owner, call and missing proof. Never raise caps or edit the ledger to get past a refusal
 
 `agent-slots status` shows raw reservations, not necessarily distinct workers. `agent-worker unread` identifies completed headless turns not yet consumed. A cap change requires the user's approval. Maintenance affecting other workers requires confirmation that their turns and queued work stopped
 
