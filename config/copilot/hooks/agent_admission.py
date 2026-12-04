@@ -17,6 +17,7 @@ WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
 DESKTOP_TRANSCRIPT_BYTES = 8 * TRANSCRIPT_TAIL_BYTES
 # A child that worked for hours writes more than the tail bound. Its completion proof needs the whole file.
 DESKTOP_COMPLETE_BYTES = 64 * TRANSCRIPT_TAIL_BYTES
+DesktopStatus = tuple[float, dict[str, float], frozenset[str]]
 SESSION_DISPATCH = {"create_session", "send_session_message"}
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 DESKTOP_RECEIPT = re.compile(
@@ -312,8 +313,13 @@ def desktop_kickoff(events: tuple[dict, dict] | None) -> tuple[str, str] | None:
     return (receipt[1], prompt) if receipt else None
 
 
-def desktop_idle(owner: str) -> dict[str, float]:
-    """Use the last complete status read, with its start time as a lower bound."""
+def desktop_idle(owner: str) -> DesktopStatus:
+    """Use the last complete status read, with its start time as a lower bound.
+
+    Returns the read time, the idle children and every listed child. A child
+    that finished and was archived is absent from the list.
+    """
+    none = (0.0, {}, frozenset())
     raw = desktop_records(owner, TRANSCRIPT_TAIL_BYTES)
     # The post-tool hook receives an elided result. The host writes the full
     # result after that hook ends.
@@ -327,21 +333,21 @@ def desktop_idle(owner: str) -> dict[str, float]:
                 and record.get("type") == "tool.execution_complete"):
             results.append(data.get("result") if data.get("success") is True else None)
     if len(results) != 1:
-        return {}
+        return none
     result = results[0]
     if at is None or not isinstance(result, dict) or not isinstance(result.get("content"), str):
-        return {}
+        return none
     try:
         status = json.loads(result["content"])
     except ValueError:
-        return {}
+        return none
     rows = status.get("sessions") if isinstance(status, dict) else None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        return {}
+        return none
     ids = [row.get("id") for row in rows]
     if not all(isinstance(value, str) for value in ids) or len(set(ids)) != len(ids):
-        return {}
-    return {
+        return none
+    idle = {
         row["id"]: at for row in rows
         if row.get("coordinating_creator_session_id") == owner.removeprefix("copilot-")
         and row.get("activity") == {"status": "idle"} and row.get("is_running") is False
@@ -349,6 +355,7 @@ def desktop_idle(owner: str) -> dict[str, float]:
         and row.get("awaiting_plan_approval") is False
         and not row.get("was_interrupted") and not row.get("last_error")
     }
+    return at, idle, frozenset(ids)
 
 
 def desktop_delivery(slot: dict, data: dict, message: str) -> bool:
@@ -430,7 +437,7 @@ def desktop_completed(
     return done
 
 
-def desktop_terminal(slot: dict, snapshots: dict[str, dict[str, float]]) -> bool:
+def desktop_terminal(slot: dict, snapshots: dict[str, DesktopStatus]) -> bool:
     if not slot.get("call"):
         return False
     task = slot.get("task")
@@ -456,12 +463,16 @@ def desktop_terminal(slot: dict, snapshots: dict[str, dict[str, float]]) -> bool
     owner = slot["owner"]
     if owner not in snapshots:
         snapshots[owner] = desktop_idle(owner)
-    idle = snapshots[owner]
-    if task == "send_session_message" and idle:
+    read_at, idle, listed = snapshots[owner]
+    if task == "send_session_message" and listed:
         dispatch = desktop_dispatch(slot)
-    return bool(dispatch and dispatch[0] in idle and desktop_completed(
-        slot, *dispatch, idle[dispatch[0]],
-    ))
+    if not dispatch:
+        return False
+    runtime = dispatch[0]
+    if runtime in idle:
+        return desktop_completed(slot, *dispatch, idle[runtime])
+    # An archived child leaves the status list. Its completion proof still has to predate the read.
+    return bool(listed and runtime not in listed and desktop_completed(slot, *dispatch, read_at))
 
 
 def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
@@ -535,7 +546,7 @@ def reserve(event: dict) -> str | None:
         slots = agent_caps.load_slots()
         if key in slots:
             return "This Copilot request already holds a slot."
-        snapshots: dict[str, dict[str, float]] = {}
+        snapshots: dict[str, DesktopStatus] = {}
         remaining = {
             key: slot for key, slot in slots.items()
             if slot["kind"] != "copilot" or not (

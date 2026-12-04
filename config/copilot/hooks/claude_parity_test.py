@@ -263,9 +263,11 @@ class ClaudeParityTest(unittest.TestCase):
             session=RUNTIME,
         )
 
-    def desktop_status(self, call: str, stamp: str, state: str) -> None:
+    def desktop_status(
+        self, call: str, stamp: str, state: str, listed: bool = True,
+    ) -> None:
         row = {
-            "id": RUNTIME, "activity": {"status": state},
+            "id": RUNTIME if listed else CHILD, "activity": {"status": state},
             "coordinating_creator_session_id": SESSION, "is_running": False,
             "awaiting_user_input": False, "awaiting_plan_approval": False,
         }
@@ -348,6 +350,21 @@ class ClaudeParityTest(unittest.TestCase):
         turn.write_bytes(header + b"\n" + json.dumps(output).encode() + b"\n" + tail)
         self.assertEqual(self.pre_work("task", "new-runtime"), {})
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:new-runtime"})
+
+    def test_desktop_reclaims_an_archived_child_after_task_complete(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        self.desktop_turn("send")
+        self.desktop_status("archived", "2026-12-04T09:52:00.000Z", "idle", listed=False)
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.assertNotIn(f"{KEY}:send", json.loads(self.ledger.read_text()))
+
+    def test_desktop_keeps_an_archived_child_without_task_complete(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("send")
+        self.desktop_turn("send", completion=False)
+        self.desktop_status("archived", "2026-12-04T09:52:00.000Z", "idle", listed=False)
+        self.assertEqual(self.pre_work("task", "next")["permissionDecision"], "deny")
 
     def test_desktop_legacy_slot_rejects_unrelated_or_incomplete_delivery(self) -> None:
         self.set_cap(1)
