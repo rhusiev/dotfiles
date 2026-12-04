@@ -18,6 +18,54 @@ HOOK = Path(__file__).with_name("agent-cap-hook.py")
 CONFIG = HOOK.parents[2]
 
 
+class HereDocumentTest(unittest.TestCase):
+    """Keep shell data and shell commands separate in the admission check."""
+
+    def test_quoted_data_can_mention_the_ledger(self) -> None:
+        with mock.patch.object(agent_caps, "SLOTS", Path("/fixture-slots.json")):
+            for header, delimiter in (
+                ("<<'END'", "END"),
+                ('<<"END"', "END"),
+                (r"<<\END", "END"),
+                ("<<-'END'", "\tEND"),
+            ):
+                with self.subTest(header=header):
+                    event = {
+                        "tool_name": "Bash",
+                        "tool_input": {
+                            "command": f"cat {header}\nrm /fixture-slots.json\n{delimiter}",
+                        },
+                    }
+                    self.assertIsNone(agent_caps.tool_refusal(event))
+
+    def test_write_after_heredoc_is_still_refused(self) -> None:
+        with mock.patch.object(agent_caps, "SLOTS", Path("/fixture-slots.json")):
+            event = {
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat <<'END'\nEND\nrm /fixture-slots.json"},
+            }
+            self.assertEqual(
+                agent_caps.tool_refusal(event),
+                "Only the user may edit agent admission files.",
+            )
+
+    def test_empty_heredoc_ends_at_first_delimiter(self) -> None:
+        command = "cat <<'END'\nEND\nprintf sample\nEND\n"
+        shell_text = "\n".join(part for part, _ in agent_caps.shell_segments(command))
+        self.assertIn("printf sample", shell_text)
+
+    def test_unsupported_syntax_does_not_hide_lines(self) -> None:
+        for command in (
+            "cat <<END\nprintf sample\nEND\n",
+            "printf '%s' \"<<'END'\"\nprintf sample\nEND\n",
+            "cat <<'END'\n END\nprintf sample\n",
+            "cat <<'END'\nEND \nprintf sample\n",
+            "cat <<'FIRST' <<'SECOND'\nFIRST\nSECOND\nprintf sample\n",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(agent_caps.without_literal_heredoc(command), command)
+
+
 class NativeAdmissionTest(unittest.TestCase):
     """Exercise the command and failure policy registered by each runtime."""
 

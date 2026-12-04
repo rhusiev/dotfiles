@@ -209,8 +209,30 @@ def native_refusal(backend: str, event: dict) -> str | None:
     return None
 
 
+SIMPLE_QUOTED_HEREDOC = re.compile(
+    r"\A[ \t]*[A-Za-z0-9_./~+-]+(?:[ \t]+[A-Za-z0-9_./~+-]+)*[ \t]+"
+    r"""<<(-?)[ \t]*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|\\([A-Za-z0-9_]+))"""
+    r"[ \t]*\n",
+)
+
+
+def without_literal_heredoc(command: str) -> str:
+    """Skip data only for a simple leading command with one quoted heredoc."""
+    header = SIMPLE_QUOTED_HEREDOC.match(command)
+    if header is None:
+        return command
+    strip_tabs, single_quoted, double_quoted, escaped = header.groups()
+    delimiter = single_quoted or double_quoted or escaped
+    lines = command[header.end():].split("\n")
+    for index, line in enumerate(lines):
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            return command[:header.end()] + "\n".join(lines[index + 1:])
+    return command
+
+
 def shell_segments(command: str) -> Iterator[tuple[str, str]]:
     """Split literal command boundaries outside quotes."""
+    command = without_literal_heredoc(command)
     start = 0
     for token in SHELL_TOKEN.finditer(command):
         if token["separator"]:
