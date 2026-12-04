@@ -286,20 +286,21 @@ def desktop_dispatch(slot: dict) -> tuple[str, str] | None:
     return (receipt[1], args["message"]) if receipt else None
 
 
-def desktop_kickoff_runtime(slot: dict) -> str | None:
-    """Find the runtime identified by an exact successful kickoff receipt."""
-    events = desktop_call(slot)
+def desktop_kickoff(events: tuple[dict, dict] | None) -> tuple[str, str] | None:
+    """Match the kickoff prompt and runtime identified by its exact host receipt."""
     if not events:
         return None
     start, completion = events
     args = start.get("arguments")
     result = completion.get("result")
-    if (not isinstance(args, dict) or not args.get("kickoff")
+    kickoff = args.get("kickoff") if isinstance(args, dict) else None
+    prompt = kickoff.get("prompt") if isinstance(kickoff, dict) else None
+    if (not isinstance(prompt, str) or not prompt
             or completion.get("success") is not True or not isinstance(result, dict)):
         return None
     content = result.get("content")
     receipt = DESKTOP_CREATE_RECEIPT.fullmatch(content) if isinstance(content, str) else None
-    return receipt[1] if receipt else None
+    return (receipt[1], prompt) if receipt else None
 
 
 def desktop_idle(owner: str) -> dict[str, float]:
@@ -370,16 +371,27 @@ def desktop_completed(
     origin = interaction = completed_call = None
     requests = set()
     done = False
+    kickoff = slot.get("task") == "create_session"
+    first_input = True
     for record, data in events:
         kind = record.get("type")
         if kind in {"user.message", "assistant.turn_start", "session.task_complete"}:
             at = desktop_time(record)
             if at is None or at >= idle_at:
                 return False
-        if kind == "user.message" and desktop_delivery(slot, data, message):
-            if origin is not None or not data.get("messageId") or not data.get("interactionId"):
-                return False
-            origin, interaction = data["messageId"], data["interactionId"]
+        if kind == "user.message":
+            if kickoff:
+                owner = slot["owner"].removeprefix("copilot-")
+                delivered = (first_input and data.get("source") == f"agent-{owner}"
+                             and data.get("content") == message
+                             and data.get("hasSubmittedTask") is True)
+            else:
+                delivered = desktop_delivery(slot, data, message)
+            first_input = False
+            if delivered:
+                if origin is not None or not data.get("messageId") or not data.get("interactionId"):
+                    return False
+                origin, interaction = data["messageId"], data["interactionId"]
         elif origin and data.get("interactionId") == interaction:
             if kind == "assistant.message" and data.get("originatingMessageId") == origin:
                 tools = data.get("toolRequests", [])
@@ -404,24 +416,32 @@ def desktop_completed(
 def desktop_terminal(slot: dict, snapshots: dict[str, dict[str, float]]) -> bool:
     if not slot.get("call"):
         return False
-    if slot.get("task") == "create_session":
+    task = slot.get("task")
+    if task == "create_session":
         events = desktop_call(slot)
         if not events:
             return False
         start, completion = events
         args = start.get("arguments")
-        return (
+        if (
             isinstance(args, dict) and args.get("workspace_type") == "folder"
             and completion.get("success") is False and completion.get("result") is None
             and completion.get("error") == DESKTOP_FOLDER_REJECTION
-        )
-    if slot.get("task") != "send_session_message":
+        ):
+            return True
+        dispatch = desktop_kickoff(events)
+        if not dispatch:
+            return False
+    elif task == "send_session_message":
+        dispatch = None
+    else:
         return False
     owner = slot["owner"]
     if owner not in snapshots:
         snapshots[owner] = desktop_idle(owner)
     idle = snapshots[owner]
-    dispatch = desktop_dispatch(slot) if idle else None
+    if task == "send_session_message" and idle:
+        dispatch = desktop_dispatch(slot)
     return bool(dispatch and dispatch[0] in idle and desktop_completed(
         slot, *dispatch, idle[dispatch[0]],
     ))
@@ -436,10 +456,10 @@ def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
     if not messages:
         return slots
     kickoffs = {
-        (slot["owner"], runtime)
+        (slot["owner"], dispatch[0])
         for slot in slots.values()
         if slot["kind"] == "copilot" and slot.get("task") == "create_session"
-        and (runtime := desktop_kickoff_runtime(slot)) is not None
+        and (dispatch := desktop_kickoff(desktop_call(slot))) is not None
     }
     if not kickoffs:
         return slots

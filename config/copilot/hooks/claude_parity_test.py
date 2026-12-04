@@ -211,8 +211,22 @@ class ClaudeParityTest(unittest.TestCase):
         }})
         return path
 
+    def desktop_create(self, call: str) -> None:
+        args = {"kickoff": {"prompt": "Do the work"}}
+        self.transcript({"type": "tool.execution_start", "data": {
+            "toolName": "create_session", "toolCallId": call, "arguments": args,
+        }})
+        self.assertEqual(self.pre_work("create_session", call, **args), {})
+        self.transcript({"type": "tool.execution_complete", "data": {
+            "toolCallId": call, "success": True, "result": {"content": (
+                f'Created session "Child" (id: {RUNTIME}) in project "Folder". '
+                "Its kickoff is pending; the session is available now. "
+                f"Link to it with ghapp://sessions/{RUNTIME}."
+            )},
+        }})
+
     def desktop_turn(
-        self, call: str, *, owner: str = SESSION, completion: bool = True,
+        self, call: str, *, owner: str = SESSION, completion: bool = True, kickoff: bool = False,
     ) -> Path:
         """Link the delivery envelope and the child's task-complete event."""
         def event(kind: str, data: dict, **fields: str) -> dict:
@@ -225,7 +239,7 @@ class ClaudeParityTest(unittest.TestCase):
                 "source": f"agent-{owner}", "messageId": "input",
                 "interactionId": "interaction", "content": "Do the work",
                 "hasSubmittedTask": True,
-                "transformedContent": (
+                "transformedContent": "Do the work" if kickoff else (
                     "<cross_session_message>\n"
                     f"from_session_id: {owner}\nsource_tool_call_id: {call}\n"
                     "</cross_session_message>\n\nDo the work"
@@ -281,18 +295,7 @@ class ClaudeParityTest(unittest.TestCase):
 
     def test_desktop_counts_consumed_handoff_and_kickoff_as_one_runtime(self) -> None:
         self.set_cap(2)
-        args = {"kickoff": {"prompt": "Take over"}}
-        self.transcript({"type": "tool.execution_start", "data": {
-            "toolName": "create_session", "toolCallId": "kickoff", "arguments": args,
-        }})
-        self.assertEqual(self.pre_work("create_session", "kickoff", **args), {})
-        self.transcript({"type": "tool.execution_complete", "data": {
-            "toolCallId": "kickoff", "success": True, "result": {"content": (
-                f'Created session "Child" (id: {RUNTIME}) in project "Folder". '
-                "Its kickoff is pending; the session is available now. "
-                f"Link to it with ghapp://sessions/{RUNTIME}."
-            )},
-        }})
+        self.desktop_create("kickoff")
         self.desktop_send("handoff")
         self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
         delivery = self.desktop_turn("different", completion=False)
@@ -304,6 +307,22 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(set(json.loads(self.ledger.read_text())), {
             f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
         })
+
+    def test_desktop_reclaims_kickoff_only_after_exact_completion_and_idle(self) -> None:
+        self.set_cap(1)
+        self.desktop_create("kickoff")
+        self.desktop_status("idle", "2026-12-04T09:52:00.000Z", "idle")
+        self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
+        for owner, completion in ((CHILD, True), (SESSION, False), (SESSION, True)):
+            with self.subTest(owner=owner, completion=completion):
+                turn = self.desktop_turn("kickoff", owner=owner, completion=completion, kickoff=True)
+                result = self.pre_work("task", "new-runtime")
+                if owner == SESSION and completion:
+                    self.assertEqual(result, {})
+                else:
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    turn.unlink()
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:new-runtime"})
 
     def test_desktop_legacy_slot_rejects_unrelated_or_incomplete_delivery(self) -> None:
         self.set_cap(1)
