@@ -21,12 +21,17 @@ def denial(backend: str, reason: str) -> dict:
 
 def check(backend: str) -> dict:
     """Run the access checks in a process the watchdog can stop."""
-    from agent_caps import native_refusal, tool_refusal
+    from agent_caps import reserve_native, tool_refusal
 
     event = json.load(sys.stdin)
     if not isinstance(event["tool_name"], str) or not event["tool_name"]:
         raise ValueError("Missing or invalid tool name")
-    reason = tool_refusal(event) or native_refusal(backend, event)
+    reason = tool_refusal(event)
+    if reason is None and backend in ("claude", "codex"):
+        try:
+            reason = reserve_native(backend, event)
+        except (OSError, ValueError) as error:
+            reason = f"Agent admission refused: {error}"
     return denial(backend, reason) if reason else {}
 
 
@@ -44,7 +49,9 @@ def supervise(backend: str, command: list[str]) -> dict:
         return decision
     except subprocess.TimeoutExpired:
         return denial(backend, "Agent admission check timed out. Retry the tool.")
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
+    except ValueError as error:
+        return denial(backend, f"Agent admission refused: {error}")
+    except (OSError, subprocess.SubprocessError) as error:
         return denial(backend, f"Agent admission check failed ({type(error).__name__}).")
 
 

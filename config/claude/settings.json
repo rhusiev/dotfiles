@@ -10,10 +10,6 @@
   "permissions": {
     "defaultMode": "auto",
     "deny": [
-      "Agent",
-      "Task",
-      "SendMessage",
-      "TeamCreate",
       "Bash(agent-slots init *)",
       "Bash(agent-slots recover *)",
       "Edit(~/.local/state/pt-agent-slots.json)",

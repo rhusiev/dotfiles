@@ -251,6 +251,18 @@ class ExpiredRunnerScanTest(unittest.TestCase):
                              "identity helper inherited the run token")
 
     def test_vanished_environment_candidate_is_not_a_cleanup_failure(self) -> None:
+        if sys.platform.startswith("linux"):
+            live = mock.patch.object(
+                self.lock, "process_info_live", return_value=("started", "S"))
+            with live:
+                with mock.patch("builtins.open",
+                                side_effect=PermissionError("denied")):
+                    with self.assertRaises(self.lock.IdentityError):
+                        self.lock.process_environment(123)
+                with mock.patch("builtins.open",
+                                side_effect=FileNotFoundError("gone")):
+                    self.assertEqual(self.lock.process_environment(123), [])
+            return
         libc = mock.Mock()
         libc.sysctl.return_value = -1
         with (
@@ -777,6 +789,11 @@ class AgentLockConfigTest(unittest.TestCase):
 class AgentLockRecoveryTest(unittest.TestCase):
     """Check cleanup and error paths that keep the resource safe."""
 
+    def test_live_group_member_reports_only_runnable_groups(self) -> None:
+        lock = load_lock_module()
+        self.assertTrue(lock.live_group_member(os.getpgrp()))
+        self.assertFalse(lock.live_group_member(1 << 30))
+
     def _run_record(
         self: AgentLockRecoveryTest, lock: ModuleType, res: Any, started: str
     ) -> Path:
@@ -1028,6 +1045,8 @@ class AgentLockRecoveryTest(unittest.TestCase):
                     ),
                     mock.patch.object(lock.time, "sleep", side_effect=sleep),
                     mock.patch.object(lock, "KILL_GRACE_S", 0),
+                    mock.patch.object(lock, "live_group_member",
+                                      return_value=True),
                 ):
                     if mode in ("forward", "cleanup"):
                         with self.assertRaisesRegex(RuntimeError, "injected stop"):

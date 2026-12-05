@@ -47,8 +47,8 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 from agent_caps import (
-    WORKERS, WORKER_BACKENDS, load_caps, load_slots, new_slot, save_slots, slot_lock,
-    slot_refusal, turn_pid,
+    WORKERS, WORKER_BACKENDS, ensure_slots, load_caps, load_slots, new_slot, save_slots,
+    slot_lock, slot_refusal, turn_pid,
 )
 from plan_state import write_atomically
 
@@ -271,6 +271,7 @@ def cmd_send(a: argparse.Namespace) -> int:
     if ROOT.resolve() != DEFAULT_ROOT.resolve():
         sys.exit(f"Start turns in {DEFAULT_ROOT}; AGENT_WORKER_HOME selects legacy state only")
     try:
+        ensure_slots()
         with slot_lock():
             d, cfg, n, proc = start_turn(a)
     except (OSError, ValueError, TypeError, KeyError) as error:

@@ -14,7 +14,7 @@ For a role defined in `work.md`, read its named local guides when the user invok
 
 - Set `model` and `reasoning_effort` for the assigned work unless user or project instructions override. Use the same defaults for built-in and custom agents. Readers: `bulk-reader` GPT-6.1 Terra High, `careful-reader` MAI Code 2 Medium, `deep-reader` GPT-6.2 Astra Medium
 - Use MAI Code 2 Medium for bounded implementation and ordinary review. For a second model to review MAI's work, use Sonnet 5.5 Medium. Use GPT-6.2 Sol High for cross-component implementation or recovery changes; GPT-6.2 Astra Medium for complex reviews, releases and compatibility. Use GPT-6.2 Astra High for unresolved hard problems. Reserve MAI Code 2 Low for mechanical work
-- Keep Opus 5.5 Low for design. Use Sonnet 5.5 High for first-time-user walkthroughs and new coordinators. Sol High is the coordinator alternative. Do not switch a running session just to match these defaults
+- Keep Opus 5.5 Low for design. Use Sonnet 5.5 High for first-time-user walkthroughs and new coordinators. Astra Medium is the coordinator alternative. Do not switch a running session just to match these defaults
 - Readers have read and search tools only. Read their escalated ranges with `view` before editing, move destinations in an `apply_patch` included
 - Use `~/.copilot/bin/agent-lock` instead of Claude's. Same locks, plus Copilot process ownership
 - Send every message to a coordinated session with `delivery_mode: "immediate"`. A queued message waits until the target goes idle, and a busy autopilot worker can stay busy for hours: on 26 Nov 2026 queued orders sat unread for 3-6 hours while later immediate ones arrived

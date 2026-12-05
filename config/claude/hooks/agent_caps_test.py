@@ -13,6 +13,7 @@ from unittest import mock
 
 import agent_caps
 import plan_state
+import tempfile
 
 HOOK = Path(__file__).with_name("agent-cap-hook.py")
 CONFIG = HOOK.parents[2]
@@ -46,7 +47,7 @@ class HereDocumentTest(unittest.TestCase):
             }
             self.assertEqual(
                 agent_caps.tool_refusal(event),
-                "Only the user may edit agent admission files.",
+                "Only the user may edit protected agent control files.",
             )
 
     def test_empty_heredoc_ends_at_first_delimiter(self) -> None:
@@ -90,16 +91,109 @@ class NativeAdmissionTest(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         return json.loads(result.stdout).get("hookSpecificOutput", {})
 
-    def test_native_launch_without_terminal_identity_is_refused(self) -> None:
+    def test_native_launch_without_a_call_id_is_refused(self) -> None:
         for backend, tool in (("codex", "functions.spawn_agent"), ("claude", "Agent"),
                               ("claude", "Task")):
             with self.subTest(backend=backend, tool=tool):
-                decision = self.pre_tool(backend, tool)
-                self.assertEqual(decision["permissionDecision"], "deny")
-                self.assertIn("cannot confirm terminal state", decision["permissionDecisionReason"])
+                event = {"session_id": "fixture", "tool_name": tool,
+                         "tool_input": {}, "hook_event_name": "PreToolUse"}
+                refusal = agent_caps.reserve_native(backend, event)
+                self.assertIn("tool call ID", refusal)
         self.assertEqual(self.pre_tool("codex", "wait_agent"), {})
 
-    def test_native_denial_survives_plan_gate_io_error(self) -> None:
+    def admitted(self, backend: str, tool: str, owner: str = "owner-1",
+                 call: str = "call-1"):
+        """Reserve one native turn against a disposable ledger of one slot."""
+        directory = Path(self.tmp)
+        (directory / "slots.json").write_text("{}")
+        event = {"session_id": owner, "tool_name": tool, "tool_use_id": call,
+                 "tool_input": {"cwd": "/nonexistent"},
+                 "hook_event_name": "PreToolUse"}
+        with (mock.patch.object(agent_caps, "CAPS", directory / "caps.json"),
+              mock.patch.object(agent_caps, "SLOTS", directory / "slots.json"),
+              mock.patch.object(agent_caps, "WORKERS", directory / "workers")):
+            refusal = agent_caps.reserve_native(backend, event)
+            held = json.loads((directory / "slots.json").read_text())
+        return refusal, held
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="agent-caps-test-")
+        directory = Path(self.tmp)
+        (directory / "workers").mkdir()
+        (directory / "caps.json").write_text(json.dumps(
+            {"claude": 1, "codex": 1, "opencode": 1, "copilot": 1}))
+        (directory / "slots.json").write_text("{}")
+
+    def tearDown(self) -> None:
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_native_launch_is_reserved_and_counted(self) -> None:
+        for backend, tool in (("claude", "Agent"), ("claude", "Task"),
+                              ("codex", "spawn_agent")):
+            with self.subTest(backend=backend, tool=tool):
+                self.assertEqual(
+                    self.admitted(backend, tool, owner=f"owner-{tool}"),
+                    (None, {f"owner-{tool}:call-1": mock.ANY}))
+
+    def test_second_native_launch_waits_for_the_first(self) -> None:
+        refusal, held = self.admitted("claude", "Task")
+        self.assertIsNone(refusal)
+        directory = Path(self.tmp)
+        event = {"session_id": "owner-1", "tool_name": "Task",
+                 "tool_use_id": "call-2", "tool_input": {"cwd": "/nonexistent"},
+                 "hook_event_name": "PreToolUse"}
+        with (mock.patch.object(agent_caps, "CAPS", directory / "caps.json"),
+              mock.patch.object(agent_caps, "SLOTS", directory / "slots.json"),
+              mock.patch.object(agent_caps, "WORKERS", directory / "workers")):
+            refusal = agent_caps.reserve_native("claude", event)
+            self.assertIn("claude 1/1 busy", refusal)
+            self.assertIn("Held: owner-1 Task call-1", refusal)
+            self.assertEqual(agent_caps.release_native("owner-1"),
+                             "owner-1:call-1")
+            self.assertIsNone(agent_caps.reserve_native("claude", event))
+
+    def test_native_messaging_tools_take_no_slot(self) -> None:
+        for backend, tool in (("codex", "send_input"),
+                              ("codex", "resume_agent"), ("codex", "steer_agent")):
+            with self.subTest(backend=backend, tool=tool):
+                self.assertEqual(self.admitted(backend, tool), (None, {}))
+
+    def test_native_swarm_tools_stay_denied(self) -> None:
+        for tool in ("TeamCreate", "SendMessage"):
+            with self.subTest(tool=tool):
+                self.assertIn(
+                    "swarms stay off",
+                    agent_caps.reserve_native("claude", {
+                        "session_id": "owner-1", "tool_name": tool,
+                        "tool_use_id": "call-1", "tool_input": {},
+                        "hook_event_name": "PreToolUse"}),
+                )
+
+    def test_native_terminal_proof_frees_the_slot(self) -> None:
+        directory = Path(self.tmp)
+        transcript = directory / "-nonexistent" / "owner-1.jsonl"
+        transcript.parent.mkdir()
+        transcript.write_text(json.dumps({
+            "type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call-1",
+                 "content": "done"}]},
+        }) + "\n")
+        with (mock.patch.object(agent_caps, "CAPS", directory / "caps.json"),
+              mock.patch.object(agent_caps, "SLOTS", directory / "slots.json"),
+              mock.patch.object(agent_caps, "WORKERS", directory / "workers"),
+              mock.patch.object(agent_caps, "claude_transcript_path",
+                                return_value=transcript)):
+            event = {"session_id": "owner-1", "tool_name": "Task",
+                     "tool_use_id": "call-1", "tool_input": {"cwd": "/nonexistent"},
+                     "hook_event_name": "PreToolUse"}
+            self.assertIsNone(agent_caps.reserve_native("claude", event))
+            other = {**event, "tool_use_id": "call-2"}
+            self.assertIsNone(agent_caps.reserve_native("claude", other))
+            held = json.loads((directory / "slots.json").read_text())
+            self.assertEqual(set(held), {"owner-1:call-2"})
+
+    def test_plan_gate_io_error_fails_open(self) -> None:
         plan_hook = HOOK.with_name("pre-tool-use.py")
         event = {"session_id": "fixture", "tool_name": "spawn_agent", "tool_input": {}}
         output = io.StringIO()
@@ -112,8 +206,7 @@ class NativeAdmissionTest(unittest.TestCase):
             runpy.run_path(str(plan_hook), run_name="__main__")
         self.assertEqual(failure.exception.code, 0)
         self.assertEqual(output.getvalue(), "")
-        decision = self.pre_tool("codex", "spawn_agent", agent_id=None)
-        self.assertEqual(decision["permissionDecision"], "deny")
+        self.assertEqual(self.pre_tool("codex", "wait_agent"), {})
 
     def test_claude_registration_blocks_on_hook_failure(self) -> None:
         self.assertEqual(self.registration("claude").get("onFailure"), "block")
