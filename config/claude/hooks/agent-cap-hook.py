@@ -20,14 +20,37 @@ def denial(backend: str, reason: str) -> dict:
 
 
 def check(backend: str) -> dict:
-    """Run the access checks in a process the watchdog can stop."""
-    from agent_caps import reserve_native, tool_refusal
+    """Run the access checks in a process the watchdog can stop.
+
+    A broken check never bricks an ordinary tool call: only turn-starting
+    tools can be denied, and only with a reason. Counting stays exact
+    because every native spawn still passes through reserve_native.
+    """
+    from agent_caps import (
+        NATIVE_COUNTED,
+        NATIVE_DENIED,
+        reserve_native,
+        tool_refusal,
+    )
 
     event = json.load(sys.stdin)
-    if not isinstance(event["tool_name"], str) or not event["tool_name"]:
+    if not isinstance(event.get("tool_name"), str) or not event["tool_name"]:
         raise ValueError("Missing or invalid tool name")
-    reason = tool_refusal(event)
-    if reason is None and backend in ("claude", "codex"):
+    norm = event["tool_name"].removeprefix("functions.")
+    counted = (
+        norm in NATIVE_COUNTED.get(backend, ())
+        or norm in NATIVE_DENIED.get(backend, ())
+    )
+    try:
+        reason = tool_refusal(event)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        if counted:
+            reason = f"Agent admission refused: {type(error).__name__}"
+        else:
+            print(f"agent-cap-hook: check failed open for {norm}: {error!r}",
+                  file=sys.stderr)
+            reason = None
+    if reason is None:
         try:
             reason = reserve_native(backend, event)
         except (OSError, ValueError) as error:

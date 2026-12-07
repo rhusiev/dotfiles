@@ -19,6 +19,7 @@ from plan_state import write_atomically
 USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 CAPS = USER_HOME / ".config/agent-caps.json"
 SLOTS = USER_HOME / ".local/state/pt-agent-slots.json"
+BOOT = SLOTS.with_suffix(".bootstrapped")
 WORKERS = USER_HOME / ".local/share/ai-sessions/.workers"
 WORKER_BACKENDS = {"claude", "codex", "opencode"}
 BACKENDS = WORKER_BACKENDS | {"copilot"}
@@ -137,16 +138,25 @@ def save_slots(slots: dict) -> None:
 
 
 def ensure_slots() -> dict:
-    """Create the ledger on first use. Nothing to adopt: live worker turns
-    already count through worker_count, so an empty ledger is exact."""
+    """Create the ledger on first boot, never after losing it.
+
+    A machine that never bootstrapped holds no native reservations, so an
+    empty ledger is exact and live worker turns count via worker_count.
+    Recreating a lost ledger would forget outstanding reservations and
+    over-admit, so a missing ledger on a booted machine fails closed.
+    """
     try:
         return load_slots()
     except ValueError:
         pass
     with slot_lock():
-        if not SLOTS.exists():
-            save_slots({})
-        return load_slots()
+        if SLOTS.exists():
+            return load_slots()
+        if BOOT.exists():
+            return load_slots()
+        save_slots({})
+        BOOT.touch()
+        return {}
 
 
 def new_slot(backend: str, tool: str) -> dict:
@@ -475,7 +485,7 @@ def protected_path(path: str, cwd: Path) -> bool:
         USER_HOME / ".config/claude/bin",
     )
     files = (
-        SLOTS, SLOTS.with_suffix(".lock"),
+        SLOTS, SLOTS.with_suffix(".lock"), BOOT,
         USER_HOME / ".config/claude/settings.json",
         USER_HOME / ".claude/settings.json",
         USER_HOME / ".config/codex/hooks.json", USER_HOME / ".codex/hooks.json",

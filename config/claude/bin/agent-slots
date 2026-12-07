@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 from agent_caps import (
     BACKENDS,
+    BOOT,
     NATIVE_COUNTED,
     WORKER_BACKENDS,
     WORKERS,
@@ -109,7 +110,7 @@ def main() -> None:
             try:
                 slots = load_slots()
             except ValueError:
-                if args.command != "status":
+                if args.command != "status" or BOOT.exists():
                     raise
                 slots = {}
             for backend in sorted(caps.keys() | {slot["kind"] for slot in slots.values()}):

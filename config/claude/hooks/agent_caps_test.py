@@ -193,6 +193,23 @@ class NativeAdmissionTest(unittest.TestCase):
             held = json.loads((directory / "slots.json").read_text())
             self.assertEqual(set(held), {"owner-1:call-2"})
 
+    def test_broken_check_fails_open_for_ordinary_tools(self) -> None:
+        registration = self.registration("claude")
+        argv = shlex.split(registration["command"])
+        for tool, shape in (("Bash", {}), ("Task", {"permissionDecision": "deny"})):
+            with self.subTest(tool=tool):
+                event = {"session_id": "fixture", "tool_name": tool,
+                         "tool_input": "oops", "hook_event_name": "PreToolUse"}
+                result = subprocess.run(
+                    [sys.executable, "-B", str(HOOK), argv[2]],
+                    input=json.dumps(event),
+                    capture_output=True, text=True,
+                    timeout=registration["timeout"], check=True,
+                )
+                decision = json.loads(result.stdout).get("hookSpecificOutput", {})
+                for key, value in shape.items():
+                    self.assertEqual(decision.get(key), value)
+
     def test_plan_gate_io_error_fails_open(self) -> None:
         plan_hook = HOOK.with_name("pre-tool-use.py")
         event = {"session_id": "fixture", "tool_name": "spawn_agent", "tool_input": {}}
