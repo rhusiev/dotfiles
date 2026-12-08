@@ -39,6 +39,8 @@ If the original coordinator stopped checking, read `get_sessions_status` in the 
 
 A reused Desktop session can be busy on unrelated work. For a uniquely delivered dispatch, the hook also recognizes its final reply, matching host turn end and subsequent start of a different input. An autopilot continuation or a queued input does not establish that boundary
 
+A host steering message joins an active interaction. Its confirmed task completion can name the initial input or a steering input in that interaction. An unrelated or queued input does not share this proof
+
 ## Hook maintenance
 
 Check the installed runtime, not just the checkout. Preserve shared settings, permissions, locks, registration and symlinks. Before installation, compare the live bytes with the reviewed base. Use the dotfiles README for install steps. Test the original fault and its ordinary success case, then distinguish fixture coverage from a verified live callback

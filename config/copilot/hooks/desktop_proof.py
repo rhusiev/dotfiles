@@ -9,7 +9,7 @@ from typing import Callable
 
 READ_BYTES = 1024 * 1024
 SCAN_BYTES = 16 * READ_BYTES
-PROOF_VERSION = 2
+PROOF_VERSION = 3
 
 
 def scan(
@@ -89,6 +89,19 @@ def observe(state: dict, record: dict, task: str, delivered: Callable[[dict], bo
         else:
             state["latest"] = max(at, state.get("latest", at))
     if kind == "user.message":
+        group = [data.get("interactionId"), data.get("parentAgentTaskId")]
+        origin = data.get("messageId")
+        submitted = (data.get("hasSubmittedTask") is True
+                     and all(isinstance(v, str) and v for v in [*group, origin]))
+        # A steering delivery joins the running interaction, not a new task.
+        if (submitted and data.get("delivery") == "steering"
+                and group == state.get("active_group") and origin not in state["active_inputs"]):
+            state["active_inputs"].append(origin)
+        elif submitted and data.get("delivery") == "idle":
+            state["active_group"], state["active_inputs"] = group, [origin]
+        else:
+            state.pop("active_group", None)
+            state.pop("active_inputs", None)
         if state.get("origin"):
             ended = state.pop("ended_reply", False)
             state.pop("final_reply", None)
@@ -120,14 +133,19 @@ def observe(state: dict, record: dict, task: str, delivered: Callable[[dict], bo
     elif state.get("origin") and (team := data.get("interactionId")) and team in (
         state.get("interaction"), state.get("resume"),
     ):
-        if kind == "assistant.message" and data.get("originatingMessageId") == state["origin"]:
+        origin = data.get("originatingMessageId")
+        same_input = origin == state["origin"]
+        inputs = state.get("active_inputs", [])
+        same_steered_task = (team == state["interaction"]
+                             and state["origin"] in inputs and origin in inputs)
+        if kind == "assistant.message" and (same_input or same_steered_task):
             requests = data.get("toolRequests", [])
             if not isinstance(requests, list):
                 state["invalid"] = True
                 return
             if (data.get("phase") == "final_answer" and data.get("toolRequests") == []
                     and record.get("id") and data.get("turnId") is not None
-                    and not state.get("no_resume")):
+                    and same_input and not state.get("no_resume")):
                 state["final_reply"] = [record["id"], data["turnId"]]
             for req in requests:
                 if isinstance(req, dict) and req.get("name") == "task_complete" and isinstance(req.get("toolCallId"), str):

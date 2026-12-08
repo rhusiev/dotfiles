@@ -8,6 +8,40 @@ import desktop_proof
 
 
 class DesktopProofTest(unittest.TestCase):
+    def test_completion_may_name_another_input_in_the_same_steered_task(self) -> None:
+        for dispatch, completion, delivery, team, expected in (
+            ("first", "steer", "steering", "one", True),
+            ("steer", "first", "steering", "one", True),
+            ("middle", "steer", "steering", "one", True),
+            ("other-parent", "first", "steering", "one", False),
+            ("steer", "first", "queued", "one", False),
+            ("first", "steer", "steering", "two", False),
+            ("steer", "unknown", "steering", "one", False),
+        ):
+            with self.subTest(dispatch=dispatch, completion=completion, delivery=delivery, team=team):
+                state = {"first": True, "matches": 0}
+
+                def event(kind: str, data: dict, **fields: str) -> None:
+                    desktop_proof.observe(
+                        state, {"type": kind, "data": data, **fields}, "send_session_message",
+                        lambda d: d["messageId"] == dispatch, lambda _: 1.0,
+                    )
+
+                base = {"hasSubmittedTask": True, "parentAgentTaskId": "parent", "interactionId": "one"}
+                event("user.message", {**base, "messageId": "first", "delivery": "idle"})
+                event("user.message", {**base, "messageId": "middle", "delivery": "steering"})
+                event("user.message", {**base, "messageId": "steer", "interactionId": team, "delivery": delivery})
+                if dispatch == "other-parent":
+                    event("user.message", {**base, "messageId": dispatch, "delivery": "steering",
+                                           "parentAgentTaskId": "other"})
+                event("assistant.message", {"originatingMessageId": completion, "interactionId": team,
+                                            "toolRequests": [{"name": "task_complete", "toolCallId": "finish"}]})
+                event("tool.execution_complete", {"interactionId": team, "toolCallId": "finish",
+                                                  "success": True}, id="result")
+                self.assertFalse(state.get("done"))
+                event("session.task_complete", {"success": True}, parentId="result")
+                self.assertEqual(bool(state.get("done")), expected)
+
     def test_scan_resumes_and_rejects_replaced_or_incomplete_evidence(self) -> None:
         def line(kind: str, **fields: object) -> bytes:
             return (json.dumps({"type": kind, "data": fields}) + "\n").encode()
