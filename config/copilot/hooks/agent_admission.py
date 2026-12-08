@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -16,6 +17,7 @@ SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
 DESKTOP_TRANSCRIPT_BYTES = 8 * TRANSCRIPT_TAIL_BYTES
+DESKTOP_SCAN_BUDGET_S = 2
 DesktopStatus = tuple[float, dict[str, float], frozenset[str]]
 SESSION_DISPATCH = {"create_session", "send_session_message"}
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -361,7 +363,7 @@ def desktop_delivery(slot: dict, data: dict, message: str) -> bool:
     )
 
 
-def child_proof(slot: dict, runtime: str, message: str) -> dict:
+def child_proof(slot: dict, runtime: str, message: str, *, deadline: float = 0.0) -> dict:
     def delivered(data: dict) -> bool:
         if slot["task"] == "send_session_message":
             return desktop_delivery(slot, data, message)
@@ -370,7 +372,7 @@ def child_proof(slot: dict, runtime: str, message: str) -> dict:
                 and data.get("hasSubmittedTask") is True)
 
     proof, reason = desktop_proof.scan(transcript_path(runtime), slot, runtime, message,
-                                       delivered, desktop_time)
+                                       delivered, desktop_time, deadline=deadline)
     if reason:
         slot["missing"] = reason
     elif proof.get("matches") != 1:
@@ -382,6 +384,7 @@ def child_proof(slot: dict, runtime: str, message: str) -> dict:
 
 def desktop_terminal(
     slot: dict, snapshots: dict[tuple[str, str], DesktopStatus], reader: str,
+    *, deadline: float = 0.0,
 ) -> bool:
     if not slot.get("call"):
         return False
@@ -409,6 +412,11 @@ def desktop_terminal(
         return False
     if not dispatch:
         return False
+    proof = child_proof(slot, *dispatch, deadline=deadline)
+    if not proof or proof.get("matches") != 1 or proof.get("invalid"):
+        return False
+    if proof.get("superseded"):
+        return True
     owner = slot["owner"]
 
     def snapshot(source: str) -> DesktopStatus:
@@ -427,8 +435,7 @@ def desktop_terminal(
     slot["missing"] = "fresh status naming the idle child and its coordinator, or owner archive evidence"
     if runtime not in idle and not (listed and runtime not in listed):
         return False
-    proof = child_proof(slot, *dispatch)
-    if proof.get("done") and proof.get("matches") == 1 and not proof.get("invalid"):
+    if proof.get("done") or proof.get("ended_reply"):
         slot["missing"] = "status read after last child activity"
         return bool(proof.get("origin") and proof.get("interaction")
                     and proof["latest"] < idle.get(runtime, read_at))
@@ -514,10 +521,11 @@ def reserve(event: dict) -> str | None:
         if key in slots:
             return "This Copilot request already holds a slot."
         snapshots: dict[tuple[str, str], DesktopStatus] = {}
+        deadline = time.monotonic() + DESKTOP_SCAN_BUDGET_S
         remaining = {
             key: slot for key, slot in slots.items()
             if slot["kind"] != "copilot" or not (
-                terminal(slot) or desktop_terminal(slot, snapshots, owner)
+                terminal(slot) or desktop_terminal(slot, snapshots, owner, deadline=deadline)
             )
         }
         target = args["session_id"] if tool == "send_session_message" else None

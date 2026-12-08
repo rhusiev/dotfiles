@@ -355,6 +355,33 @@ class ClaudeParityTest(unittest.TestCase):
             f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
         })
 
+    def test_completed_dispatch_replaced_by_an_independent_interaction(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("original")
+        self.desktop_turn("original", completion=False)
+
+        def append(kind: str, data: dict, **fields: str) -> None:
+            self.transcript({"type": kind, "timestamp": "2026-12-04T10:00:00.000Z",
+                             "data": data, **fields}, session=RUNTIME)
+
+        reply = {"originatingMessageId": "input", "interactionId": "interaction",
+                 "phase": "final_answer", "toolRequests": [], "turnId": "5"}
+        append("assistant.message", reply, id="final")
+        self.desktop_status("premature", "2026-12-04T10:01:00.000Z", "idle")
+        self.assertIn("1/1 busy", str(self.pre_work("task", "no-end")))
+        append("assistant.turn_end", {"turnId": "5"}, parentId="final")
+        append("user.message", {"messageId": "auto", "interactionId": "resume",
+                                "source": "autopilot"})
+        append("assistant.turn_start", {"interactionId": "resume"})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "still-resuming")))
+        append("assistant.message", {**reply, "interactionId": "resume"}, id="resumed-final")
+        append("assistant.turn_end", {"turnId": "5"}, parentId="resumed-final")
+        append("user.message", {"messageId": "other", "interactionId": "new"})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "not-started")))
+        append("assistant.turn_start", {"interactionId": "new"})
+        self.assertEqual(self.pre_work("task", "admitted"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:admitted"})
+
     def test_consumed_send_unblocks_queue_not_capacity(self) -> None:
         self.set_cap(2)
         self.desktop_send("original")
