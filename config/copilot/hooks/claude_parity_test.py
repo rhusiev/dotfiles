@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ADAPTER = Path(__file__).with_name("claude-parity.py")
 SHARED_HOOKS = Path(os.environ.get(
@@ -60,6 +61,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.root.mkdir(parents=True)
         self.ledger.parent.mkdir(parents=True)
         self.ledger.write_text("{}")
+        self.ledger.with_suffix(".bootstrapped").touch()
         self.hook("sessionStart", source="startup")
 
     def hook(self, action: str, **fields: object) -> dict:
@@ -507,6 +509,16 @@ class ClaudeParityTest(unittest.TestCase):
         path.rename(replacement)
         path.write_bytes(replacement.read_bytes())
         self.assertEqual(self.pre_work("task", "next")["permissionDecision"], "deny")
+
+    def test_first_boot_creates_an_empty_ledger(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "first"), {})
+        self.ledger.unlink()
+        self.ledger.with_suffix(".bootstrapped").unlink()
+        self.assertEqual(self.pre_work("task", "other"), {})
+        self.assertEqual(json.loads(self.ledger.read_text()), {
+            f"{KEY}:other": mock.ANY})
+        self.assertTrue(self.ledger.with_suffix(".bootstrapped").exists())
 
     def test_lost_ledger_denies_admission(self) -> None:
         self.set_cap(1)

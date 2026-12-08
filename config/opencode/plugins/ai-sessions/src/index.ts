@@ -21,6 +21,7 @@
  */
 
 import { Plugin } from "@opencode/plugin"
+import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import fsp from "node:fs/promises"
 import os from "node:os"
@@ -386,6 +387,39 @@ function isEditTool(tool: string): boolean {
   return ["edit", "write", "patch", "multiedit", "notebookedit"].includes(tool ? tool.toLowerCase() : "")
 }
 
+function agentSlotsBin(): string {
+  return path.join(os.homedir(), ".config", "claude", "bin", "agent-slots")
+}
+
+/** Reserve one ledger slot for a native `task` subagent turn. Throws Block. */
+function admitNativeSubagent(sessionID: string, call: string, label: string): void {
+  if (!sessionID || !call) {
+    throw new Block("BLOCKED: the task call has no session or call ID for slot admission.")
+  }
+  try {
+    execFileSync(
+      "python3",
+      [agentSlotsBin(), "reserve", "opencode", "task", sessionID, call, "--agent", label],
+      { timeout: 15000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    )
+  } catch (error: any) {
+    const message = String(error?.stdout ?? error?.message ?? error).trim()
+    throw new Block(message || "BLOCKED: opencode agent slot reservation failed.")
+  }
+}
+
+/** Free a ledger slot. Fails open: a missed release is reaped by recover. */
+function releaseNativeSubagent(sessionID: string, call?: string): void {
+  if (!sessionID) return
+  try {
+    execFileSync(
+      "python3",
+      [agentSlotsBin(), "release", "opencode", sessionID, ...(call ? [call] : [])],
+      { timeout: 15000, stdio: ["ignore", "ignore", "ignore"] },
+    )
+  } catch {}
+}
+
 async function largeReadGate(event: any, input: any): Promise<void> {
   if (input?.offset !== undefined || input?.limit !== undefined) return
   const raw = input?.filePath ?? input?.file_path
@@ -587,6 +621,15 @@ async function onToolAfter(ctx: any, event: any): Promise<void> {
 
   if (event.tool === "subagent" && event.status === "completed") {
     await enforceReaderBlock(ctx, event)
+    releaseNativeSubagent(sessionID)
+  }
+
+  if (event.tool === "subagent" && event.status === "error") {
+    releaseNativeSubagent(sessionID)
+  }
+
+  if (event.tool === "task" && event.status === "error") {
+    releaseNativeSubagent(sessionID, String((event as any)?.id ?? ""))
   }
 }
 
@@ -645,6 +688,11 @@ export default Plugin.define({
         if (isEditTool(event.tool)) {
           const raw = input?.filePath ?? input?.file_path ?? input?.notebook_path
           if (raw) await escalationEditGate(sessionID, resolveSafe(String(raw), ctx.location.directory))
+        }
+
+        if (event.tool === "task") {
+          const label = String(input?.subagent_type ?? input?.agent ?? "task")
+          admitNativeSubagent(sessionID, String(event?.id ?? ""), label)
         }
       } catch (error) {
         if (error instanceof Block) throw error

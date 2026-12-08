@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Backup status
+Comment=Start or restart the backup tray icon
+Exec=/usr/bin/python3 /home/rad1an/dotfiles/scripts/backup/tray.py
+Icon=backup
+Terminal=false
+Categories=Utility;
+Keywords=backup;tray;restart;

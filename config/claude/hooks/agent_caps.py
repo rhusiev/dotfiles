@@ -19,6 +19,7 @@ from plan_state import write_atomically
 USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 CAPS = USER_HOME / ".config/agent-caps.json"
 SLOTS = USER_HOME / ".local/state/pt-agent-slots.json"
+BOOT = SLOTS.with_suffix(".bootstrapped")
 WORKERS = USER_HOME / ".local/share/ai-sessions/.workers"
 WORKER_BACKENDS = {"claude", "codex", "opencode"}
 BACKENDS = WORKER_BACKENDS | {"copilot"}
@@ -34,10 +35,18 @@ WRAPPERS = {"command", "exec", "env", "nohup", "time"}
 PATCH_TARGET = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE,
 )
-NATIVE_TOOLS = {
-    "codex": {"Agent", "spawn_agent", "resume_agent", "send_input", "steer_agent"},
-    "claude": {"Agent", "Task", "SendMessage", "TeamCreate"},
+NATIVE_COUNTED = {
+    "claude": {"Agent", "Task"},
+    "codex": {"Agent", "spawn_agent"},
+    "opencode": {"task"},
 }
+NATIVE_FREE = {
+    "codex": {"resume_agent", "send_input", "steer_agent"},
+}
+NATIVE_DENIED = {
+    "claude": {"TeamCreate", "SendMessage"},
+}
+TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 CALLBACK_SCRIPTS = {"claude-parity.py", "agent-cap-hook.py"}
 SCRIPT_RUNNER = re.compile(r"(?:python(?:\d+(?:\.\d+)*)?|uv|bash|sh|zsh)")
 
@@ -128,6 +137,28 @@ def save_slots(slots: dict) -> None:
     write_atomically(SLOTS, json.dumps(slots, indent=1).encode())
 
 
+def ensure_slots() -> dict:
+    """Create the ledger on first boot, never after losing it.
+
+    A machine that never bootstrapped holds no native reservations, so an
+    empty ledger is exact and live worker turns count via worker_count.
+    Recreating a lost ledger would forget outstanding reservations and
+    over-admit, so a missing ledger on a booted machine fails closed.
+    """
+    try:
+        return load_slots()
+    except ValueError:
+        pass
+    with slot_lock():
+        if SLOTS.exists():
+            return load_slots()
+        if BOOT.exists():
+            return load_slots()
+        save_slots({})
+        BOOT.touch()
+        return {}
+
+
 def new_slot(backend: str, tool: str) -> dict:
     """Record the time of admission for display."""
     return {
@@ -201,12 +232,158 @@ def slot_refusal(backend: str, caps: dict[str, int], slots: dict,
     return None
 
 
-def native_refusal(backend: str, event: dict) -> str | None:
-    """Refuse native tools without verified terminal evidence."""
+def native_call_id(event: dict) -> str:
+    """The invocation ID the host supplies, under any supported field name."""
+    for field in ("tool_use_id", "toolCallId", "tool_call_id", "call_id", "id"):
+        value = event.get(field)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def native_owner(event: dict) -> str:
+    """The parent session a native subagent turn belongs to."""
+    for field in ("session_id", "sessionId"):
+        value = event.get(field)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def claude_transcript_path(session_id: str, cwd: str, root: Path | None = None) -> Path | None:
+    """Locate the parent transcript holding this session's tool results."""
+    if not re.fullmatch(r"[\w-]+", session_id) or not cwd.startswith("/"):
+        return None
+    slug = "-" + cwd.lstrip("/").replace("/", "-")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+        return None
+    base = root if root is not None else Path.home() / ".claude" / "projects"
+    candidate = base / slug / f"{session_id}.jsonl"
+    return candidate if candidate.is_file() else None
+
+
+def proven_terminal_calls(path: Path, calls: set[str]) -> set[str]:
+    """Outstanding native calls with a tool result in the transcript tail."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+            if start:
+                stream.seek(start - 1)
+                if stream.read(1) != b"\n":
+                    stream.readline()
+            tail = stream.read()
+    except OSError:
+        return set()
+    proven = set()
+    for line in tail.split(b"\n"):
+        if not line or not any(call.encode() in line for call in calls):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        message = record.get("message") if isinstance(record, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        entries = content if isinstance(content, list) else [content]
+        for entry in entries:
+            if (isinstance(entry, dict) and entry.get("type") == "tool_result"
+                    and entry.get("tool_use_id") in calls):
+                proven.add(entry["tool_use_id"])
+    return proven
+
+
+def reconcile_native(slots: dict, backend: str, owner: str, cwd: str) -> dict:
+    """Drop native reservations whose turn provably ended in the transcript."""
+    if backend != "claude":
+        return slots
+    pending = {slot["call"] for slot in slots.values()
+               if slot.get("kind") == backend and slot.get("owner") == owner
+               and slot.get("call")}
+    if not pending:
+        return slots
+    path = claude_transcript_path(owner, cwd)
+    if path is None:
+        return slots
+    done = proven_terminal_calls(path, pending)
+    if not done:
+        return slots
+    return {key: slot for key, slot in slots.items()
+            if not (slot.get("kind") == backend and slot.get("owner") == owner
+                    and slot.get("call") in done)}
+
+
+def reserve_native(backend: str, event: dict) -> str | None:
+    """Admit one native subagent turn, counting it against the backend cap."""
     tool = event.get("tool_name", "").removeprefix("functions.")
-    if tool in NATIVE_TOOLS.get(backend, ()):
-        return f"{backend} {tool} cannot confirm terminal state. Use agent-worker."
+    if tool in NATIVE_DENIED.get(backend, ()):
+        return f"{backend} {tool} is disabled: swarms stay off; use Task subagents."
+    if tool in NATIVE_FREE.get(backend, ()):
+        return None
+    if tool not in NATIVE_COUNTED.get(backend, ()):
+        return None
+    owner = native_owner(event)
+    if not owner:
+        return f"{backend} {tool} needs a parent session ID to reserve an agent slot."
+    call = native_call_id(event)
+    if not call:
+        return f"{backend} {tool} needs a tool call ID to reserve an agent slot."
+    key = f"{owner}:{call}"
+    args = event.get("tool_input") or {}
+    agent = args.get("subagent_type") or args.get("agent") or args.get("agent_id") or ""
+    ensure_slots()
+    with slot_lock():
+        caps = load_caps()
+        slots = load_slots()
+        previous = json.dumps(slots)
+        if key in slots:
+            return "This request already holds an agent slot."
+        slots = reconcile_native(
+            slots, backend, owner, str(args.get("cwd") or event.get("cwd") or ""),
+        )
+        refusal = slot_refusal(backend, caps, slots, workers=WORKERS)
+        if refusal:
+            details = [f"{slot['owner']} {slot.get('task')} {slot.get('call') or '(no call ID)'}"
+                       for slot in slots.values() if slot.get("kind") == backend]
+            if details:
+                refusal += ". Held: " + "; ".join(details)
+            if json.dumps(slots) != previous:
+                save_slots(slots)
+            return refusal
+        slots[key] = {
+            **new_slot(backend, tool), "owner": owner, "call": call,
+            "agent": agent if isinstance(agent, str) else "",
+        }
+        save_slots(slots)
     return None
+
+
+def release_native(owner: str, kinds: tuple[str, ...] = ("claude", "codex"),
+                   call: str | None = None) -> str:
+    """Free a native reservation: the exact call, else the oldest of the owner.
+
+    Returns the freed reservation ID, or an empty string when nothing matched.
+    """
+    if not owner:
+        return ""
+    with slot_lock():
+        slots = load_slots()
+        if call:
+            key = f"{owner}:{call}"
+            slot = slots.get(key)
+            if slot is not None and slot.get("kind") in kinds and "call" in slot:
+                del slots[key]
+                save_slots(slots)
+                return key
+            return ""
+        ordered = sorted(slots, key=lambda key: slots[key].get("reserved_at", 0))
+        for key in ordered:
+            slot = slots[key]
+            if slot.get("kind") in kinds and slot.get("owner") == owner and "call" in slot:
+                del slots[key]
+                save_slots(slots)
+                return key
+    return ""
 
 
 SIMPLE_QUOTED_HEREDOC = re.compile(
@@ -308,7 +485,7 @@ def protected_path(path: str, cwd: Path) -> bool:
         USER_HOME / ".config/claude/bin",
     )
     files = (
-        SLOTS, SLOTS.with_suffix(".lock"),
+        SLOTS, SLOTS.with_suffix(".lock"), BOOT,
         USER_HOME / ".config/claude/settings.json",
         USER_HOME / ".claude/settings.json",
         USER_HOME / ".config/codex/hooks.json", USER_HOME / ".codex/hooks.json",

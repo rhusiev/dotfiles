@@ -67,7 +67,7 @@
     ],
     "SubagentStop": [
       {
-        "matcher": "bulk-reader|careful-reader|deep-reader",
+        "matcher": ".*",
         "hooks": [
           {
             "type": "command",

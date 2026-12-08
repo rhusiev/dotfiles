@@ -11,6 +11,7 @@ Fails open: any error lets the subagent stop
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -26,6 +27,12 @@ from escalation_state import (  # noqa: E402
     save,
 )
 
+try:
+    from agent_caps import release_native
+except ImportError:  # pragma: no cover - standalone reader use
+    def release_native(owner: str, kinds: tuple = ()) -> str:
+        return ""
+
 ALLOW = 0
 MISSING_BLOCK_REASON = (
     "Your answer has no ESCALATE block. End it with 'ESCALATE: none', or with "
@@ -36,8 +43,12 @@ MISSING_BLOCK_REASON = (
 
 
 def main() -> None:
-    """Check one reader's final message."""
+    """Free one native slot, then check a reader's final message."""
     event = json.load(sys.stdin)
+    session_id = event.get("session_id") or ""
+    if isinstance(session_id, str) and session_id:
+        with contextlib.suppress(Exception):
+            release_native(session_id)
     agent_type = event.get("agent_type")
     if agent_type not in READER_TYPES:
         return

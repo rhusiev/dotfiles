@@ -26,6 +26,7 @@ ICON_SIZE = 32
 ICON_SCALES = (1, 2, 3)
 BADGE_SIZES = (16, 32, 48)
 GLYPH_PEN_RATIO = 0.22
+MARK_PEN_RATIO = 0.09
 ARC_START_DEG = 90
 ARC_SPAN_DEG = 270
 QT_DEGREE_STEPS = 16
@@ -40,8 +41,9 @@ KEY_USES = {
 DOCUMENT_KEY_PREFIX = "pb_"
 
 
-def _paint_glyph(painter: QPainter, state: State, center: QPointF, radius: float) -> None:
-    pen = QPen(WHITE, radius * GLYPH_PEN_RATIO * 2)
+def _paint_glyph(painter: QPainter, state: State, center: QPointF, radius: float,
+                color: QColor = WHITE, pen_ratio: float = GLYPH_PEN_RATIO) -> None:
+    pen = QPen(color, radius * pen_ratio * 2)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
@@ -79,11 +81,12 @@ def _pixmap(size: int, scale: int) -> tuple[QPixmap, QPainter]:
 
 
 def badge_icon(state: State) -> QIcon:
-    """A colored mark for menu rows and tabs."""
+    """A thin colored mark, without a disc, for menu rows and tabs."""
     icon = QIcon()
     for size in BADGE_SIZES:
         pixmap, painter = _pixmap(size, 1)
-        _paint_badge(painter, state, QRectF(1, 1, size - 2, size - 2))
+        _paint_glyph(painter, state, QPointF(size / 2, size / 2), size / 2,
+                     QColor(COLORS[state]), MARK_PEN_RATIO)
         painter.end()
         icon.addPixmap(pixmap)
     return icon
@@ -222,7 +225,7 @@ def _tree(headers: list[str]) -> QTreeWidget:
 class KeyDialog(QDialog):
     """Pick an encrypted key to open in a terminal."""
 
-    def __init__(self, document: bool) -> None:
+    def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Open key")
         self.setMinimumWidth(DIALOG_WIDTH)
@@ -234,8 +237,7 @@ class KeyDialog(QDialog):
             item = QTreeWidgetItem([name, use])
             item.setData(0, Qt.ItemDataRole.UserRole, path.name)
             self.tree.addTopLevelItem(item)
-            if is_document == document and self.tree.currentItem() is None:
-                self.tree.setCurrentItem(item)
+        self.tree.setCurrentItem(self.tree.topLevelItem(0))
         self.tree.itemDoubleClicked.connect(self.accept)
         hint = QLabel("A terminal asks for the passphrase and keeps the key in RAM until it closes.")
         hint.setWordWrap(True)

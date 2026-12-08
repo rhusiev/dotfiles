@@ -8,13 +8,27 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from agent_caps import init_slots, load_caps, load_slots, recover_slot, slot_lock
+from agent_caps import (
+    BACKENDS,
+    BOOT,
+    NATIVE_COUNTED,
+    WORKER_BACKENDS,
+    WORKERS,
+    init_slots,
+    load_caps,
+    load_slots,
+    recover_slot,
+    release_native,
+    reserve_native,
+    slot_lock,
+    worker_count,
+)
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse status and user maintenance commands."""
+    """Parse status, admission and user maintenance commands."""
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command")
+    commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
     initialize = commands.add_parser("init")
     initialize.add_argument("--confirm-drained", action="store_true", required=True,
@@ -23,12 +37,65 @@ def parse_args() -> argparse.Namespace:
     recover.add_argument("key", help="exact reservation ID from status")
     recover.add_argument("--confirm-stopped", action="store_true", required=True,
                          help="confirm this turn and its pending launch have stopped")
+    reserve = commands.add_parser("reserve")
+    reserve.add_argument("backend", help="harness the turn belongs to")
+    reserve.add_argument("task", help="tool or label starting the turn")
+    reserve.add_argument("owner", help="parent session the turn belongs to")
+    reserve.add_argument("call", help="tool call ID starting the turn")
+    reserve.add_argument("--agent", default="",
+                         help="subagent type or model label for display")
+    release = commands.add_parser("release")
+    release.add_argument("backend", help="harness the turn belongs to")
+    release.add_argument("owner", help="parent session the turn belongs to")
+    release.add_argument("call", nargs="?", default="",
+                         help="exact tool call ID; without it, free the oldest")
     return parser.parse_args()
+
+
+def check_names(backend: str, owner: str, call: str, task: str = "x") -> str | None:
+    """Reject empty or unsafe ledger names before touching the ledger."""
+    if backend not in BACKENDS:
+        return f"Unknown backend {backend!r}."
+    for label, value in (("task", task), ("owner", owner), ("call", call)):
+        if not value or not isinstance(value, str) or "\n" in value:
+            return f"Missing or invalid {label}."
+    return None
 
 
 def main() -> None:
     """Use the same lock as admission for inspection and maintenance."""
     args = parse_args()
+    if args.command == "reserve":
+        problem = check_names(args.backend, args.owner, args.call, args.task)
+        if problem is None and args.task not in NATIVE_COUNTED.get(args.backend, ()):
+            problem = f"{args.backend} {args.task} is not a counted native tool."
+        if problem is not None:
+            print(problem)
+            return 2
+        event = {"tool_name": args.task, "session_id": args.owner,
+                 "tool_use_id": args.call,
+                 "tool_input": {"subagent_type": args.agent, "cwd": ""}}
+        try:
+            refusal = reserve_native(args.backend, event)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            sys.exit(f"Refused: {error}")
+        if refusal is not None:
+            print(refusal)
+            return 2
+        print(f"{args.owner}:{args.call}")
+        return 0
+    if args.command == "release":
+        problem = check_names(args.backend, args.owner, args.call or "x")
+        if problem is not None:
+            print(problem)
+            return 2
+        try:
+            freed = release_native(args.owner, kinds=(args.backend,),
+                                   call=args.call or None)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            sys.exit(f"Refused: {error}")
+        print(freed if freed else "no matching reservation")
+        return 0
     try:
         with slot_lock():
             caps = load_caps()
@@ -40,10 +107,18 @@ def main() -> None:
                 recover_slot(args.key, caps)
                 print(f"Released {args.key}.")
                 return
-            slots = load_slots()
+            try:
+                slots = load_slots()
+            except ValueError:
+                if args.command != "status" or BOOT.exists():
+                    raise
+                slots = {}
             for backend in sorted(caps.keys() | {slot["kind"] for slot in slots.values()}):
                 held = {key: slot for key, slot in slots.items() if slot["kind"] == backend}
-                print(f"{backend}: {len(held)}/{caps.get(backend, 'unset')}")
+                busy = len(held)
+                if args.command == "status" and backend in WORKER_BACKENDS:
+                    busy += worker_count(WORKERS, backend)
+                print(f"{backend}: {busy}/{caps.get(backend, 'unset')}")
                 for key, slot in held.items():
                     print(f"  {key} {slot['task']} since {slot['t']}")
     except (OSError, ValueError, KeyError) as error:
@@ -51,4 +126,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

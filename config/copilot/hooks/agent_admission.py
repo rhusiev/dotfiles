@@ -514,6 +514,7 @@ def reserve(event: dict) -> str | None:
     owner = event["session_id"]
     call = call_id(event)
     key = f"{owner}:{call or uuid4().hex}"
+    agent_caps.ensure_slots()
     with agent_caps.slot_lock():
         caps = agent_caps.load_caps()
         slots = agent_caps.load_slots()

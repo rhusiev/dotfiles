@@ -772,10 +772,27 @@ def is_our_group(run: RunRecord) -> bool:
     return bool(members) and all(parse_start(s) >= since for _, s in members)
 
 
+def live_group_member(pgid: int) -> bool:
+    """Whether a process group still has a member that can take a signal.
+
+    A zombie-only group answers signals on Linux but is already gone.
+    """
+    result = subprocess.run(
+        ["ps", "-A", "-o", "pgid=,stat="],
+        capture_output=True, text=True, env=helper_environment(),
+    )
+    return any(
+        len(fields) == 2 and fields[0] == str(pgid)
+        and not fields[1].startswith("Z")
+        for fields in (line.split() for line in result.stdout.splitlines())
+    )
+
+
 def signal_group(pgid: int, signum: int) -> bool:
     """Signal a process group. Return whether any member could take the signal.
 
     macOS refuses with EPERM when only zombies are left, so that counts as gone.
+    Linux answers even then, so a sent probe rechecks for live members.
     """
     if pgid <= 0 or pgid == os.getpgrp():
         return False
@@ -783,7 +800,7 @@ def signal_group(pgid: int, signum: int) -> bool:
         os.killpg(pgid, signum)
     except (ProcessLookupError, PermissionError):
         return False
-    return True
+    return signum != 0 or live_group_member(pgid)
 
 
 def signal_recorded_group(run: RunRecord, signum: int) -> bool:
@@ -815,7 +832,21 @@ def procargs_environment(data: bytes) -> list[bytes]:
 
 
 def process_environment(pid: int) -> list[bytes]:
-    """Read exact NUL-separated environment entries through Darwin sysctl."""
+    """Read exact NUL-separated environment entries.
+
+    Linux reads /proc directly; Darwin goes through sysctl KERN_PROCARGS2.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as stream:
+                return stream.read().split(b"\0")
+        except FileNotFoundError:
+            return []
+        except OSError:
+            started, state = process_info_live(pid)
+            if started and not state.startswith("Z"):
+                raise IdentityError(f"cannot read environment of pid {pid}")
+            return []
     def is_available(result: int) -> bool:
         if result == 0:
             return True
@@ -843,9 +874,13 @@ def process_environment(pid: int) -> list[bytes]:
 
 
 def token_processes(run: RunRecord, *selector: str) -> dict[int, str]:
-    """Use ps as a pre-filter, authorizing only exact sysctl environment entries."""
+    """Use ps as a pre-filter, authorizing only exact environment entries.
+
+    procps-ng rejects the SysV `-E` flag, so Linux filters with BSD `e`.
+    """
+    env_flag = "-E" if sys.platform == "darwin" else "e"
     result = subprocess.run(
-        ["ps", "-E", "-ww", *(selector or ("-A",)),
+        ["ps", env_flag, "-ww", *(selector or ("-A",)),
          "-o", "pid=,lstart=,stat=,command="],
         capture_output=True, text=True, env=helper_environment(),
     )
