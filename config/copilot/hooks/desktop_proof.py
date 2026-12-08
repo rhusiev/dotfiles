@@ -9,7 +9,7 @@ from typing import Callable
 
 READ_BYTES = 1024 * 1024
 SCAN_BYTES = 16 * READ_BYTES
-PROOF_VERSION = 3
+PROOF_VERSION = 4
 
 
 def scan(
@@ -103,7 +103,8 @@ def observe(state: dict, record: dict, task: str, delivered: Callable[[dict], bo
             state.pop("active_group", None)
             state.pop("active_inputs", None)
         if state.get("origin"):
-            ended = state.pop("ended_reply", False)
+            earlier_end = state.pop("earlier_end", False)
+            ended = state.pop("ended_reply", False) or earlier_end
             state.pop("final_reply", None)
             state.pop("successor", None)
             if (ended and data.get("source") != "autopilot"
@@ -120,7 +121,13 @@ def observe(state: dict, record: dict, task: str, delivered: Callable[[dict], bo
             state["origin"], state["interaction"] = data.get("messageId"), data.get("interactionId")
         state["first"] = False
     elif kind == "assistant.turn_start":
-        state.pop("ended_reply", None)
+        ended = state.pop("ended_reply", False)
+        team = data.get("interactionId")
+        if not team or team in (state.get("interaction"), state.get("resume")):
+            state.pop("earlier_end", None)
+        elif ended:
+            # Background notifications can resume another interaction before a new input.
+            state["earlier_end"] = True
         state.pop("final_reply", None)
         if state.get("successor") and data.get("interactionId") == state.pop("successor"):
             state["superseded"] = True
@@ -145,7 +152,7 @@ def observe(state: dict, record: dict, task: str, delivered: Callable[[dict], bo
                 return
             if (data.get("phase") == "final_answer" and data.get("toolRequests") == []
                     and record.get("id") and data.get("turnId") is not None
-                    and same_input and not state.get("no_resume")):
+                    and (same_steered_task or (same_input and not state.get("no_resume")))):
                 state["final_reply"] = [record["id"], data["turnId"]]
             for req in requests:
                 if isinstance(req, dict) and req.get("name") == "task_complete" and isinstance(req.get("toolCallId"), str):

@@ -379,6 +379,8 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertIn("1/1 busy", str(self.pre_work("task", "still-resuming")))
         append("assistant.message", {**reply, "interactionId": "resume"}, id="resumed-final")
         append("assistant.turn_end", {"turnId": "5"}, parentId="resumed-final")
+        append("assistant.turn_start", {"interactionId": "notification-from-another-task"})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "notification-alone")))
         append("user.message", {"messageId": "other", "interactionId": "new"})
         self.assertIn("1/1 busy", str(self.pre_work("task", "not-started")))
         append("assistant.turn_start", {"interactionId": "new"})

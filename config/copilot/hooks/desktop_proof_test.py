@@ -35,6 +35,11 @@ class DesktopProofTest(unittest.TestCase):
                     event("user.message", {**base, "messageId": dispatch, "delivery": "steering",
                                            "parentAgentTaskId": "other"})
                 event("assistant.message", {"originatingMessageId": completion, "interactionId": team,
+                                            "phase": "final_answer", "toolRequests": [],
+                                            "turnId": "last"}, id="reply")
+                event("assistant.turn_end", {"turnId": "last"}, parentId="reply")
+                self.assertEqual(bool(state.get("ended_reply")), expected)
+                event("assistant.message", {"originatingMessageId": completion, "interactionId": team,
                                             "toolRequests": [{"name": "task_complete", "toolCallId": "finish"}]})
                 event("tool.execution_complete", {"interactionId": team, "toolCallId": "finish",
                                                   "success": True}, id="result")
