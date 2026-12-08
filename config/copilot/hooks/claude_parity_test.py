@@ -294,8 +294,8 @@ class ClaudeParityTest(unittest.TestCase):
         self.hook("sessionStart", source="startup", sessionId=peer)
 
         def attempt(call: str) -> dict:
-            return self.hook("preToolUse", sessionId=peer, toolName="functions.send_session_message",
-                             toolCallId=call, toolArgs=json.dumps({"session_id": CHILD, "message": "Next"}))
+            return self.hook("preToolUse", sessionId=peer, toolName="functions.task",
+                             toolCallId=call, toolArgs={})
 
         def status(call: str, stamp: str = "2026-12-04T09:52:00.000Z", **kw) -> None:
             self.desktop_status(call, stamp, kw.pop("state", "idle"), reader=peer, **kw)
@@ -343,15 +343,16 @@ class ClaudeParityTest(unittest.TestCase):
         self.set_cap(2)
         self.desktop_create("kickoff")
         self.desktop_send("handoff")
-        self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("task", "second-runtime"), {})
         delivery = self.desktop_turn("different", completion=False)
-        self.assertEqual(self.pre_work("task", "unmatched")["permissionDecision"], "deny")
+        self.assertIn("queued-turn reservation", str(self.pre_work(
+            "send_session_message", "unmatched", session_id=CHILD, message="Next",
+        )))
         delivery.unlink()
         delivery = self.desktop_turn("handoff", completion=False)
         header, _, tail = delivery.read_bytes().partition(b"\n")
         previous = json.dumps({"type": "fixture.output", "data": {"text": "x" * (8 * 1024 * 1024)}})
         delivery.write_bytes(header + b"\n" + previous.encode() + b"\n" + tail)
-        self.assertEqual(self.pre_work("task", "second-runtime"), {})
         self.assertEqual(self.pre_work("task", "third-runtime")["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {
             f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
@@ -384,7 +385,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(self.pre_work("task", "admitted"), {})
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:admitted"})
 
-    def test_consumed_send_unblocks_queue_not_capacity(self) -> None:
+    def test_consumed_send_allows_one_followup_at_capacity(self) -> None:
         self.set_cap(2)
         self.desktop_send("original")
         args = {"session_id": CHILD, "message": "Follow-up"}
@@ -394,8 +395,7 @@ class ClaudeParityTest(unittest.TestCase):
         unrelated.unlink()
         self.desktop_turn("original", completion=False)
         self.set_cap(1)
-        self.assertIn("1/1 busy", str(self.pre_work("send_session_message", "full", **args)))
-        self.set_cap(2)
+        self.assertIn("1/1 busy", str(self.pre_work("task", "different-worker")))
 
         def send_from_peer(call: str) -> dict:
             return self.hook("preToolUse", sessionId="peer", toolName="functions.send_session_message",
@@ -412,7 +412,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.desktop_send("first")
         child = self.desktop_turn("first", completion=False)
         self.desktop_send("second")
-        self.assertIn("2/2 busy", str(self.pre_work("task", "second-pending")))
+        self.assertEqual(self.pre_work("task", "spare-slot"), {})
         original = next(json.loads(line) for line in child.read_text().splitlines()
                         if json.loads(line)["type"] == "user.message")
         data = original["data"]
@@ -421,8 +421,41 @@ class ClaudeParityTest(unittest.TestCase):
         )
         data.update(messageId="second-input", interactionId="second-interaction")
         self.transcript(original, session=RUNTIME)
-        self.assertEqual(self.pre_work("task", "spare-slot"), {})
         self.assertIn("2/2 busy", str(self.pre_work("task", "no-more")))
+
+    def test_child_report_costs_no_worker_but_keeps_delivery_guard(self) -> None:
+        self.set_cap(1)
+        self.desktop_create("kickoff")
+        args = {"session_id": SESSION, "message": "Diagnostic result"}
+        self.hook("sessionStart", source="startup", sessionId=RUNTIME)
+
+        def report(call: str) -> dict:
+            return self.hook("preToolUse", sessionId=RUNTIME,
+                             toolName="functions.send_session_message", toolCallId=call,
+                             toolArgs=json.dumps(args))
+
+        self.assertEqual(report("to-parent"), {})
+        self.assertIn("queued-turn reservation", str(report("duplicate-report")))
+        self.assertIn("1/1 busy", str(self.pre_work("task", "extra")))
+        self.set_cap(2)
+        self.assertEqual(self.pre_work("task", "second-worker"), {})
+        self.assertIn("2/2 busy", str(self.pre_work("task", "third")))
+        (self.home / ".copilot/hooks").symlink_to(ADAPTER.parent, target_is_directory=True)
+        result = subprocess.run(
+            [sys.executable, "-c", FIXTURE_RUNNER, str(Path(SHARED_HOOKS).parent / "bin/agent-slots"), "status"],
+            env=self.environment, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("copilot: 2/2 workers (3 dispatch records)", result.stdout)
+
+    def test_report_from_existing_child_uses_host_relationship(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "first"), {})
+        self.desktop_status("host", "2026-12-08T10:00:00.000Z", "busy")
+        self.hook("sessionStart", source="startup", sessionId=RUNTIME)
+        self.assertEqual(self.hook(
+            "preToolUse", sessionId=RUNTIME, toolName="functions.send_session_message",
+            toolCallId="to-parent", toolArgs={"session_id": SESSION, "message": "Report"},
+        ), {})
 
     def test_desktop_counts_a_handoff_once_after_the_runtime_transcript_grows(self) -> None:
         self.set_cap(2)
@@ -754,10 +787,8 @@ class ClaudeParityTest(unittest.TestCase):
                    "data": {"toolCallId": "launch"}}
         self.transcript(started)
         args = {"agent_id": "runtime-id", "message": "continue"}
-        self.assertEqual(self.pre_work("write_agent", "follow-up", **args)
-                         ["permissionDecision"], "deny")
-        self.transcript({**started, "type": "subagent.completed"})
         self.assertEqual(self.pre_work("write_agent", "follow-up", **args), {})
+        self.transcript({**started, "type": "subagent.completed"})
         self.assertEqual(self.pre_work("write_agent", "parallel", **args)
                          ["permissionDecision"], "deny")
         resumed = {**started, "data": {"toolCallId": "follow-up"}}

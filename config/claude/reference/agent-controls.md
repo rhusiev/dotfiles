@@ -29,9 +29,9 @@ If recovery reports an oversized plan, use the bounded reads and atomic replacem
 
 ## Worker admission
 
-Reserve before launch. A queued turn can lack a PID. One exact delivery clears the pending-message check for that recipient, not the capacity charge. A follow-up still needs capacity. Reclaim a slot only with terminal evidence. A timeout, quiet child or old reservation alone proves nothing. If delivery or completion is uncertain, identify the owner, call and missing proof. Never raise caps or edit the ledger to get past a refusal
+Reserve before launch. Count each identified worker once. A queued turn can lack a PID. A follow-up to the same worker needs its own delivery record, not another worker slot. A report to the sender's verified coordinator needs no worker slot. Keep unknown launches charged and unknown deliveries pending. A timeout, quiet child or old reservation alone proves nothing. Never raise caps or edit the ledger to get past a refusal
 
-`agent-slots status` shows raw reservations, not necessarily distinct workers. `agent-worker unread` identifies completed headless turns not yet consumed. A cap change requires the user's approval. Maintenance affecting other workers requires confirmation that their turns and queued work stopped
+`agent-slots status` shows the Copilot worker count and lists the underlying dispatch records. `agent-worker unread` identifies completed headless turns not yet consumed. A cap change requires the user's approval. Maintenance affecting other workers requires confirmation that their turns and queued work stopped
 
 If the original coordinator stopped checking, read `get_sessions_status` in the sending session. A newer host result must explicitly list the idle child under the original coordinator. It does not replace the exact completion receipt. A child missing from a peer's list is not proof of archival
 

@@ -195,6 +195,8 @@ def terminal(slot: dict) -> bool:
             agent, state = observed, kind
         elif observed == agent and kind in SUBAGENT_TERMINAL:
             state = kind
+    if agent:
+        slot["runtime_agent"] = agent
     return state in SUBAGENT_TERMINAL or (
         tool == "write_agent" and resumed_write_terminal(slot)
     )
@@ -300,13 +302,9 @@ def desktop_kickoff(events: tuple[dict, dict] | None) -> tuple[str, str] | None:
     return (receipt[1], prompt) if receipt else None
 
 
-def desktop_idle(owner: str, reader: str) -> DesktopStatus:
-    """Use the reader's last complete status read, filtered to the dispatch owner.
-
-    Returns the read time, the idle children and every listed child. A child
-    that finished and was archived is absent from the list.
-    """
-    none = (0.0, {}, frozenset())
+def desktop_status_rows(reader: str) -> tuple[float, dict[str, dict]]:
+    """Return identified sessions from the reader's last complete host status."""
+    none = (0.0, {})
     raw = desktop_records(reader, TRANSCRIPT_TAIL_BYTES)
     # The post-tool hook receives an elided result. The host writes the full
     # result after that hook ends.
@@ -334,15 +332,21 @@ def desktop_idle(owner: str, reader: str) -> DesktopStatus:
     ids = [row.get("id") for row in rows]
     if not all(isinstance(value, str) for value in ids) or len(set(ids)) != len(ids):
         return none
+    return at, dict(zip(ids, rows))
+
+
+def desktop_idle(owner: str, reader: str) -> DesktopStatus:
+    """Filter the host snapshot to the dispatch owner's idle children."""
+    at, rows = desktop_status_rows(reader)
     idle = {
-        row["id"]: at for row in rows
+        row["id"]: at for row in rows.values()
         if row.get("coordinating_creator_session_id") == owner.removeprefix("copilot-")
         and row.get("activity") == {"status": "idle"} and row.get("is_running") is False
         and row.get("awaiting_user_input") is False
         and row.get("awaiting_plan_approval") is False
         and not row.get("was_interrupted") and not row.get("last_error")
     }
-    return at, idle, frozenset(ids)
+    return at, idle, frozenset(rows)
 
 
 def desktop_delivery(slot: dict, data: dict, message: str) -> bool:
@@ -415,6 +419,8 @@ def desktop_terminal(
     proof = child_proof(slot, *dispatch, deadline=deadline)
     if not proof or proof.get("matches") != 1 or proof.get("invalid"):
         return False
+    if slot.get("to_coordinator"):
+        return True  # Only the queue guard was held; the report arrived.
     if proof.get("superseded"):
         return True
     owner = slot["owner"]
@@ -454,30 +460,79 @@ def consumed_send(slot: dict) -> str | None:
     return dispatch[0]
 
 
-def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
-    """Count confirmed delivered turns once per serial runtime; keep pending sends separate."""
-    messages = [
-        (key, slot) for key, slot in slots.items()
-        if slot["kind"] == "copilot" and slot.get("task") == "send_session_message"
-    ]
-    if not messages:
-        return slots
-    represented = {
-        dispatch[0]
-        for slot in slots.values()
-        if slot["kind"] == "copilot" and slot.get("task") == "create_session"
-        and (dispatch := desktop_kickoff(desktop_call(slot))) is not None
-    }
-    counted = dict(slots)
-    for key, slot in messages:
-        runtime = consumed_send(slot)
-        if runtime is None:
-            continue
-        if runtime in represented:
-            del counted[key]
+def coordinator_report(slot: dict, parents: dict, snapshots: dict) -> bool:
+    """Prove the return route from host receipts or status, never message text."""
+    sender = slot["owner"].removeprefix("copilot-")
+    target = slot.get("target")
+    if not target:
+        return False
+    if slot.get("to_coordinator"):
+        return True
+    if parents.get(sender) != target:
+        for reader in (target, sender):
+            if reader not in snapshots:
+                snapshots[reader] = desktop_status_rows(reader)[1]
+            row = snapshots[reader].get(sender, {})
+            if row.get("coordinating_creator_session_id") == target:
+                break
         else:
-            represented.add(runtime)
+            return False
+    slot["to_coordinator"] = True
+    return True
+
+
+def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
+    """Project dispatches onto workers. Keep ambiguous launches separately charged."""
+    counted = {}
+    workers = set()
+    parents = {}
+    aliases: dict[str, set[str]] = {}
+    runtimes = {}
+    snapshots = {}
+    for key, slot in slots.items():
+        if slot["kind"] != "copilot":
+            continue
+        if slot["task"] == "create_session" and (d := desktop_kickoff(desktop_call(slot))):
+            runtimes[key] = d[0]
+            parents[d[0]] = slot["owner"].removeprefix("copilot-")
+        elif slot["task"] == "send_session_message" and (d := desktop_dispatch(slot)):
+            runtimes[key] = d[0]
+            aliases.setdefault(slot["target"], set()).add(d[0])
+
+    for key, slot in slots.items():
+        runtime = runtimes.get(key)
+        if slot["kind"] == "copilot" and slot["task"] in {"Agent", "write_agent"}:
+            agent = slot.get("runtime_agent") or slot.get("agent")
+            if agent:
+                runtime = (slot["owner"], agent)
+        if slot["kind"] == "copilot" and slot["task"] == "send_session_message":
+            if coordinator_report(slot, parents, snapshots):
+                continue
+            target = slot.get("target")
+            if target:
+                known = aliases.get(target, {target})
+                if runtime is None and len(known) == 1:
+                    runtime = next(iter(known))
+        if runtime:
+            if runtime in workers:
+                continue
+            workers.add(runtime)
+        counted[key] = slot
     return counted
+
+
+def remaining_slots(slots: dict, reader: str | None = None) -> dict:
+    """Reconcile known terminal records; callers own the lock and persistence."""
+    snapshots = {}
+    deadline = time.monotonic() + DESKTOP_SCAN_BUDGET_S
+    return {
+        key: slot for key, slot in slots.items()
+        if slot["kind"] != "copilot" or not (
+            terminal(slot) or desktop_terminal(
+                slot, snapshots, reader or slot["owner"], deadline=deadline,
+            )
+        )
+    }
 
 
 def dispatch_refusal(event: dict) -> str | None:
@@ -513,6 +568,10 @@ def reserve(event: dict) -> str | None:
         return None
     owner = event["session_id"]
     call = call_id(event)
+    agent = (args.get("agent_id") or args.get("agentId")) if tool == "write_agent" else None
+    if tool == "write_agent" and (not isinstance(agent, str) or not agent
+                                  or "agent_ids" in args or "scope" in args):
+        return "Send to one identified native worker per call."
     key = f"{owner}:{call or uuid4().hex}"
     agent_caps.ensure_slots()
     with agent_caps.slot_lock():
@@ -521,28 +580,26 @@ def reserve(event: dict) -> str | None:
         previous = json.dumps(slots)
         if key in slots:
             return "This Copilot request already holds a slot."
-        snapshots: dict[tuple[str, str], DesktopStatus] = {}
-        deadline = time.monotonic() + DESKTOP_SCAN_BUDGET_S
-        remaining = {
-            key: slot for key, slot in slots.items()
-            if slot["kind"] != "copilot" or not (
-                terminal(slot) or desktop_terminal(slot, snapshots, owner, deadline=deadline)
-            )
-        }
+        remaining = remaining_slots(slots, owner)
         target = args["session_id"] if tool == "send_session_message" else None
         pending = {
             k: v for k, v in remaining.items()
-            if target and v.get("target") == target and not consumed_send(v)
+            if (target and v.get("target") == target and not consumed_send(v))
+            or (agent and v.get("owner") == owner and v.get("agent") == agent
+                and not v.get("runtime_agent"))
         }
         if pending:
-            refusal = f"Session {target} already has a queued-turn reservation; delivery is unconfirmed."
+            refusal = f"Worker {target or agent} already has a queued-turn reservation; delivery is unconfirmed."
             counted = pending
         else:
-            counted = remaining
-            refusal = agent_caps.slot_refusal("copilot", caps, remaining)
-            if refusal:
-                counted = copilot_capacity(remaining)
-                refusal = agent_caps.slot_refusal("copilot", caps, counted)
+            candidate = {**agent_caps.new_slot("copilot", tool), "owner": owner,
+                         "call": call, "target": target, "agent": agent, "position": {}}
+            counted = copilot_capacity({**remaining, key: candidate})
+            adds_worker = key in counted
+            counted.pop(key, None)
+            refusal = agent_caps.slot_refusal("copilot", caps, counted)
+            if not adds_worker and caps.get("copilot", 0) > 0:
+                refusal = None
             if refusal and any(
                 slot["kind"] == "copilot" and slot.get("task") == "send_session_message"
                 for slot in remaining.values()
@@ -559,10 +616,7 @@ def reserve(event: dict) -> str | None:
             return refusal
         position = transcript_position(transcript_path(owner))
         remaining[key] = {
-            **agent_caps.new_slot("copilot", tool),
-            "owner": owner, "call": call,
-            "agent": (args.get("agent_id") or args.get("agentId")) if tool == "write_agent" else None,
-            "target": target,
+            **candidate,
             "position": position,
             "synchronous": tool == "Agent" and args.get("mode") == "sync",
         }

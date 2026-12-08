@@ -12,6 +12,7 @@ from agent_caps import (
     BACKENDS,
     BOOT,
     NATIVE_COUNTED,
+    USER_HOME,
     WORKER_BACKENDS,
     WORKERS,
     init_slots,
@@ -116,9 +117,20 @@ def main() -> None:
             for backend in sorted(caps.keys() | {slot["kind"] for slot in slots.values()}):
                 held = {key: slot for key, slot in slots.items() if slot["kind"] == backend}
                 busy = len(held)
+                suffix = ""
+                if backend == "copilot" and held:
+                    hooks = USER_HOME / ".copilot/hooks"
+                    if (hooks / "agent_admission.py").is_file():
+                        sys.path.insert(0, str(hooks))
+                        from agent_admission import copilot_capacity, remaining_slots
+
+                        busy = len(copilot_capacity(remaining_slots(held)))
+                        suffix = f" workers ({len(held)} dispatch records)"
+                    else:
+                        suffix = " reservations (Copilot adapter not installed)"
                 if args.command == "status" and backend in WORKER_BACKENDS:
                     busy += worker_count(WORKERS, backend)
-                print(f"{backend}: {busy}/{caps.get(backend, 'unset')}")
+                print(f"{backend}: {busy}/{caps.get(backend, 'unset')}{suffix}")
                 for key, slot in held.items():
                     print(f"  {key} {slot['task']} since {slot['t']}")
     except (OSError, ValueError, KeyError) as error:
