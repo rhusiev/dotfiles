@@ -123,6 +123,7 @@ def resumed_write_terminal(slot: dict) -> bool:
         return False
     sender = f"agent-{slot['owner'].removeprefix('copilot-')}"
     request = interaction = message = reply = None
+    unphased = None
     prefix, tail = transcript_window(slot, around_write=True)
     first_post_admission = prefix.count(b"\n")
     for index, line in enumerate((prefix + tail).split(b"\n")[:-1]):
@@ -147,12 +148,19 @@ def resumed_write_terminal(slot: dict) -> bool:
             if (kind == "user.message" and data.get("source") == sender
                     and data.get("causalDependencies") == [request]):
                 message = data.get("messageId")
-                reply = None
+                reply = unphased = None
             elif (message and kind == "assistant.message"
-                    and data.get("phase") == "final_answer"
                     and data.get("originatingMessageId") == message
                     and data.get("toolRequests") == []):
-                reply = data.get("messageId")
+                if data.get("phase") == "final_answer":
+                    reply = data.get("messageId")
+                elif ("phase" not in data and record.get("id")
+                      and data.get("turnId") is not None):
+                    unphased = (record["id"], data["turnId"], data.get("messageId"))
+        if (unphased and observed == agent and kind == "assistant.turn_end"
+                and (record.get("parentId"), data.get("turnId")) == unphased[:2]):
+            reply = unphased[2]
+            unphased = None
         if (reply and kind == "system.notification" and observed is None
                 and data.get("causalDependencies") == [reply]):
             notice = data.get("kind")

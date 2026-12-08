@@ -712,6 +712,24 @@ class ClaudeParityTest(unittest.TestCase):
                                  "deny")
                 self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:resume"})
 
+    def test_unphased_reply_requires_matching_turn_end_before_idle_notice(self) -> None:
+        self.set_cap(1)
+        args = {"agent_id": "worker", "message": "continue"}
+        request, accepted, consumed, final, idle = self.resumed_write_events(**args)
+        del final["data"]["phase"]
+        final.update(id="reply-record")
+        final["data"]["turnId"] = "6"
+        self.transcript(request)
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(accepted, consumed, final, idle)
+        self.assertIn("1/1 busy", str(self.pre_work("task", "early")))
+        end = {"type": "assistant.turn_end", "agentId": "worker",
+               "parentId": "other", "data": {"turnId": "6"}}
+        self.transcript(end, idle)
+        self.assertIn("1/1 busy", str(self.pre_work("task", "wrong-end")))
+        self.transcript({**end, "parentId": "reply-record"}, idle)
+        self.assertEqual(self.pre_work("task", "ready"), {})
+
     def test_admission_state_writes_are_denied(self) -> None:
         self.set_cap(1)
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
