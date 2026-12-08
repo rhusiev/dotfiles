@@ -214,7 +214,7 @@ class ClaudeParityTest(unittest.TestCase):
         return path
 
     def desktop_create(self, call: str) -> None:
-        args = {"kickoff": {"prompt": "Do the work"}}
+        args = {"kickoff": {"prompt": "Do the work"}, "notify_on_idle": "always"}
         self.transcript({"type": "tool.execution_start", "data": {
             "toolName": "create_session", "toolCallId": call, "arguments": args,
         }})
@@ -842,17 +842,27 @@ class ClaudeParityTest(unittest.TestCase):
 
     def test_child_kickoff_reserves_capacity_but_empty_creation_does_not(self) -> None:
         self.set_cap(1)
-        self.assertEqual(self.pre_work("create_session", "empty", name="empty"), {})
+        self.assertEqual(self.pre_work("create_session", "empty", notify_on_idle="always"), {})
         kickoff = {"prompt": "work"}
-        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff), {})
-        self.assertEqual(self.pre_work("create_session", "other", kickoff=kickoff)
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff, notify_on_idle="always"), {})
+        self.assertEqual(self.pre_work("create_session", "other", kickoff=kickoff, notify_on_idle="always")
                          ["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:launch"})
+
+    def test_coordinated_sessions_need_recurring_idle_notifications(self) -> None:
+        for tool in ("create_session", "open_pr_session", "open_issue_session"):
+            for args in ({}, {"notify_on_idle": "once"}):
+                with self.subTest(tool=tool, args=args):
+                    denied = self.pre_work(tool, "no-future-wake", **args)
+                    self.assertIn('notify_on_idle="always"', denied["permissionDecisionReason"])
+            self.assertEqual(self.pre_work(tool, "independent", coordinate_with_creator=False), {})
+            self.assertEqual(self.pre_work(tool, "notified", notify_on_idle="always"), {})
+        self.assertEqual(json.loads(self.ledger.read_text()), {})
 
     def test_child_invalid_workspace_does_not_reserve_slot(self) -> None:
         self.set_cap(1)
         result = self.pre_work("create_session", "invalid", workspace_type="folder",
-                               kickoff={"prompt": "work"})
+                               kickoff={"prompt": "work"}, notify_on_idle="always")
         self.assertEqual(result["permissionDecision"], "deny")
         self.assertEqual(self.pre_work("task", "next"), {})
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:next"})
@@ -861,7 +871,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.set_cap(2)
         self.desktop_send("other")
         kickoff = {"prompt": "work"}
-        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff), {})
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff, notify_on_idle="always"), {})
         error = {
             "code": "failure",
             "message": "create_session workspace_type must be 'worktree' or 'branch', got 'folder'",
@@ -905,10 +915,10 @@ class ClaudeParityTest(unittest.TestCase):
                         {"coordinate_with_creator": False}, {"schedule": {"interval": "daily"}}):
             with self.subTest(options=options):
                 result = self.pre_work("create_session", "launch",
-                                       kickoff={"prompt": "work"}, **options)
+                                       kickoff={"prompt": "work"}, notify_on_idle="always", **options)
                 self.assertEqual(result["permissionDecision"], "deny")
         self.assertEqual(self.pre_work("create_session", "scheduled",
-                                      schedule={"interval": "daily"})
+                                      schedule={"interval": "daily"}, notify_on_idle="always")
                          ["permissionDecision"], "deny")
         self.assertEqual(json.loads(self.ledger.read_text()), {})
 

@@ -558,6 +558,10 @@ def dispatch_refusal(event: dict) -> str | None:
 def reserve(event: dict) -> str | None:
     """Charge each invocation that can start a turn."""
     tool, args = event["tool_name"], event["tool_input"]
+    if (tool in {"create_session", "open_pr_session", "open_issue_session"}
+            and args.get("coordinate_with_creator") is not False and not args.get("detached")
+            and args.get("notify_on_idle") != "always"):
+        return 'Set notify_on_idle="always" so follow-up turns also notify the coordinator.'
     if tool == "create_session" and not args.get("kickoff") and args.get("schedule") is None:
         return None
     if tool in SESSION_DISPATCH:
