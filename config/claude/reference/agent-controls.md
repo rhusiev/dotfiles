@@ -35,6 +35,8 @@ Reserve before launch. Count each identified worker once. A queued turn can lack
 
 `agent-slots status` shows the Copilot worker count and lists the underlying dispatch records. `agent-worker unread` identifies completed headless turns not yet consumed. A cap change requires the user's approval. Maintenance affecting other workers requires confirmation that their turns and queued work stopped
 
+For a headless worker, a process that started after its PID was recorded cannot be that worker. The runner ignores that process for counting and stopping. If the start time is unavailable or indistinguishable, the slot stays charged
+
 If the original coordinator stopped checking, read `get_sessions_status` in the sending session. A newer host result must explicitly list the idle child under the original coordinator. It does not replace the exact completion receipt. A child missing from a peer's list is not proof of archival
 
 A reused Desktop session can be busy on unrelated work. For a uniquely delivered dispatch, the hook also recognizes its final reply, matching host turn end and subsequent start of a different input. An autopilot continuation or a queued input does not establish that boundary

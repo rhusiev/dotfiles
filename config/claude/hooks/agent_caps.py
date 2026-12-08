@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import fcntl
 import json
 import os
@@ -180,7 +181,9 @@ def _pid_exists(pid: int) -> bool:
 def turn_pid(worker: Path) -> int | None:
     """Identify a live worker turn. An unreadable record refuses admission."""
     try:
-        pid = int((worker / "turn.pid").read_text())
+        with (worker / "turn.pid").open() as record:
+            pid = int(record.read())
+            registered = os.fstat(record.fileno()).st_ctime
     except (FileNotFoundError, NotADirectoryError):
         return None
     if pid <= 0:
@@ -189,12 +192,24 @@ def turn_pid(worker: Path) -> int | None:
         return None
     try:
         result = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
-            timeout=PS_TIMEOUT_S,
+            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=PS_TIMEOUT_S,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
         )
     except (OSError, subprocess.TimeoutExpired):
         return pid if _pid_exists(pid) else None
-    return None if result.stdout.strip().startswith("Z") or not _pid_exists(pid) else pid
+    fields = result.stdout.split(maxsplit=1)
+    if not _pid_exists(pid) or (fields and fields[0].startswith("Z")):
+        return None
+    if result.returncode == 0 and len(fields) == 2:
+        try:
+            started = calendar.timegm(time.strptime(fields[1].strip(), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            return pid
+        # The launcher registers the PID after spawn. Allow for ps rounding to seconds.
+        if started > int(registered) + 1:
+            return None
+    return pid
 
 
 def worker_count(root: Path, backend: str) -> int:

@@ -13,6 +13,7 @@ import runpy
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import ModuleType
 import unittest
 from unittest import mock
@@ -154,20 +155,38 @@ class AgentWorkerTest(unittest.TestCase):
             self.assertEqual(code, 0, error)
         self.assertEqual(self.wait()[0], 0)
 
+    def test_later_process_does_not_hold_capacity_or_receive_stop(self) -> None:
+        import agent_caps
+
+        self.assertEqual(self.init()[0], 0)
+        worker = self.workers / "oc"
+        (worker / "turn.pid").write_text(str(os.getpid()))
+        later = time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(time.time() + 60))
+        newer = self.module.subprocess.CompletedProcess(
+            [], 0, stdout=f"Ss   {later}\n",
+        )
+        with (
+            mock.patch.object(self.module.subprocess, "run", return_value=newer),
+            mock.patch.object(os, "killpg") as signal_group,
+        ):
+            self.assertEqual(self.run_cli("stop", "oc")[0], 0)
+            signal_group.assert_not_called()
+            self.assertEqual(agent_caps.worker_count(self.workers, "opencode"), 0)
+
     def test_unreadable_pid_record_refuses_without_crashing(self) -> None:
         self.assertEqual(self.init()[0], 0)
         other = self.workers / "other"
         other.mkdir()
         (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
         pid_file = other / "turn.pid"
-        read_text = Path.read_text
+        open_file = Path.open
 
-        def guarded_read(path: Path, *args, **kwargs) -> str:
+        def guarded_read(path: Path, *args, **kwargs):
             if path == pid_file:
                 raise PermissionError(f"unreadable PID record: {path}")
-            return read_text(path, *args, **kwargs)
+            return open_file(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "read_text", guarded_read):
+        with mock.patch.object(Path, "open", guarded_read):
             code, _, error = self.run_cli("send", "oc", "first")
         self.assertEqual(code, 1)
         self.assertIn("unreadable PID record", error)
