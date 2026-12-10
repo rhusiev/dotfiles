@@ -1177,7 +1177,8 @@ class ClaudeParityTest(unittest.TestCase):
 
     def test_oversized_plan_startup_and_recovery_tools(self) -> None:
         plan = self.bind()
-        plan.write_text("x\n" * 30_000)
+        original = "x\n" * 30_000
+        plan.write_text(original)
         header = self.hook("sessionStart", source="startup")["additionalContext"]
         self.assertIn("60,000 bytes, over the 56,000-byte limit", header)
         self.assertNotIn(f"cat {plan}", header)
@@ -1188,15 +1189,68 @@ class ClaudeParityTest(unittest.TestCase):
             toolArgs={"path": str(plan), "view_range": [1, 1]},
         ), {})
         script = self.home / ".config" / "claude" / "hooks" / "plan_gate.py"
+        for tool, arguments in (
+            ("bash", {"command": f"git -C {plan.parent} status --short"}),
+            ("apply_patch", f"*** Begin Patch\n*** Delete File: {plan}\n*** End Patch\n"),
+            ("bash", {"command": f"python3 -c 'print(\"compact\")' | python3 {script} {KEY}"}),
+        ):
+            with self.subTest(blocked_tool=tool):
+                self.assertEqual(
+                    self.hook(
+                        "preToolUse", toolName=tool, toolArgs=arguments,
+                    )["permissionDecision"],
+                    "deny",
+                )
         text = "Keep the user's current decision and the literal $(pwd)\n"
         helper = shlex.join(["python3", str(script), KEY])
-        command = f"{helper} <<'END_COMPACTED_PLAN'\n{text}END_COMPACTED_PLAN"
+        command = f"{helper} <<'END_COMPACTED_PLAN'\n{text}END_COMPACTED_PLAN\n"
         self.assertIn(helper, header)
         self.assertEqual(self.hook(
             "preToolUse", toolName="bash", toolArgs={"command": command},
         ), {})
         subprocess.run(["sh", "-c", command], env=self.environment, check=True)
         self.assertEqual(plan.read_text(), text)
+        self.assertEqual(
+            self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"})[
+                "permissionDecision"
+            ],
+            "deny",
+        )
+        read = {"path": str(plan)}
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="view", toolArgs=read,
+        ), {})
+        self.hook(
+            "postToolUse", toolName="view", toolArgs=read,
+            toolResult={"resultType": "success", "textResultForLlm": text.rstrip("\n")},
+        )
+        self.assertEqual(
+            self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"}), {},
+        )
+        self.assertNotEqual(plan.read_text(), original)
+
+    def test_plan_recovery_rejects_invalid_oversized_and_wrong_session_input(
+        self,
+    ) -> None:
+        plan = self.bind()
+        original = "x" * 69_609
+        plan.write_text(original)
+        self.hook("sessionStart", source="startup")
+        script = self.home / ".config" / "claude" / "hooks" / "plan_gate.py"
+
+        for name, key, text in (
+            ("empty", KEY, b""),
+            ("invalid", KEY, b"\xff"),
+            ("oversized", KEY, b"x" * 56_001),
+            ("wrong binding", "copilot-wrong-session", b"valid\n"),
+        ):
+            with self.subTest(name=name):
+                completed = subprocess.run(
+                    [sys.executable, str(script), key], input=text,
+                    capture_output=True, env=self.environment,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertEqual(plan.read_bytes(), original.encode())
 
     def test_gate_denial_limit_and_expiration(self) -> None:
         """Four refusals and the one-hour limit retain Claude's fail-open behavior."""

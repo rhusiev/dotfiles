@@ -38,6 +38,9 @@ class PlanGateTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.plan = root / "plan.md"
         self.plan.write_text(PLAN_TEXT)
+        binding_patcher = mock.patch.object(plan_gate, "plan_for", return_value=self.plan)
+        binding_patcher.start()
+        self.addCleanup(binding_patcher.stop)
         plan_state.arm_gate(SESSION, self.plan, "compact", None)
         self.hook = load_pre_tool_use()
 
@@ -155,6 +158,32 @@ class PlanGateTest(unittest.TestCase):
                 plan_gate.replace_plan(SESSION, PLAN_TEXT)
             plan_gate.replace_plan(SESSION, decision)
         self.assertEqual(self.plan.read_text(), decision)
+
+    def test_replacement_rejects_plan_from_a_wrong_binding(self) -> None:
+        original = "x" * (plan_gate.PLAN_MAX_BYTES + 1)
+        self.plan.write_text(original)
+        other = self.plan.with_name("other-plan.md")
+        other.write_text(original)
+        with mock.patch.object(plan_gate, "plan_for", return_value=other):
+            self.assertIn("deny", self.pre({
+                "file_path": str(self.plan), "content": PLAN_TEXT,
+            }, "Write"))
+            with self.assertRaisesRegex(SystemExit, "No oversized regular plan"):
+                plan_gate.replace_plan(SESSION, PLAN_TEXT)
+        self.assertEqual(self.plan.read_text(), original)
+        self.assertEqual(other.read_text(), original)
+
+    def test_invalid_or_oversized_replacement_preserves_original(self) -> None:
+        original = "x" * (plan_gate.PLAN_MAX_BYTES + 1)
+        self.plan.write_text(original)
+        with mock.patch.object(plan_gate, "plan_for", return_value=self.plan):
+            for replacement in ("", "x" * (plan_gate.PLAN_MAX_BYTES + 1)):
+                with self.subTest(size=len(replacement)):
+                    with self.assertRaisesRegex(
+                        SystemExit, "nonempty and at most 56,000 bytes",
+                    ):
+                        plan_gate.replace_plan(SESSION, replacement)
+                    self.assertEqual(self.plan.read_text(), original)
 
 
 if __name__ == "__main__":
