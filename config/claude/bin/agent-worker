@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Drive one headless Claude Code, Codex or OpenCode CLI worker from a coordinating agent.
+"""Drive a headless Claude Code, Codex, OpenCode or local Copilot CLI worker.
 
-init NAME --backend claude|codex|opencode --cwd DIR [--model M] [--effort E]
+init NAME --backend claude|codex|opencode|copilot --cwd DIR [--model M] [--effort E]
          [--add-dir DIR ...] [--allow-paid]
 send NAME TEXT|@FILE     start one turn detached (new session, or resume the worker's session)
 run NAME TEXT|@FILE      send, then wait: run it in an async shell so its exit notifies you
@@ -22,15 +22,17 @@ same session with its full context. Claude: `claude -p --output-format stream-js
 ~/.local/share/ai-sessions/.workers/NAME: config.json,
 session_id, turn.pid, prompt-N.txt, out-N.jsonl, err-N.log, last-N.txt.
 
-A headless turn cannot answer permission prompts, so all backends run without them
-(Claude bypassPermissions, Codex without sandbox or approvals, OpenCode --auto). Give the
-worker only work you would run yourself, and its own worktree. Its session-start hook still
-runs: name the binding topic in the kickoff, as for any new session.
+A headless turn cannot answer permission prompts. Claude uses bypassPermissions, Codex
+runs without sandbox or approvals, and OpenCode uses --auto. Give the worker only work
+you would run yourself, in its own worktree. Name the binding topic in the kickoff.
 
 OpenCode accepts only free models unless `--allow-paid` is given: the model id must end in
 `-free` or `:free`. Its runs go through the background service, so the sessions also appear
 in the user's OpenChamber view. When `opencode` is absent from PATH, the script uses a local
 install or AGENT_WORKER_OPENCODE.
+
+The Copilot backend uses the installed `copilot-qwen4` launcher, Qwen4 High and the
+shared Copilot cap. It keeps the command sandbox and approves file and shell tools.
 """
 from __future__ import annotations
 
@@ -57,6 +59,9 @@ ROOT = Path(os.environ.get("AGENT_WORKER_HOME", DEFAULT_ROOT))
 CODEX_APP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
                  "/Contents/MacOS/codex")
 OPENCODE_LOCAL = Path.home() / ".opencode/bin/opencode"
+QWEN4_LAUNCHER = Path.home() / ".local/bin/copilot-qwen4"
+QWEN4_MODEL = "local/qwen4-35b-a3b"
+COPILOT_HOOKS = Path.home() / ".copilot/hooks"
 POLL_S = 5.0
 SESSION_WAIT_S = 90
 
@@ -76,7 +81,13 @@ def binary(backend: str) -> str:
 
 
 def check_model(cfg: dict) -> None:
-    """Refuse a paid OpenCode model before any turn starts."""
+    """Enforce each backend's approved model and effort before launch."""
+    if cfg["backend"] == "copilot":
+        if cfg.get("model") != QWEN4_MODEL or cfg.get("effort") != "high":
+            sys.exit(f"The Copilot worker only supports {QWEN4_MODEL} at High")
+        if not QWEN4_LAUNCHER.is_file() or not os.access(QWEN4_LAUNCHER, os.X_OK):
+            sys.exit(f"Qwen4 launcher is missing or not executable: {QWEN4_LAUNCHER}")
+        return
     if cfg["backend"] != "opencode":
         return
     model = cfg.get("model") or ""
@@ -114,9 +125,13 @@ def unread_turn(d: Path) -> int | None:
     return None
 
 
-def summarize(d: Path, n: int, backend: str) -> dict:
+def summarize(d: Path, n: int, backend: str, *, finished: bool | None = None) -> dict:
     info = {"turn": n, "session_id": None, "usage": None, "cost": None, "error": None,
             "events": 0, "final": None}
+    if backend == "copilot":
+        info["exit_code"] = None
+        if finished is None:
+            finished = not turn_pid(d)
     out = d / f"out-{n}.jsonl"
     if not out.exists():
         return info
@@ -146,6 +161,22 @@ def summarize(d: Path, n: int, backend: str) -> dict:
                 info["cost"] = (info["cost"] or 0) + (part.get("cost") or 0)
             elif kind == "error":
                 info["error"] = json.dumps(ev)[:2000]
+        elif backend == "copilot":
+            data = ev.get("data") or {}
+            if kind in ("session.start", "session.resume"):
+                info["session_id"] = data.get("sessionId")
+            elif kind == "assistant.message" and data.get("content") and not ev.get("agentId"):
+                info["final"] = data["content"]
+            elif kind == "result":
+                info["session_id"] = ev.get("sessionId") or info["session_id"]
+                info["usage"] = ev.get("usage")
+                code = ev.get("exitCode")
+                if type(code) is int:
+                    info["exit_code"] = code
+                    if code:
+                        info["error"] = f"Copilot exited with code {code}"
+            elif kind in ("session.error", "error"):
+                info["error"] = json.dumps(ev)[:2000]
         else:
             if kind == "thread.started":
                 info["session_id"] = ev.get("thread_id")
@@ -153,7 +184,12 @@ def summarize(d: Path, n: int, backend: str) -> dict:
                 info["usage"] = ev.get("usage")
             elif kind in ("turn.failed", "error"):
                 info["error"] = json.dumps(ev)[:2000]
-    if backend == "opencode" and info["final"]:
+    if backend == "copilot" and finished and not info["error"]:
+        if info["exit_code"] is None:
+            info["error"] = "Copilot exited without a terminal result"
+        elif not info["final"]:
+            info["error"] = "Copilot exited without a final assistant message"
+    if backend in ("opencode", "copilot") and info["final"]:
         (d / f"last-{n}.txt").write_text(info["final"])
     if backend == "codex":
         last = d / f"last-{n}.txt"
@@ -181,6 +217,13 @@ def turn_command(cfg: dict, d: Path, n: int, text: str) -> list[str]:
         if session:
             cmd += ["--session", session]
         return [*cmd, text]
+    if cfg["backend"] == "copilot":
+        cmd = [str(QWEN4_LAUNCHER), "--output-format=json", "--no-ask-user",
+               "--allow-tool=read,write,shell"]
+        cmd.append(f"--resume={session}" if session else "--trust-folder")
+        for extra in cfg.get("add_dirs", []):
+            cmd += ["--add-dir", extra]
+        return cmd
     opts = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
             "-c", "agents.enabled=false", "-o", str(d / f"last-{n}.txt")]
     if cfg.get("effort"):
@@ -216,11 +259,31 @@ def cmd_init(a: argparse.Namespace) -> int:
     cfg = {"backend": a.backend, "cwd": str(Path(a.cwd).resolve()), "model": a.model,
            "effort": a.effort, "add_dirs": [str(Path(x).resolve()) for x in a.add_dir],
            "allow_paid": a.allow_paid}
+    if a.backend == "copilot" and not cfg["model"]:
+        cfg["model"] = QWEN4_MODEL
     check_model(cfg)
     d.mkdir(parents=True)
     (d / "config.json").write_text(json.dumps(cfg, indent=1))
     print(f"initialized {d}")
     return 0
+
+
+def copilot_slots(slots: dict) -> tuple[dict, dict]:
+    """Reconcile Copilot dispatches and count their workers under the slot lock."""
+    adapter = COPILOT_HOOKS / "agent_admission.py"
+    if not adapter.is_file():
+        raise ValueError(f"Missing installed Copilot admission adapter: {adapter}")
+    sys.path.insert(0, str(COPILOT_HOOKS))
+    try:
+        from agent_admission import copilot_capacity, remaining_slots
+    finally:
+        sys.path.pop(0)
+    previous = json.dumps(slots)
+    remaining = remaining_slots(slots)
+    counted = copilot_capacity(remaining)
+    if json.dumps(remaining) != previous:
+        save_slots(remaining)
+    return remaining, counted
 
 
 def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen]:
@@ -235,7 +298,8 @@ def start_turn(a: argparse.Namespace) -> tuple[Path, dict, int, subprocess.Popen
     backend = cfg["backend"]
     caps = load_caps()
     slots = load_slots()
-    if refusal := slot_refusal(backend, caps, slots, workers=DEFAULT_ROOT):
+    slots, counted = copilot_slots(slots) if backend == "copilot" else (slots, slots)
+    if refusal := slot_refusal(backend, caps, counted, workers=DEFAULT_ROOT):
         raise ValueError(refusal)
     n = turn_number(d) + 1
     prompt = d / f"prompt-{n}.txt"
@@ -285,6 +349,10 @@ def cmd_send(a: argparse.Namespace) -> int:
             if proc.poll() is not None:
                 break
             time.sleep(1)
+    if cfg["backend"] == "copilot" and proc.poll() is not None:
+        if error := summarize(d, n, "copilot")["error"]:
+            print_turn_error(d, n, error)
+            return 1
     print(f"{a.name}: turn {n} started (pid {proc.pid}, session {session_of(d) or '?'})")
     return 0
 
@@ -292,42 +360,48 @@ def cmd_send(a: argparse.Namespace) -> int:
 def cmd_status(a: argparse.Namespace) -> int:
     d, cfg = worker(a.name)
     n = turn_number(d)
-    info = summarize(d, n, cfg["backend"]) if n else {"turn": 0}
+    running = bool(turn_pid(d))
+    info = summarize(d, n, cfg["backend"], finished=not running) if n else {"turn": 0}
     info.pop("final", None)
-    info.update(backend=cfg["backend"], running=bool(turn_pid(d)), session=session_of(d) or None)
+    info.update(backend=cfg["backend"], running=running, session=session_of(d) or None)
     out = d / f"out-{n}.jsonl"
     info["last_event_age_s"] = round(time.time() - out.stat().st_mtime) if out.exists() else None
     print(json.dumps(info, indent=1))
     return 0
 
 
+def print_turn_error(d: Path, n: int, error: str) -> None:
+    print("ERROR:", error)
+    log = d / f"err-{n}.log"
+    if log.exists():
+        print(log.read_text(errors="replace")[-3000:])
+
+
 def cmd_last(a: argparse.Namespace) -> int:
     d, cfg = worker(a.name)
     n = turn_number(d)
-    info = summarize(d, n, cfg["backend"])
+    finished = not turn_pid(d)
+    info = summarize(d, n, cfg["backend"], finished=finished)
     print(info["final"] if info["final"] else f"(turn {n} has no final message yet)")
-    if n and not turn_pid(d):
+    if n and finished:
+        if info["session_id"] and not session_of(d):
+            write_atomically(d / "session_id", info["session_id"].encode())
         (d / f"read-{n}").touch()
     if info["error"]:
-        print("ERROR:", info["error"])
-        err = d / f"err-{n}.log"
-        if err.exists():
-            print(err.read_text(errors="replace")[-3000:])
+        print_turn_error(d, n, info["error"])
+        if cfg["backend"] == "copilot" and finished:
+            return 1
     return 0
 
 
 def cmd_wait(a: argparse.Namespace) -> int:
-    d, cfg = worker(a.name)
+    d, _ = worker(a.name)
     deadline = time.time() + a.timeout
     while turn_pid(d) and time.time() < deadline:
         time.sleep(POLL_S)
     if turn_pid(d):
         print(f"{a.name}: still running after {a.timeout:.0f} s")
         return 1
-    n = turn_number(d)
-    session = summarize(d, n, cfg["backend"])["session_id"] if n else None
-    if session and not session_of(d):
-        (d / "session_id").write_text(session)
     return cmd_last(a)
 
 

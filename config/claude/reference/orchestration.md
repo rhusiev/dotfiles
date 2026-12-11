@@ -77,14 +77,15 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 - Never wait in a blocking call. Keep a queued job in an async shell, end the turn, act on the completion notification. Dropping the job or polling it with long reads is the defect; polling also hides incoming messages. Requeue a dropped job, record the gap, never duplicate its work
 - Message an agent only when it changes what the agent does. Tell agents not to acknowledge, and not to reply when nothing is pending
 
-## Headless CLI workers (Claude Code, Codex, OpenCode)
+## Headless CLI workers (Claude Code, Codex, OpenCode, local Copilot)
 
 - When I allow another runtime's CLI, run it directly with `agent-worker`. No Copilot host child is required. Each running CLI worker counts against its runtime cap
-- Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`, then `send NAME @kickoff.md`. State for new turns lives in `~/.local/share/ai-sessions/.workers/NAME`. `AGENT_WORKER_HOME` can still select legacy state for inspection or stop
+- Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode|copilot --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`, then `send NAME @kickoff.md`. State for new turns lives in `~/.local/share/ai-sessions/.workers/NAME`. `AGENT_WORKER_HOME` can still select legacy state for inspection or stop
 - Each `send` runs one turn that ends on its own. The next `send` resumes the same session with its context: `claude -p --resume ID`, `codex exec resume ID` or `opencode run --session ID`
 - Use only the OpenCode models I allow; `work.md` lists them. `init` and `send` refuse an unapproved model id. `--allow-paid` records the exception in the worker config; a paid id added later still stops the turn
+- On a Mac with `copilot-qwen4` installed, initialize a local Qwen4 High worker with `agent-worker init NAME --backend copilot --cwd DIR`. It shares the Copilot cap with native workers and uses the launcher's command sandbox. Subsequent turns resume the same Copilot session
 - OpenCode runs on the background service, so its sessions appear in my session UI. I can watch a turn there, but the worker still cannot message you
-- A headless turn cannot answer prompts, so it runs without permission prompts or sandbox. Give it only work you would run yourself, in its own worktree and build directory
+- A headless turn cannot answer permission prompts. Give it only work you would run yourself, in its own worktree and build directory
 - It cannot message you. One turn is one item. The kickoff fixes the handoff format of the turn's final message; read it with `last`. Its session-start hook still runs: name its topic and binding path in the kickoff. Codex gets no binding path from a hook, so name `.by-session/<session id>` for it
 - Start each turn with `agent-worker run NAME @prompt.md` in an async shell, never a bare `send`: its exit is the completion event. End the turn and act on that event. `send` refuses while the previous result is unread. At every wake, run `agent-worker unread` and check `status`: a turn can end or die without a final message
 - Record name, backend, model, effort, session ID and task in the plan, as for any agent. Same review rules: its output is a lead

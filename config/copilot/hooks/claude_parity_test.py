@@ -137,6 +137,19 @@ class ClaudeParityTest(unittest.TestCase):
             "copilot": cap, **settings,
         }))
 
+    def test_copilot_native_slot_counts_headless_worker(self) -> None:
+        self.set_cap(1)
+        worker = self.root / ".workers" / "qwen4"
+        worker.mkdir(parents=True)
+        (worker / "config.json").write_text(json.dumps({"backend": "copilot"}))
+        pid = worker / "turn.pid"
+        pid.write_text(str(os.getpid()))
+        denied = self.pre_work("task", "busy")
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn("copilot 1/1 busy", denied["permissionDecisionReason"])
+        pid.unlink()
+        self.assertEqual(self.pre_work("task", "after-worker"), {})
+
     def test_main_agent_may_edit_installed_hooks_after_code_style_read(self) -> None:
         target = self.home / ".copilot/hooks/agent_admission.py"
         target.parent.mkdir()

@@ -535,7 +535,7 @@ def remaining_slots(slots: dict, reader: str | None = None) -> dict:
     deadline = time.monotonic() + DESKTOP_SCAN_BUDGET_S
     return {
         key: slot for key, slot in slots.items()
-        if slot["kind"] != "copilot" or not (
+        if slot["kind"] != "copilot" or key.startswith("worker:") or not (
             terminal(slot) or desktop_terminal(
                 slot, snapshots, reader or slot["owner"], deadline=deadline,
             )
@@ -609,7 +609,7 @@ def reserve(event: dict) -> str | None:
             counted = copilot_capacity({**remaining, key: candidate})
             adds_worker = key in counted
             counted.pop(key, None)
-            refusal = agent_caps.slot_refusal("copilot", caps, counted)
+            refusal = agent_caps.slot_refusal("copilot", caps, counted, workers=agent_caps.WORKERS)
             if not adds_worker and caps.get("copilot", 0) > 0:
                 refusal = None
             if refusal and any(
@@ -618,7 +618,7 @@ def reserve(event: dict) -> str | None:
             ):
                 refusal += " If a Desktop child finished, read get_sessions_status before retrying."
         if refusal:
-            details = [f"{s['owner']} {s.get('task')} {s.get('call') or '(no call ID)'}: "
+            details = [f"{s.get('owner') or 'headless worker'} {s.get('task')} {s.get('call') or '(no call ID)'}: "
                        f"{s.get('missing', 'matching terminal receipt')}"
                        for s in counted.values() if s["kind"] == "copilot"]
             if details:
