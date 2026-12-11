@@ -193,3 +193,98 @@
 19:55:52.306: [pipewire] Error id:2 seq:47 res:-32 (Broken pipe): no more input formats
 20:57:14.496: adding 21 milliseconds of audio buffering, total audio buffering is now 42 milliseconds (source: Desktop Audio)
 20:57:14.496: 
+20:57:16.336: [pipewire] Stream 0x559f989ffb00 state: "error" (error: no more input formats)
+20:57:16.336: [pipewire] Error id:2 seq:57 res:-32 (Broken pipe): no more input formats
+21:31:38.607: ==== Shutting down ==================================================
+21:31:38.610: pulse-input: Stopped recording from 'alsa_output.pci-0000_00_1f.3.analog-stereo.monitor'
+21:31:38.610: pulse-input: Got 302165 packets with 362598000 frames
+21:31:38.610: Deduplication logic stopped.
+21:31:38.611: [pipewire] Stream 0x559f989ffb00 state: "unconnected" (error: none)
+21:31:38.628: All scene data cleared
+21:31:38.628: ------------------------------------------------
+21:31:38.649: Output 'Replay Buffer': stopping
+21:31:38.649: Output 'Replay Buffer': Total frames output: 226712
+21:31:38.649: Output 'Replay Buffer': Total drawn frames: 226519 (226716 attempted)
+21:31:38.649: Output 'Replay Buffer': Number of lagged frames due to rendering lag/stalls: 197 (0.1%)
+21:31:38.649: Video stopped, number of skipped frames due to encoding lag: 232/226715 (0.1%)
+21:31:38.659: Tried to call obs_frontend_remove_event_callback with no callbacks!
+21:31:38.735: [obs-websocket] [obs_module_unload] Shutting down...
+21:31:38.735: [obs-websocket] [WebSocketServer::ServerRunner] IO thread exited.
+21:31:38.735: [obs-websocket] [WebSocketServer::Stop] Server stopped successfully
+21:31:38.736: Tried to call obs_frontend_remove_event_callback with no callbacks!
+21:31:38.736: [obs-websocket] [obs_module_unload] Finished shutting down.
+21:31:38.736: Tried to call obs_frontend_is_safe_mode_enabled with no callbacks!
+21:31:38.744: [Scripting] Total detached callbacks: 0
+21:31:38.744: Freeing OBS context data
+21:31:38.757: == Profiler Results =============================
+21:31:38.757: run_program_init: 2932.23 ms
+21:31:38.757:  ┣OBSApp::AppInit: 36.703 ms
+21:31:38.757:  ┃ ┗OBSApp::InitLocale: 4.978 ms
+21:31:38.758:  ┗OBSApp::OBSInit: 2584.41 ms
+21:31:38.758:    ┣obs_startup: 2.254 ms
+21:31:38.758:    ┗OBSBasic::OBSInit: 2488.77 ms
+21:31:38.758:      ┣OBSBasic::InitBasicConfig: 2.461 ms
+21:31:38.758:      ┣OBSBasic::ResetAudio: 0.406 ms
+21:31:38.758:      ┣OBSBasic::ResetVideo: 461.926 ms
+21:31:38.758:      ┃ ┗obs_init_graphics: 447.511 ms
+21:31:38.758:      ┃   ┗shader compilation: 65.302 ms
+21:31:38.758:      ┣OBSBasic::InitOBSCallbacks: 0.004 ms
+21:31:38.758:      ┣OBSBasic::InitHotkeys: 0.026 ms
+21:31:38.758:      ┣obs_init_module(aja.so): 0.337 ms
+21:31:38.758:      ┣obs_init_module(aja-output-ui.so): 0.511 ms
+21:31:38.758:      ┣obs_init_module(frontend-tools.so): 183.14 ms
+21:31:38.758:      ┣obs_init_module(image-source.so): 0.005 ms
+21:31:38.758:      ┣obs_init_module(linux-capture.so): 0 ms
+21:31:38.758:      ┣obs_init_module(linux-jack.so): 0.001 ms
+21:31:38.758:      ┣obs_init_module(linux-pipewire.so): 17.299 ms
+21:31:38.758:      ┣obs_init_module(linux-pulseaudio.so): 0.002 ms
+21:31:38.758:      ┣obs_init_module(linux-v4l2.so): 0.243 ms
+21:31:38.758:      ┣obs_init_module(obs-browser.so): 0.245 ms
+21:31:38.758:      ┣obs_init_module(obs-ffmpeg.so): 172.452 ms
+21:31:38.758:      ┣obs_init_module(obs-filters.so): 0.031 ms
+21:31:38.758:      ┣obs_init_module(obs-libfdk.so): 0.002 ms
+21:31:38.758:      ┣obs_init_module(obs-nvenc.so): 337.362 ms
+21:31:38.758:      ┃ ┗nvenc_check: 337.356 ms
+21:31:38.758:      ┣obs_init_module(obs-outputs.so): 0.005 ms
+21:31:38.758:      ┣obs_init_module(obs-qsv11.so): 178.851 ms
+21:31:38.758:      ┣obs_init_module(obs-transitions.so): 0.007 ms
+21:31:38.758:      ┣obs_init_module(obs-vst.so): 0.002 ms
+21:31:38.758:      ┣obs_init_module(obs-webrtc.so): 0.009 ms
+21:31:38.758:      ┣obs_init_module(obs-websocket.so): 5.41 ms
+21:31:38.758:      ┣obs_init_module(obs-x264.so): 0.002 ms
+21:31:38.758:      ┣obs_init_module(rtmp-services.so): 3.992 ms
+21:31:38.758:      ┣obs_init_module(text-freetype2.so): 0.02 ms
+21:31:38.758:      ┣OBSBasic::InitService: 3.667 ms
+21:31:38.758:      ┣OBSBasic::ResetOutputs: 3.077 ms
+21:31:38.758:      ┣OBSBasic::CreateHotkeys: 0.093 ms
+21:31:38.758:      ┣OBSBasic::InitPrimitives: 0.122 ms
+21:31:38.758:      ┗OBSBasic::Load: 107.427 ms
+21:31:38.758: obs_hotkey_thread(25 ms): min=0 ms, median=0.001 ms, max=0.567 ms, 99th percentile=0.002 ms, 100% below 25 ms
+21:31:38.758: audio_thread(Audio): min=0.007 ms, median=0.248 ms, max=34.757 ms, 99th percentile=1.864 ms
+21:31:38.758:  ┗receive_audio: min=0.001 ms, median=0.074 ms, max=14.4 ms, 99th percentile=0.621 ms, 2.99895 calls per parent call
+21:31:38.758:    ┣buffer_audio: min=0 ms, median=0.001 ms, max=0.911 ms, 99th percentile=0.005 ms
+21:31:38.758:    ┗do_encode: min=0.007 ms, median=0.072 ms, max=14.397 ms, 99th percentile=0.617 ms
+21:31:38.758:      ┣encode(Track1): min=0.02 ms, median=0.078 ms, max=11.902 ms, 99th percentile=0.635 ms, 0.333333 calls per parent call
+21:31:38.758:      ┣send_packet: min=0 ms, median=0.001 ms, max=1.053 ms, 99th percentile=0.006 ms
+21:31:38.758:      ┣encode(Track2): min=0.006 ms, median=0.06 ms, max=14.39 ms, 99th percentile=0.604 ms, 0.333333 calls per parent call
+21:31:38.758:      ┗encode(Track3): min=0.005 ms, median=0.059 ms, max=10.159 ms, 99th percentile=0.597 ms, 0.333333 calls per parent call
+21:31:38.758: obs_graphics_thread(33.3333 ms): min=0.069 ms, median=0.322 ms, max=161.285 ms, 99th percentile=0.539 ms, 99.9996% below 33.333 ms
+21:31:38.758:  ┣tick_sources: min=0 ms, median=0.007 ms, max=29.412 ms, 99th percentile=0.017 ms
+21:31:38.758:  ┣output_frame: min=0.05 ms, median=0.286 ms, max=32.27 ms, 99th percentile=0.468 ms
+21:31:38.758:  ┃ ┗gs_context(video->graphics): min=0.05 ms, median=0.286 ms, max=32.115 ms, 99th percentile=0.467 ms
+21:31:38.758:  ┃   ┣render_video: min=0.005 ms, median=0.242 ms, max=31.653 ms, 99th percentile=0.389 ms
+21:31:38.758:  ┃   ┃ ┣render_main_texture: min=0.004 ms, median=0.209 ms, max=3.113 ms, 99th percentile=0.336 ms
+21:31:38.758:  ┃   ┃ ┣render_convert_texture: min=0.022 ms, median=0.026 ms, max=31.613 ms, 99th percentile=0.052 ms
+21:31:38.758:  ┃   ┃ ┗output_gpu_encoders: min=0 ms, median=0.004 ms, max=2.969 ms, 99th percentile=0.007 ms
+21:31:38.758:  ┃   ┗gs_flush: min=0.027 ms, median=0.036 ms, max=5.316 ms, 99th percentile=0.089 ms
+21:31:38.758:  ┗render_displays: min=0.003 ms, median=0.004 ms, max=3.001 ms, 99th percentile=0.131 ms
+21:31:38.758: obs_gpu_encode_thread(33.3333 ms): min=0.363 ms, median=0.447 ms, max=56.603 ms, 99th percentile=1.673 ms, 99.9996% below 33.333 ms
+21:31:38.758:  ┣gpu_encode_frame: min=0.36 ms, median=0.442 ms, max=56.594 ms, 99th percentile=1.639 ms
+21:31:38.758:  ┗send_packet: min=0.001 ms, median=0.002 ms, max=2.71 ms, 99th percentile=0.006 ms
+21:31:38.758: =================================================
+21:31:38.758: == Profiler Time Between Calls ==================
+21:31:38.758: obs_hotkey_thread(25 ms): min=25.011 ms, median=25.116 ms, max=3712.09 ms, 99.9169% within ±2% of 25 ms (0% lower, 0.083133% higher)
+21:31:38.758: obs_graphics_thread(33.3333 ms): min=1.202 ms, median=33.333 ms, max=3695.83 ms, 99.9038% within ±2% of 33.333 ms (0.0485478% lower, 0.0476651% higher)
+21:31:38.758: obs_gpu_encode_thread(33.3333 ms): min=1.075 ms, median=33.338 ms, max=3698.81 ms, 99.6335% within ±2% of 33.333 ms (0.240832% lower, 0.125709% higher)
+21:31:38.758: =================================================
+21:31:38.785: Number of memory leaks: 0
