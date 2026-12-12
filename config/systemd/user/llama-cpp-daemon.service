@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/llama-cpp-daemon.py daemon
+ExecStart=%h/dotfiles/scripts/bin/llama-cpp-daemon.py daemon
 Restart=always
 RestartSec=5
 StandardOutput=journal

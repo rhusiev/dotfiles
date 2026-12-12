@@ -9,7 +9,7 @@ path+=~/.local/share/venvs/rgrader_venv/bin
 path+=~/.local/share/venvs/jupyter_venv/bin
 
 # scripts
-path+=~/dotfiles/scripts/
+path+=~/dotfiles/scripts/bin/
 
 # Bun
 # export BUN_INSTALL="$HOME/.local/share/bun" 

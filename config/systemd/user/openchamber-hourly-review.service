@@ -3,5 +3,5 @@ Description=Send the Grass Maps hourly review when the orchestrator session is i
 
 [Service]
 Type=oneshot
-ExecStart=/home/rad1an/.local/bin/openchamber-hourly-review
+ExecStart=/home/rad1an/dotfiles/scripts/bin/openchamber-hourly-review
 Nice=5

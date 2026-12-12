@@ -1,0 +1,3 @@
+#!/bin/sh
+# CFR Java decompiler 0.152 (org.benf:cfr, Maven Central)
+exec "$HOME/dotfiles/local/share/jdk/bin/java" -jar "$HOME/.local/share/cfr/cfr-0.152.jar" "$@"

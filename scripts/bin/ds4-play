@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Relax Bluetooth security only while playing with the DS4 copy.
+# Play mode: ClassicBondedOnly=false (bind-mounted over input.conf, so a reboot
+# always restores the real file) and Secure Simple Pairing off.
+# Ctrl+C restores both: unmount, then restart bluetoothd, which turns SSP on.
+set -eu
+
+CONF=/etc/bluetooth/input.conf
+PLAY_CONF=/etc/bluetooth/input.conf.ds4-play
+POWER_WAIT_TRIES=30
+
+[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+
+wait_powered() {
+    for _ in $(seq "$POWER_WAIT_TRIES"); do
+        btmgmt info 2>/dev/null | grep -q "current settings:.*powered" && return 0
+        sleep 1
+    done
+    echo "!!! Adapter did not power on" >&2
+    return 1
+}
+
+show_settings() {
+    btmgmt info | grep "current settings"
+}
+
+unmount_play_conf() {
+    if mountpoint -q "$CONF"; then
+        umount "$CONF"
+    fi
+}
+
+restore() {
+    trap - EXIT INT TERM
+    if [[ -n "${SLEEP_PID:-}" ]]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+    echo ">>> Restoring normal Bluetooth security..."
+    unmount_play_conf
+    rm -f "$PLAY_CONF"
+    systemctl restart bluetooth
+    wait_powered
+    show_settings
+    if ! show_settings | grep -qw ssp; then
+        echo "!!! SSP is still off - run: sudo btmgmt power off; sudo btmgmt ssp on; sudo btmgmt power on" >&2
+    fi
+    exit 0
+}
+
+unmount_play_conf
+if grep -q "^ClassicBondedOnly=false" "$CONF"; then
+    echo "!!! $CONF itself has ClassicBondedOnly=false - restore the default first" >&2
+    exit 1
+fi
+
+sed -E 's/^#?ClassicBondedOnly=.*/ClassicBondedOnly=false/' "$CONF" > "$PLAY_CONF"
+if ! grep -q "^ClassicBondedOnly=false" "$PLAY_CONF"; then
+    echo "!!! Could not find the ClassicBondedOnly line in $CONF" >&2
+    rm -f "$PLAY_CONF"
+    exit 1
+fi
+
+trap restore EXIT INT TERM
+mount --bind "$PLAY_CONF" "$CONF"
+systemctl restart bluetooth
+wait_powered
+btmgmt power off
+btmgmt ssp off
+btmgmt power on
+wait_powered
+show_settings
+
+echo
+echo ">>> Play mode is on. Press PS on the controller."
+echo ">>> Press Ctrl+C here to restore normal security."
+sleep infinity &
+SLEEP_PID=$!
+wait "$SLEEP_PID"

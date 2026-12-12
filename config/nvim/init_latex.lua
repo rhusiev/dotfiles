@@ -44,7 +44,7 @@ vim.cmd("autocmd Filetype pandoc set spell spelllang=")
 vim.g.table_mode_corner = "|"
 
 -- Latex preview
-local sioyek_location = os.getenv("HOME") .. "/dotfiles/scripts/sioyek.AppImage"
+local sioyek_location = os.getenv("HOME") .. "/dotfiles/scripts/bin/sioyek.AppImage"
 local gknapsettings = {
 	-- textopdf = 'podman run -i --rm -v .:/app tex pdflatex -jobname "$(basename -s .pdf %outputfile%)" -halt-on-error',
 	-- textopdf = "pdflatex -synctex=1 -halt-on-error -interaction=batchmode %docroot%",
