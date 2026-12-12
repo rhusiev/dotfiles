@@ -1,27 +1,102 @@
 #!/usr/bin/env bash
-# Relax Bluetooth security only while playing with the DS4 copy.
-# Play mode: ClassicBondedOnly=false (bind-mounted over input.conf, so a reboot
-# always restores the real file) and Secure Simple Pairing off.
-# Ctrl+C restores both: unmount, then restart bluetoothd, which turns SSP on.
+# Play mode for the DS4 copy, with the headphone-blocking adapter fault worked around.
+#
+# Why the relay exists: in 7.3.7+ the kernel holds incoming L2CAP data on a
+# BR/EDR link until its Read Encryption Key Size reply is handled. The
+# RTL8822BE firmware answers that command with handle 1 even when the command
+# addressed handle 2, so the second link stalls forever after encryption.
+# The relay (hci-keysize-proxy.py) presents hci0 as a virtual adapter and
+# rewrites only that reply handle. See the ds4-bluetooth guide for evidence.
+#
+# Play state: ClassicBondedOnly=false bind-mounted over input.conf (HID only),
+# SSP off on the virtual adapter, relay forwarding to the real adapter.
+# Exit (Ctrl+C, error, or relay death) restores safe mode in this order:
+# relay stopped and virtual adapter gone, bind mount removed, bluetooth
+# restarted on the real adapter, SSP and Secure Connections verified on.
+# Kill -9 of this script: the relay dies with its parent (pdeathsig) and
+# hci0 keeps SSP on, but the bind mount stays until the next run removes it.
 set -eu
 
 CONF=/etc/bluetooth/input.conf
 PLAY_CONF=/etc/bluetooth/input.conf.ds4-play
-POWER_WAIT_TRIES=30
+REAL_INDEX=0
+LOCK_FILE=/run/ds4-play.lock
+RELAY_LOG=/run/ds4-play-relay.log
+SCRIPT_PATH="$(realpath "$0")"
+RELAY_SCRIPT="$(dirname "$SCRIPT_PATH")/hci-keysize-proxy.py"
 
-[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+RELAY_PID=""
+VIRTUAL_INDEX=""
+RESTORING=0
+RESTORE_RC=0
+
+[[ $EUID -eq 0 ]] || exec sudo "$SCRIPT_PATH" "$@"
+
+exec 9>"$LOCK_FILE"
+flock -n 9 || { echo "!!! ds4-play is already running" >&2; exit 1; }
+
+settings_line() {
+    btmgmt --index "$1" info 2>/dev/null | grep 'current settings' || true
+}
+
+is_powered() {
+    settings_line "$1" | grep -qw powered
+}
 
 wait_powered() {
-    for _ in $(seq "$POWER_WAIT_TRIES"); do
-        btmgmt info 2>/dev/null | grep -q "current settings:.*powered" && return 0
+    local idx="$1" tries="${2:-30}" i
+    for i in $(seq "$tries"); do
+        is_powered "$idx" && return 0
         sleep 1
     done
-    echo "!!! Adapter did not power on" >&2
     return 1
 }
 
-show_settings() {
-    btmgmt info | grep "current settings"
+# Poll until every given token is present in the current settings.
+wait_settings() {
+    local idx="$1" line token i
+    shift
+    for i in $(seq 30); do
+        line="$(settings_line "$idx")"
+        for token in "$@"; do
+            grep -qw -- "$token" <<<"$line" || { line=""; break; }
+        done
+        [[ -n "$line" ]] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+adapter_addr() {
+    btmgmt --index "$1" info 2>/dev/null | awk '/addr /{print $2; exit}'
+}
+
+wait_virtual_gone() {
+    local idx="$1" i out
+    [[ -n "$idx" ]] || return 0
+    for i in $(seq 50); do
+        out="$(btmgmt --index "$idx" info 2>&1)"
+        [[ "$out" == *"Invalid Index"* ]] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+stop_relay() {
+    local pid="${RELAY_PID:-}" i
+    [[ -n "$pid" ]] || return 0
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 50); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    for i in $(seq 50); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -0 "$pid" 2>/dev/null && return 1
+    return 0
 }
 
 unmount_play_conf() {
@@ -30,49 +105,166 @@ unmount_play_conf() {
     fi
 }
 
-restore() {
-    trap - EXIT INT TERM
-    if [[ -n "${SLEEP_PID:-}" ]]; then
-        kill "$SLEEP_PID" 2>/dev/null || true
-    fi
-    echo ">>> Restoring normal Bluetooth security..."
-    unmount_play_conf
-    rm -f "$PLAY_CONF"
+restart_bluetooth() {
+    # Repeated quick runs can hit systemd's start-rate limit for bluetooth.
+    systemctl reset-failed bluetooth >/dev/null 2>&1 || true
     systemctl restart bluetooth
-    wait_powered
-    show_settings
-    if ! show_settings | grep -qw ssp; then
-        echo "!!! SSP is still off - run: sudo btmgmt power off; sudo btmgmt ssp on; sudo btmgmt power on" >&2
-    fi
-    exit 0
 }
 
-unmount_play_conf
-if grep -q "^ClassicBondedOnly=false" "$CONF"; then
-    echo "!!! $CONF itself has ClassicBondedOnly=false - restore the default first" >&2
-    exit 1
-fi
+# Restore safe mode. Idempotent and safe to call from any start stage.
+# Returns non-zero if any safety verification fails.
+restore() {
+    local rc=0
+    [[ $RESTORING -eq 1 ]] && return "$RESTORE_RC"
+    RESTORING=1
+    set +e
+    echo ">>> Restoring normal Bluetooth security..."
 
-sed -E 's/^#?ClassicBondedOnly=.*/ClassicBondedOnly=false/' "$CONF" > "$PLAY_CONF"
-if ! grep -q "^ClassicBondedOnly=false" "$PLAY_CONF"; then
-    echo "!!! Could not find the ClassicBondedOnly line in $CONF" >&2
+    stop_relay || rc=1
+    if [[ -n "$VIRTUAL_INDEX" ]]; then
+        wait_virtual_gone "$VIRTUAL_INDEX" || rc=1
+    fi
+
+    btmgmt --index "$REAL_INDEX" power on >/dev/null 2>&1 || true
+    unmount_play_conf || rc=1
     rm -f "$PLAY_CONF"
+    mountpoint -q "$CONF" && rc=1
+
+    restart_bluetooth || rc=1
+    if ! wait_powered "$REAL_INDEX"; then
+        echo "!!! Adapter did not power on after restore" >&2
+        rc=1
+    fi
+
+    # bluetoothd normally re-enables both at startup. Enforce explicitly if
+    # either token is missing, then verify instead of trusting the attempt.
+    local line
+    line="$(settings_line "$REAL_INDEX")"
+    if ! echo "$line" | grep -qw ssp || ! echo "$line" | grep -q 'secure-conn'; then
+        btmgmt --index "$REAL_INDEX" power off >/dev/null 2>&1
+        echo "$line" | grep -qw ssp || btmgmt --index "$REAL_INDEX" ssp on >/dev/null 2>&1
+        echo "$line" | grep -q 'secure-conn' || btmgmt --index "$REAL_INDEX" sc on >/dev/null 2>&1
+        btmgmt --index "$REAL_INDEX" power on >/dev/null 2>&1
+        wait_powered "$REAL_INDEX" || rc=1
+        line="$(settings_line "$REAL_INDEX")"
+    fi
+    echo "$line"
+    if ! echo "$line" | grep -qw powered || ! echo "$line" | grep -qw ssp || ! echo "$line" | grep -q 'secure-conn'; then
+        echo "!!! Safe mode NOT verified. Manual recovery:" >&2
+        echo "    sudo btmgmt --index $REAL_INDEX power off; sudo btmgmt --index $REAL_INDEX ssp on; sudo btmgmt --index $REAL_INDEX sc on; sudo btmgmt --index $REAL_INDEX power on" >&2
+        rc=1
+    fi
+    if mountpoint -q "$CONF"; then
+        echo "!!! $CONF is still a bind mount after restore" >&2
+        rc=1
+    fi
+
+    RESTORE_RC="$rc"
+    set -e
+    return "$rc"
+}
+
+handle_exit() {
+    local rc=$?
+    trap - EXIT; trap '' INT TERM HUP
+    if [[ $RESTORING -eq 0 ]]; then
+        restore || rc=$?
+    elif [[ $RESTORE_RC -ne 0 ]]; then
+        rc="$RESTORE_RC"
+    fi
+    exit "$rc"
+}
+
+die() {
+    echo "!!! $1" >&2
+    trap - EXIT; trap '' INT TERM HUP
+    restore || true
     exit 1
+}
+
+trap handle_exit EXIT INT TERM HUP
+
+# Clean up after a kill -9 before this run acquired anything. The relay
+# cannot outlive its parent (pdeathsig), so only the mount can be stale.
+clean_stale_mount() {
+    if mountpoint -q "$CONF"; then
+        unmount_play_conf || die "could not unmount stale $CONF"
+        rm -f "$PLAY_CONF"
+        echo ">>> Cleaned up stale bind mount from an interrupted run"
+        restart_bluetooth || die "bluetooth restart failed during stale cleanup"
+        wait_powered "$REAL_INDEX" || die "adapter did not power on during stale cleanup"
+    fi
+}
+
+clean_stale_mount
+
+[[ -f "$RELAY_SCRIPT" ]] || die "relay script not found: $RELAY_SCRIPT"
+REAL_ADDR="$(adapter_addr "$REAL_INDEX")"
+[[ -n "$REAL_ADDR" ]] || die "adapter hci$REAL_INDEX not found"
+
+if grep -q "^ClassicBondedOnly=false" "$CONF"; then
+    die "$CONF itself has ClassicBondedOnly=false - restore the default first"
+fi
+sed -E 's/^#?ClassicBondedOnly=.*/ClassicBondedOnly=false/' "$CONF" >"$PLAY_CONF"
+if ! grep -q "^ClassicBondedOnly=false" "$PLAY_CONF"; then
+    rm -f "$PLAY_CONF"
+    die "could not find the ClassicBondedOnly line in $CONF"
 fi
 
-trap restore EXIT INT TERM
-mount --bind "$PLAY_CONF" "$CONF"
-systemctl restart bluetooth
-wait_powered
-btmgmt power off
-btmgmt ssp off
-btmgmt power on
-wait_powered
-show_settings
+mount --bind "$PLAY_CONF" "$CONF" || die "bind mount of $PLAY_CONF failed"
+restart_bluetooth || die "bluetooth restart failed"
+wait_powered "$REAL_INDEX" || die "adapter hci$REAL_INDEX did not power on"
+
+# bluetoothd can answer Busy right after a restart; retry until it takes.
+for _ in $(seq 30); do
+    btmgmt --index "$REAL_INDEX" power off >/dev/null 2>&1 || true
+    is_powered "$REAL_INDEX" || break
+    sleep 1
+done
+if is_powered "$REAL_INDEX"; then
+    die "hci$REAL_INDEX still powered; relay needs it off"
+fi
+
+: >"$RELAY_LOG"
+setpriv --pdeathsig TERM python3 -I "$RELAY_SCRIPT" >"$RELAY_LOG" 2>&1 9>&- &
+RELAY_PID=$!
+
+for _ in $(seq 100); do
+    grep -q 'virtual adapter: index' "$RELAY_LOG" 2>/dev/null && break
+    kill -0 "$RELAY_PID" 2>/dev/null || die "relay exited during startup; see $RELAY_LOG"
+    sleep 0.1
+done
+VIRTUAL_INDEX="$(awk '/virtual adapter: index/{print $NF; exit}' "$RELAY_LOG")"
+[[ -n "$VIRTUAL_INDEX" ]] || die "relay did not report a virtual adapter index; see $RELAY_LOG"
+wait_settings "$VIRTUAL_INDEX" powered ssp || die "bluetoothd did not bring up hci$VIRTUAL_INDEX"
+[[ "$(adapter_addr "$VIRTUAL_INDEX")" == "$REAL_ADDR" ]] || \
+    die "virtual adapter address does not match hci$REAL_INDEX ($REAL_ADDR); bonds would not carry over"
+
+# bluetoothd auto-enables the new adapter with SSP on. Turn it off with the
+# adapter powered down, then verify the token is really absent before play.
+set_virtual_ssp_off() {
+    btmgmt --index "$VIRTUAL_INDEX" power off >/dev/null 2>&1 || true
+    btmgmt --index "$VIRTUAL_INDEX" ssp off >/dev/null 2>&1 || return 1
+    btmgmt --index "$VIRTUAL_INDEX" power on >/dev/null 2>&1 || return 1
+    wait_powered "$VIRTUAL_INDEX" || return 1
+    sleep 2
+    local line
+    line="$(settings_line "$VIRTUAL_INDEX")"
+    grep -qw powered <<<"$line" && ! grep -qw ssp <<<"$line"
+}
+set_virtual_ssp_off || set_virtual_ssp_off || \
+    die "could not verify SSP off on virtual adapter hci$VIRTUAL_INDEX"
 
 echo
-echo ">>> Play mode is on. Press PS on the controller."
+echo ">>> Play mode is on (virtual adapter: hci$VIRTUAL_INDEX, relay pid $RELAY_PID)."
+echo ">>> Press PS on the controller, connect the headphones. Order does not matter."
+echo ">>> Relay log: $RELAY_LOG (a 'fixed handle' line per corrected second link)."
 echo ">>> Press Ctrl+C here to restore normal security."
-sleep infinity &
-SLEEP_PID=$!
-wait "$SLEEP_PID"
+
+while kill -0 "$RELAY_PID" 2>/dev/null; do
+    sleep 1
+done
+echo "!!! Relay stopped unexpectedly; restoring safe mode" >&2
+trap - EXIT; trap '' INT TERM HUP
+restore || true
+exit 1
