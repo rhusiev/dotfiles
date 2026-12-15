@@ -1,7 +1,7 @@
 ---
 description: Full-strength reader for large reads where every line needs judgment but the conclusion is small - reviewing a subtle module, tracing a concurrency or ordering bug, checking a security-relevant path, or ranges another reader escalated. Costs as much per token as the main agent, but keeps the files out of the main context for the rest of the session. Not for decisions, edits or anything outward-facing.
 mode: subagent
-model: opencode-go/muse-spark-1.3-contributor#max
+model: opencode-go/muse-ember-1.1-free#max
 permissions:
   - action: edit
     resource: "*"
