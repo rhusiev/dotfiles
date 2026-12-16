@@ -57,6 +57,62 @@ class InstructionStateTest(unittest.TestCase):
             state.before_tool(read, runtime)
             state.after_tool(read, runtime)
 
+    def opencode_read(self, path: Path, body: str, span: str, **extra: object) -> None:
+        """Run one paired OpenCode read with its numbered framing."""
+        read = self.read(
+            path, f"Read file {path}, lines {span}\n{body}",
+            **{"tool_input": {"file_path": str(path)}, **extra},
+        )
+        state.before_tool(read, "opencode")
+        state.after_tool(read, "opencode")
+
+    def test_opencode_numbered_read_is_credited(self) -> None:
+        state.startup_status({**self.event, "source": "compact"}, "opencode")
+        for path in self.files:
+            self.opencode_read(path, "1: first line\n2: second line", "1-2")
+        self.assertIsNone(state.before_tool(self.event, "opencode"))
+
+    def test_opencode_partial_reads_add_up(self) -> None:
+        state.startup_status({**self.event, "source": "compact"}, "opencode")
+        footer = "\n[Output truncated. Continue reading with offset: 2]"
+        for path in self.files:
+            self.opencode_read(path, "1: first line" + footer, "1-1", truncated=True)
+        self.assertIsNotNone(state.before_tool(self.event, "opencode"))
+        for path in self.files:
+            self.opencode_read(
+                path, "2: second line", "2-2",
+                tool_input={"file_path": str(path), "offset": 2},
+            )
+        self.assertIsNone(state.before_tool(self.event, "opencode"))
+
+    def test_opencode_read_with_wrong_text_is_not_credited(self) -> None:
+        state.startup_status({**self.event, "source": "compact"}, "opencode")
+        for body, span in (
+            ("1: first line\n2: second", "1-2"),
+            ("1: first line", "1-2"),
+            ("1: first line\n2: second line\n3: ", "1-3"),
+            ("2: second line", "2-2"),
+        ):
+            for path in self.files:
+                self.opencode_read(path, body, span)
+        self.assertIsNotNone(state.before_tool(self.event, "opencode"))
+
+    def test_opencode_blank_lines_keep_their_number(self) -> None:
+        for path in self.files:
+            path.write_text("first line\n\nthird line\n")
+        state.startup_status({**self.event, "source": "compact"}, "opencode")
+        for path in self.files:
+            self.opencode_read(path, "1: first line\n2: \n3: third line", "1-3")
+        self.assertIsNone(state.before_tool(self.event, "opencode"))
+
+    def test_opencode_unframed_truncated_read_is_not_credited(self) -> None:
+        state.startup_status({**self.event, "source": "compact"}, "opencode")
+        for path in self.files:
+            read = self.read(path, truncated=True)
+            state.before_tool(read, "opencode")
+            state.after_tool(read, "opencode")
+        self.assertIsNotNone(state.before_tool(self.event, "opencode"))
+
     def test_startup_injection_does_not_prove_delivery(self) -> None:
         for runtime in state.RUNTIMES:
             with self.subTest(runtime=runtime):

@@ -29,6 +29,11 @@ from plan_state import (
 READ_ONLY_TOOLS = frozenset({"Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch"})
 RUNTIMES = frozenset({"claude", "codex", "copilot", "opencode"})
 ReturnT = TypeVar("ReturnT")
+OPENCODE_READ = re.compile(
+    r"Read file [^\n]+, lines (?P<first>\d+)-(?P<last>\d+)\n(?P<body>.*?)"
+    r"(?:\n\[Output truncated\. Continue reading with offset: \d+\])?",
+    re.DOTALL,
+)
 COPILOT_SHELL_FOOTER = re.compile(
     r"<shellId: [0-9]+ completed with exit code (-?[0-9]+)>\Z",
 )
@@ -296,7 +301,13 @@ def read_key(event: dict) -> str:
 def response_text(event: dict, runtime: str) -> str | None:
     """Recognize supported result shapes before exact content verification."""
     response = event.get("tool_response")
-    if event.get("is_error") or event.get("truncated") or event.get("success") is False:
+    if event.get("is_error") or event.get("success") is False:
+        return None
+    if runtime == "opencode" and event.get("tool_name") == "Read":
+        # OpenCode marks every read that leaves lines unread as truncated. The
+        # returned lines are checked one by one in `covered_end`.
+        return response if isinstance(response, str) else None
+    if event.get("truncated"):
         return None
     if runtime == "copilot":
         if not isinstance(response, dict) or response.get("resultType") != "success":
@@ -400,6 +411,48 @@ def returned_range_matches(
     if claude_shell_result(event, runtime):
         return matching_text(text, expected.rstrip(b"\n"), first)
     return False
+
+
+def opencode_read_end(text: str, pending: dict, data: bytes) -> int | None:
+    """Return the byte offset that a framed OpenCode read covers, or None.
+
+    OpenCode names the returned range in a header, numbers each line as `N: `
+    and adds a footer when lines remain. It can stop before the requested end,
+    so the covered end comes from the returned lines.
+    """
+    frame = OPENCODE_READ.fullmatch(text)
+    if frame is None:
+        return None
+    first, last = int(frame["first"]), int(frame["last"])
+    lines = data.split(b"\n")
+    if data.endswith(b"\n"):
+        lines.pop()
+    if first != pending["first"] or not first <= last <= len(lines):
+        return None
+    end = min(len(data), sum(len(line) + 1 for line in lines[:last]))
+    numbered = b"\n".join(
+        b"%d: %s" % (number, line)
+        for number, line in enumerate(lines[first - 1:last], first)
+    )
+    if end > pending["end"] or frame["body"].encode() != numbered:
+        return None
+    return end
+
+
+def covered_end(
+    event: dict, runtime: str, pending: dict, text: str, data: bytes,
+) -> int | None:
+    """Return where the verified part of a requested range ends, or None."""
+    if runtime == "opencode" and event.get("tool_name") == "Read":
+        if OPENCODE_READ.fullmatch(text):
+            return opencode_read_end(text, pending, data)
+        if event.get("truncated"):
+            return None
+    if metadata_matches(event, text, data, pending["first"]) and returned_range_matches(
+        event, runtime, pending, text, data,
+    ):
+        return pending["end"]
+    return None
 
 
 def native_view_request(event: dict) -> bool:
@@ -524,18 +577,16 @@ def after_tool(event: dict, runtime: str) -> None:
         path = Path(pending["path"])
         data = path.read_bytes()
         current = hashlib.sha256(data).hexdigest()
-        if (
-            current == pending["digest"]
-            and (
-                "snapshot_path" not in pending
-                or fingerprint(Path(pending["snapshot_path"])) == pending["snapshot_digest"]
-            )
-            and metadata_matches(event, text, data, pending["first"])
-            and returned_range_matches(event, runtime, pending, text, data)
-            and add_coverage(state, pending, len(data))
+        if current == pending["digest"] and (
+            "snapshot_path" not in pending
+            or fingerprint(Path(pending["snapshot_path"])) == pending["snapshot_digest"]
         ):
-            state["loaded"][str(path)] = current
-            state["coverage"].pop(str(path), None)
+            end = covered_end(event, runtime, pending, text, data)
+            if end is not None and add_coverage(
+                state, {**pending, "end": end}, len(data),
+            ):
+                state["loaded"][str(path)] = current
+                state["coverage"].pop(str(path), None)
     save(event, runtime, state)
 
 

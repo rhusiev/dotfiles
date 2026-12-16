@@ -424,11 +424,11 @@ function releaseNativeSubagent(sessionID: string, call?: string): void {
   } catch {}
 }
 
-async function largeReadGate(event: any, input: any): Promise<void> {
+async function largeReadGate(event: any, input: any, cwd: string): Promise<void> {
   if (input?.offset !== undefined || input?.limit !== undefined) return
-  const raw = input?.filePath ?? input?.file_path
+  const raw = inputPath(input)
   if (!raw) return
-  const file = resolveSafe(String(raw), process.cwd())
+  const file = resolveSafe(String(raw), cwd)
   if (!fileExists(file) || isExemptFile(file)) return
   const lines = countTextLines(file)
   const threshold = minLines()
@@ -611,8 +611,8 @@ async function onToolAfter(ctx: any, event: any): Promise<void> {
   if (!sessionID || isAux(event?.agent)) return
   const input = event?.input ?? {}
 
-  if (event.tool === "read" && input?.filePath) {
-    const target = resolveSafe(String(input.filePath), process.cwd())
+  if (event.tool === "read" && inputPath(input)) {
+    const target = resolveSafe(String(inputPath(input)), ctx.location.directory)
     const entries = await loadEscalations(sessionID)
     const offset = toInt(input.offset)
     const limit = toInt(input.limit)
@@ -662,16 +662,28 @@ function instructionHook(phase: "start" | "pre" | "post", payload: object): {
   }
 }
 
+/** OpenCode 2 names the file `path`. Older tools used the other two keys. */
+function inputPath(input: any): string | undefined {
+  return input?.path ?? input?.filePath ?? input?.file_path
+}
+
 function instructionEvent(event: any, cwd: string) {
   const names: Record<string, string> = {
-    bash: "Bash", read: "Read", edit: "Edit", write: "Write", multiedit: "MultiEdit",
-    patch: "apply_patch", notebookedit: "NotebookEdit", glob: "Glob", grep: "Grep",
+    bash: "Bash", shell: "Bash", read: "Read", edit: "Edit", write: "Write",
+    multiedit: "MultiEdit", patch: "apply_patch", notebookedit: "NotebookEdit",
+    glob: "Glob", grep: "Grep", webfetch: "WebFetch", websearch: "WebSearch",
+    subagent: "Task",
   }
   const input = event.input ?? {}
   return {
     session_id: event.sessionID, tool_use_id: event.id, cwd,
     tool_name: names[event.tool] ?? event.tool,
-    tool_input: { ...input, file_path: input.filePath ?? input.file_path, patch: input.patchText ?? input.patch },
+    tool_input: {
+      ...input,
+      file_path: inputPath(input),
+      patch: input.patchText ?? input.patch,
+      subagent_type: input.subagent_type ?? input.agent,
+    },
   }
 }
 
@@ -728,9 +740,9 @@ export default Plugin.define({
         }
 
         if (isAux(event?.agent)) return
-        if (event.tool === "read") await largeReadGate(event, input)
+        if (event.tool === "read") await largeReadGate(event, input, ctx.location.directory)
         if (isEditTool(event.tool)) {
-          const raw = input?.filePath ?? input?.file_path ?? input?.notebook_path
+          const raw = inputPath(input) ?? input?.notebook_path
           if (raw) await escalationEditGate(sessionID, resolveSafe(String(raw), ctx.location.directory))
         }
 
@@ -744,7 +756,7 @@ export default Plugin.define({
     })
 
     await ctx.tool.hook("execute.after", async (event: any) => {
-      if (!isAux(event.agent) && (event.tool === "bash" || event.tool === "read")) {
+      if (!isAux(event.agent) && ["bash", "shell", "read"].includes(event.tool)) {
         const cwd = contextState.get(event.sessionID)?.cwd ?? ctx.location.directory
         const result = event.result
         const text = resultText(result)

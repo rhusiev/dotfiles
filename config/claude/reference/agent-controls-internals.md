@@ -35,7 +35,7 @@ Observed sources:
 - Claude: `~/.config/claude/CLAUDE.md`, `work.md`, `ste.md`
 - Codex: its active `AGENTS.md` plus the two shared modules. Codex does not import modules, so its first supported startup needs explicit reads of `work.md` and `ste.md`. `CODEX_HOME` is honored; fallback order: `CODEX_HOME`, an existing `~/.codex`, `~/.config/codex`
 - Copilot: also `~/.copilot/copilot-instructions.md`
-- OpenCode: `~/.config/opencode/AGENTS.md` and the two configured modules. Use exact `cat` with completed status, exit zero and full text, or exact read results. Decorated or clipped previews cannot establish coverage
+- OpenCode: `~/.config/opencode/AGENTS.md` and the two configured modules. Use exact `cat` with completed status, exit zero and full text, or `read`. A `read` result must have the `Read file <path>, lines A-B` header and every `N: ` line exact. A partial read covers only the lines it returned. Clipped lines cannot establish coverage. The plugin maps the tool names `shell`, `read`, `subagent`, `webfetch` and `websearch` and the input key `path`. The two web tools count as read-only, as on Claude
 - Every runtime: `~/.config/claude/conventions.md` when the working directory is outside a Git repository, or in one whose top level tracks neither `AGENTS.md` nor `CLAUDE.md`. A Git failure counts as no team file. No runtime imports it, so it always needs an explicit complete read. Elsewhere it is not observed and the session-start header says it is skipped
 
 Optional modules may be absent initially. Removing a loaded module or required entry point blocks mutations. All present sources need reads. The checker cannot see which bytes the host injected
