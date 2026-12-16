@@ -10,6 +10,8 @@
  * -  PreToolUse     tool "execute.before": the plan read gate for every call,
  *                   the large-file read gate for `read`, and the escalation
  *                   edit gate for edit/write.
+ * -  UI detector    tool "execute.after": appends `ui_detect.py` findings to the
+ *                   result of an edit of a UI file.
  * -  PostToolUse    tool "execute.after": clears escalations the main agent
  *                   has now read for itself, and enforces the reader ESCALATE
  *                   block on finished subagent calls.
@@ -21,7 +23,7 @@
  */
 
 import { Plugin } from "@opencode/plugin"
-import { execFileSync } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
 import fs from "node:fs"
 import fsp from "node:fs/promises"
 import os from "node:os"
@@ -644,6 +646,64 @@ function overlapsEntry(entry: { start: number; end: number }, offset?: number, l
   return first <= entry.end && entry.start < first + limit
 }
 
+/* ---------- UI detector ---------- */
+
+const UI_DETECT_TIMEOUT_MS = 30000
+
+/** Files an edit tool changed. `patch` names them only in its result. */
+function editedFiles(event: any): string[] {
+  if (event.tool === "edit" || event.tool === "write") {
+    const single = inputPath(event.input)
+    return single ? [single] : []
+  }
+  if (event.tool !== "patch") return []
+  const files = event.result?.metadata?.files
+  return Array.isArray(files) ? files.map((entry: any) => entry?.file).filter(Boolean) : []
+}
+
+/** Run the shared detector. Asynchronous, so a page render does not stall other sessions. */
+function uiReport(sessionID: string, cwd: string, file: string): Promise<string> {
+  const hook = path.join(os.homedir(), ".config", "claude", "hooks", "ui_detect.py")
+  const payload = { session_id: sessionID, cwd, tool_input: { file_path: file } }
+  return new Promise((resolve) => {
+    const failed = (error: unknown) => resolve(`UI DETECT failed, ${file} was not checked: ${String(error)}`)
+    const child = execFile(
+      "python3",
+      [hook, "--hook"],
+      { encoding: "utf8", timeout: UI_DETECT_TIMEOUT_MS },
+      (error, stdout) => {
+        if (error) return failed(error)
+        if (!stdout) return resolve("")
+        try {
+          resolve(JSON.parse(stdout).hookSpecificOutput.additionalContext)
+        } catch (parseError) {
+          failed(parseError)
+        }
+      },
+    )
+    child.stdin?.on("error", failed)
+    child.stdin?.end(JSON.stringify(payload))
+  })
+}
+
+async function appendUiReports(ctx: any, event: any): Promise<void> {
+  if (event.status !== "completed") return
+  const files = editedFiles(event)
+  if (!files.length) return
+  // Edit paths can be relative, and a subagent has no entry in `contextState`
+  const cwd =
+    contextState.get(event.sessionID)?.cwd ??
+    (await getSessionInfo(ctx, event.sessionID))?.location?.directory ??
+    ctx.location.directory
+  for (const file of files) {
+    const report = await uiReport(event.sessionID, cwd, file)
+    if (!report) continue
+    const content = event.result?.content
+    if (Array.isArray(content)) content.push({ type: "text", text: report })
+    else setResultText(event.result, `${content ?? ""}\n\n${report}`)
+  }
+}
+
 /* ---------- plugin ---------- */
 
 function instructionHook(phase: "start" | "pre" | "post", payload: object): {
@@ -771,6 +831,12 @@ export default Plugin.define({
       try {
         await onToolAfter(ctx, event)
       } catch {}
+      // A detector never fails the edit it looks at
+      try {
+        await appendUiReports(ctx, event)
+      } catch (error) {
+        console.error(`ui detector: ${String(error)}`)
+      }
     })
 
     return () => {
