@@ -8,11 +8,14 @@ import shlex
 
 from guide_state import GUIDES_ROOT
 
-REFERENCE = Path.home() / ".config" / "claude" / "reference"
+SKILLS = Path.home() / ".config" / "claude" / "skills"
 TOPICS = frozenset({
-    "code-style.md", "design.md", "git.md", "guides.md", "locks.md",
-    "orchestration.md", "reviews.md",
+    "agent-controls", "agent-evidence", "code-style", "delegation", "design",
+    "git", "guides", "locks", "orchestration", "reviews", "rust", "session",
+    "verification",
 })
+CODE = {"code-style", "verification"}
+COORDINATION = {"delegation", "orchestration"}
 UI_SUFFIXES = {".css", ".scss", ".html", ".jsx", ".tsx", ".vue", ".svelte"}
 CODE_SUFFIXES = UI_SUFFIXES | set(
     ".py .rs .c .cc .cpp .h .hpp .go .java .kt .swift .js .mjs .ts .rb "
@@ -29,6 +32,11 @@ REVIEW_TOOLS = {
 }
 
 
+def skill_path(name: str) -> Path:
+    """Use the same installed path for receipts, refusals and context resets."""
+    return SKILLS / name / "SKILL.md"
+
+
 def edit_paths(args: dict, cwd: str) -> set[Path]:
     """Include both names of a patch move and every file of a multi-file edit."""
     names = [args.get(key) for key in ("file_path", "notebook_path", "path")]
@@ -40,9 +48,36 @@ def edit_paths(args: dict, cwd: str) -> set[Path]:
 
 def command_topics(words: list[str]) -> set[str]:
     """Recognize literal command invocations without expanding or executing them."""
+    while words and re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+        words = words[1:]
     if not words:
         return set()
     command, args = Path(words[0]).name, words[1:]
+    if command in {"env", "command"}:
+        return command_topics(args)
+    if command.startswith("python") and args and Path(args[0]).name in {
+        "plan_gate.py", "plan_decisions.py",
+    }:
+        return {"session"}
+    if command == "agent-lock" and args:
+        topics = {"locks"} if args[0] in {"acquire", "run", "break", "extend", "alarm"} else set()
+        if args[0] == "run" and "--" in args:
+            topics.update(command_topics(args[args.index("--") + 1:]))
+        return topics
+    if command in {"agent-worker", "agent-slots"}:
+        return COORDINATION
+    if command in {"agent_check.py", "agent-check"} or (
+        command.startswith("python") and args and Path(args[0]).name == "agent_check.py"
+    ):
+        return {"agent-evidence", "verification"}
+    if command == "cargo" and set(args) & {"test", "nextest", "check", "clippy"}:
+        return {"verification", "rust"}
+    if command.startswith("python") and args[:2] in (["-m", "unittest"], ["-m", "pytest"]):
+        return {"verification"}
+    if command in {"pytest", "jest", "vitest"} or (
+        command in {"go", "npm", "pnpm", "yarn", "make"} and args[:1] == ["test"]
+    ):
+        return {"verification"}
     if command == "git":
         while args and args[0].startswith("-"):
             args = args[2:] if args[0] in {"-C", "-c", "--git-dir", "--work-tree"} else args[1:]
@@ -51,14 +86,12 @@ def command_topics(words: list[str]) -> set[str]:
                 or args[:2] in (["config", "--get"], ["config", "--get-all"])):
             return set()
         if args and args[0] in GIT_ACTIONS:
-            return {"git.md", "reviews.md"} if args[0] == "commit" else {"git.md"}
-    if command == "agent-lock" and args and args[0] in {"acquire", "run", "break"}:
-        return {"locks.md"}
-    if command in {"gh", "glab"} and len(args) >= 2 and args[0] in {"mr", "pr", "issue"}:
+            return {"git", "reviews"} if args[0] == "commit" else {"git"}
+    if command in {"gh", "glab"} and len(args) >= 2 and args[0] in {"mr", "pr", "issue", "release"}:
         if args[1] in {"create", "merge"}:
-            return {"git.md", "reviews.md"}
+            return {"git", "reviews"}
         if args[1] in {"comment", "note", "review", "edit", "update", "approve"}:
-            return {"reviews.md"}
+            return {"reviews", "git"} if args[0] == "release" else {"reviews"}
     return set()
 
 
@@ -89,24 +122,47 @@ def required_topics(event: dict) -> set[str]:
     args = event.get("tool_input") or {}
     if isinstance(args, str) and name == "apply_patch":
         args = {"input": args}
-    if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"}:
+    if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "edit", "create"}:
         paths = edit_paths(args, event.get("cwd") or ".")
         topics = set()
-        if any(path.suffix.lower() in CODE_SUFFIXES for path in paths):
-            topics.add("code-style.md")
-        if any(path.suffix.lower() in UI_SUFFIXES for path in paths):
-            topics.add("design.md")
-        if any(path.resolve().is_relative_to(GUIDES_ROOT.resolve()) for path in paths):
-            topics.add("guides.md")
+        for path in paths:
+            suffix = path.suffix.lower()
+            if suffix in CODE_SUFFIXES:
+                topics.update(CODE)
+            if path.parent.name == "bin" and path.name in {"agent-worker", "agent_worker_test.py"}:
+                topics.update(CODE | {"agent-controls"})
+            if suffix == ".rs" or path.name == "Cargo.toml":
+                topics.update(CODE | {"rust"})
+            if suffix in UI_SUFFIXES:
+                topics.add("design")
+            if path.resolve().is_relative_to(GUIDES_ROOT.resolve()):
+                topics.add("guides")
+            if path.name == "plan.md" or ".by-session" in path.parts:
+                topics.add("session")
+            if path.name in {"CLAUDE.md", "AGENTS.md", "copilot-instructions.md", "SKILL.md"} or (
+                {"claude", "copilot", "codex", ".claude", ".copilot", ".codex"} & set(path.parts)
+                and ("hooks" in path.parts or path.name in {
+                    "work.md", "ste.md", "conventions.md", "hooks.json", "settings.json",
+                })
+            ):
+                topics.add("agent-controls")
         return topics
-    if name in {"Bash", "exec_command"}:
+    if name in {"Bash", "bash", "exec_command"}:
         return shell_topics(args.get("command", args.get("cmd", "")))
     if name in REVIEW_TOOLS:
-        return {"reviews.md", "git.md"} if name == "create_pull_request" else {"reviews.md"}
+        return {"reviews", "git"} if name == "create_pull_request" else {"reviews"}
     if name == "rename_branch":
-        return {"git.md"}
-    if name in {"create_session", "run_dynamic_workflow", "respond_to_session_plan_v2"}:
-        return {"orchestration.md"}
-    if name in {"Agent", "Task", "task"} and args.get("agent_type", args.get("subagent_type")) == "code-review":
-        return {"reviews.md", "code-style.md"}
+        return {"git"}
+    if name in {"create_session", "run_dynamic_workflow", "respond_to_session_plan_v2",
+                "send_session_message", "write_agent", "stop_agent"}:
+        return COORDINATION
+    if name in {"Agent", "Task", "task", "spawn_agent"}:
+        role = args.get("agent_type", args.get("subagent_type", ""))
+        if role in {"code-review", "standard-code-reviewer", "complex-code-reviewer"}:
+            return CODE | {"delegation", "reviews"}
+        if role == "design-specialist":
+            return {"delegation", "design"}
+        if role == "implementer":
+            return CODE | {"delegation"}
+        return {"delegation"}
     return set()

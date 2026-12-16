@@ -52,8 +52,10 @@ class ClaudeParityTest(unittest.TestCase):
         (config / "hooks").symlink_to(SHARED_HOOKS, target_is_directory=True)
         for filename in ("CLAUDE.md", "work.md", "ste.md"):
             (config / filename).write_text(f"Fixture {filename}\n")
-        (config / "reference").mkdir()
-        (config / "reference" / "code-style.md").write_text("Fixture code style\n")
+        for name in ("code-style", "verification", "agent-controls", "orchestration", "delegation", "session"):
+            path = config / "skills" / name / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(f"Fixture {name}\n")
         copilot = self.home / ".copilot"
         copilot.mkdir()
         (copilot / "copilot-instructions.md").write_text("Fixture Copilot instructions\n")
@@ -63,6 +65,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.ledger.write_text("{}")
         self.ledger.with_suffix(".bootstrapped").touch()
         self.hook("sessionStart", source="startup")
+        self.read_globals()
 
     def hook(self, action: str, **fields: object) -> dict:
         """Invoke one hook and reject unexpected diagnostics."""
@@ -137,6 +140,19 @@ class ClaudeParityTest(unittest.TestCase):
             "copilot": cap, **settings,
         }))
 
+    def test_copilot_native_slot_counts_headless_worker(self) -> None:
+        self.set_cap(1)
+        worker = self.root / ".workers" / "qwen4"
+        worker.mkdir(parents=True)
+        (worker / "config.json").write_text(json.dumps({"backend": "copilot"}))
+        pid = worker / "turn.pid"
+        pid.write_text(str(os.getpid()))
+        denied = self.pre_work("task", "busy")
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn("copilot 1/1 busy", denied["permissionDecisionReason"])
+        pid.unlink()
+        self.assertEqual(self.pre_work("task", "after-worker"), {})
+
     def test_main_agent_may_edit_installed_hooks_after_code_style_read(self) -> None:
         target = self.home / ".copilot/hooks/agent_admission.py"
         target.parent.mkdir()
@@ -150,7 +166,12 @@ class ClaudeParityTest(unittest.TestCase):
             )
 
         self.assertIn("TASK INSTRUCTIONS UNREAD", patch_result(update)["permissionDecisionReason"])
-        self.read_code_style()
+        worker = self.home / ".config/claude/bin/agent-worker"
+        edit = {"toolName": "edit", "toolArgs": {"path": str(worker)}}
+        reason = self.hook("preToolUse", **edit)["permissionDecisionReason"]
+        for skill in ("code-style", "verification", "agent-controls"):
+            self.assertIn(f"/{skill}/SKILL.md", reason)
+        self.read_skills("code-style", "verification", "agent-controls")
         self.assertEqual(patch_result(update), {})
         self.assertEqual(target.read_text(), "before\n")
         for path in (
@@ -167,9 +188,11 @@ class ClaudeParityTest(unittest.TestCase):
             "deny",
         )
         self.assertEqual(patch_result(update, agentId="child"), {})
+        self.assertEqual(self.hook("preToolUse", **edit), {})
+        self.assertEqual(self.hook("preToolUse", agentId="child", **edit)["permissionDecision"], "deny")
         self.assertEqual(self.hook(
             "preToolUse", toolName="edit",
-            toolArgs={"path": str(self.home / ".config/claude/bin/agent-worker")},
+            toolArgs={"path": str(worker.with_name("agent-slots"))},
         )["permissionDecision"], "deny")
         self.assertEqual(self.hook(
             "preToolUse", toolName="bash",
@@ -214,7 +237,7 @@ class ClaudeParityTest(unittest.TestCase):
         return path
 
     def desktop_create(self, call: str) -> None:
-        args = {"kickoff": {"prompt": "Do the work"}}
+        args = {"kickoff": {"prompt": "Do the work"}, "notify_on_idle": "always"}
         self.transcript({"type": "tool.execution_start", "data": {
             "toolName": "create_session", "toolCallId": call, "arguments": args,
         }})
@@ -292,10 +315,12 @@ class ClaudeParityTest(unittest.TestCase):
         child = self.desktop_turn("original", completion=False)
         peer = "00000000-0000-4000-8000-000000000004"
         self.hook("sessionStart", source="startup", sessionId=peer)
+        self.read_globals(peer)
+        self.read_skills("delegation", session=peer)
 
         def attempt(call: str) -> dict:
-            return self.hook("preToolUse", sessionId=peer, toolName="functions.send_session_message",
-                             toolCallId=call, toolArgs=json.dumps({"session_id": CHILD, "message": "Next"}))
+            return self.hook("preToolUse", sessionId=peer, toolName="functions.task",
+                             toolCallId=call, toolArgs={})
 
         def status(call: str, stamp: str = "2026-12-04T09:52:00.000Z", **kw) -> None:
             self.desktop_status(call, stamp, kw.pop("state", "idle"), reader=peer, **kw)
@@ -343,21 +368,51 @@ class ClaudeParityTest(unittest.TestCase):
         self.set_cap(2)
         self.desktop_create("kickoff")
         self.desktop_send("handoff")
-        self.assertEqual(self.pre_work("task", "queued")["permissionDecision"], "deny")
+        self.assertEqual(self.pre_work("task", "second-runtime"), {})
         delivery = self.desktop_turn("different", completion=False)
-        self.assertEqual(self.pre_work("task", "unmatched")["permissionDecision"], "deny")
+        self.assertIn("queued-turn reservation", str(self.pre_work(
+            "send_session_message", "unmatched", session_id=CHILD, message="Next",
+        )))
         delivery.unlink()
         delivery = self.desktop_turn("handoff", completion=False)
         header, _, tail = delivery.read_bytes().partition(b"\n")
         previous = json.dumps({"type": "fixture.output", "data": {"text": "x" * (8 * 1024 * 1024)}})
         delivery.write_bytes(header + b"\n" + previous.encode() + b"\n" + tail)
-        self.assertEqual(self.pre_work("task", "second-runtime"), {})
         self.assertEqual(self.pre_work("task", "third-runtime")["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {
             f"{KEY}:kickoff", f"{KEY}:handoff", f"{KEY}:second-runtime",
         })
 
-    def test_consumed_send_unblocks_queue_not_capacity(self) -> None:
+    def test_completed_dispatch_replaced_by_an_independent_interaction(self) -> None:
+        self.set_cap(1)
+        self.desktop_send("original")
+        self.desktop_turn("original", completion=False)
+
+        def append(kind: str, data: dict, **fields: str) -> None:
+            self.transcript({"type": kind, "timestamp": "2026-12-04T10:00:00.000Z",
+                             "data": data, **fields}, session=RUNTIME)
+
+        reply = {"originatingMessageId": "input", "interactionId": "interaction",
+                 "phase": "final_answer", "toolRequests": [], "turnId": "5"}
+        append("assistant.message", reply, id="final")
+        self.desktop_status("premature", "2026-12-04T10:01:00.000Z", "idle")
+        self.assertIn("1/1 busy", str(self.pre_work("task", "no-end")))
+        append("assistant.turn_end", {"turnId": "5"}, parentId="final")
+        append("user.message", {"messageId": "auto", "interactionId": "resume",
+                                "source": "autopilot"})
+        append("assistant.turn_start", {"interactionId": "resume"})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "still-resuming")))
+        append("assistant.message", {**reply, "interactionId": "resume"}, id="resumed-final")
+        append("assistant.turn_end", {"turnId": "5"}, parentId="resumed-final")
+        append("assistant.turn_start", {"interactionId": "notification-from-another-task"})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "notification-alone")))
+        append("user.message", {"messageId": "other", "interactionId": "new"})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "not-started")))
+        append("assistant.turn_start", {"interactionId": "new"})
+        self.assertEqual(self.pre_work("task", "admitted"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:admitted"})
+
+    def test_consumed_send_allows_one_followup_at_capacity(self) -> None:
         self.set_cap(2)
         self.desktop_send("original")
         args = {"session_id": CHILD, "message": "Follow-up"}
@@ -367,8 +422,7 @@ class ClaudeParityTest(unittest.TestCase):
         unrelated.unlink()
         self.desktop_turn("original", completion=False)
         self.set_cap(1)
-        self.assertIn("1/1 busy", str(self.pre_work("send_session_message", "full", **args)))
-        self.set_cap(2)
+        self.assertIn("1/1 busy", str(self.pre_work("task", "different-worker")))
 
         def send_from_peer(call: str) -> dict:
             return self.hook("preToolUse", sessionId="peer", toolName="functions.send_session_message",
@@ -385,7 +439,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.desktop_send("first")
         child = self.desktop_turn("first", completion=False)
         self.desktop_send("second")
-        self.assertIn("2/2 busy", str(self.pre_work("task", "second-pending")))
+        self.assertEqual(self.pre_work("task", "spare-slot"), {})
         original = next(json.loads(line) for line in child.read_text().splitlines()
                         if json.loads(line)["type"] == "user.message")
         data = original["data"]
@@ -394,8 +448,96 @@ class ClaudeParityTest(unittest.TestCase):
         )
         data.update(messageId="second-input", interactionId="second-interaction")
         self.transcript(original, session=RUNTIME)
-        self.assertEqual(self.pre_work("task", "spare-slot"), {})
         self.assertIn("2/2 busy", str(self.pre_work("task", "no-more")))
+
+    def test_child_report_costs_no_worker_but_keeps_delivery_guard(self) -> None:
+        self.set_cap(1)
+        self.desktop_create("kickoff")
+        args = {"session_id": SESSION, "message": "Diagnostic result"}
+        self.hook("sessionStart", source="startup", sessionId=RUNTIME)
+        self.read_globals(RUNTIME)
+        self.read_skills("delegation", "orchestration", session=RUNTIME)
+
+        def report(call: str) -> dict:
+            return self.hook("preToolUse", sessionId=RUNTIME,
+                             toolName="functions.send_session_message", toolCallId=call,
+                             toolArgs=json.dumps(args))
+
+        self.assertEqual(report("to-parent"), {})
+        self.assertIn("queued-turn reservation", str(report("duplicate-report")))
+        self.assertIn("1/1 busy", str(self.pre_work("task", "extra")))
+        self.set_cap(2)
+        self.assertEqual(self.pre_work("task", "second-worker"), {})
+        self.assertIn("2/2 busy", str(self.pre_work("task", "third")))
+        (self.home / ".copilot/hooks").symlink_to(ADAPTER.parent, target_is_directory=True)
+        result = subprocess.run(
+            [sys.executable, "-c", FIXTURE_RUNNER, str(Path(SHARED_HOOKS).parent / "bin/agent-slots"), "status"],
+            env=self.environment, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("copilot: 2/2 workers (3 dispatch records)", result.stdout)
+
+    def test_only_fresh_self_lookup_allows_an_owner_report_at_capacity(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "first"), {})
+        self.hook("sessionStart", source="startup", sessionId=RUNTIME)
+        self.read_globals(RUNTIME)
+        self.read_skills("delegation", "orchestration", session=RUNTIME)
+
+        def report(call: str, target: str = SESSION) -> dict:
+            return self.hook(
+                "preToolUse", sessionId=RUNTIME, toolName="functions.send_session_message",
+                toolCallId=call, toolArgs={"session_id": target, "message": "Report"},
+            )
+
+        def lookup(call: str, *, age: int = 0, request: str = RUNTIME,
+                   child: str = RUNTIME, owner: str | None = SESSION,
+                   success: bool = True, creator: str = SESSION) -> None:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
+            content = json.dumps({
+                "id": child, "creator_session_id": creator,
+                "coordinating_creator_session_id": owner,
+            })
+            self.transcript(
+                {"type": "tool.execution_start", "timestamp": stamp, "data": {
+                    "toolCallId": call, "toolName": "get_session",
+                    "arguments": {"project_session_id": request},
+                }},
+                {"type": "tool.execution_complete", "timestamp": stamp, "data": {
+                    "toolCallId": call, "success": success, "result": {"content": content},
+                }},
+                session=RUNTIME,
+            )
+
+        lookup("superseded")
+        for label, fields in (
+            ("stale", {"age": 120}), ("future", {"age": -120}),
+            ("wrong-request", {"request": CHILD}), ("wrong-child", {"child": CHILD}),
+            ("creator-only", {"owner": None}), ("different-owner", {"owner": CHILD}),
+            ("different-creator", {"creator": CHILD}), ("failure", {"success": False}),
+        ):
+            with self.subTest(label=label):
+                lookup(label, **fields)
+                self.assertIn("1/1 busy", str(report(f"deny-{label}")))
+        lookup("valid")
+        self.assertIn("1/1 busy", str(report("peer", CHILD)))
+        self.set_cap(0)
+        self.assertIn("zero cap", str(report("paused")))
+        self.set_cap(1)
+        self.assertEqual(report("owner"), {})
+        self.assertIn("queued-turn reservation", str(report("duplicate")))
+        self.assertIn("1/1 busy", str(self.pre_work("task", "extra")))
+
+    def test_report_from_existing_child_uses_host_relationship(self) -> None:
+        self.set_cap(1)
+        self.assertEqual(self.pre_work("task", "first"), {})
+        self.desktop_status("host", "2026-12-08T10:00:00.000Z", "busy")
+        self.hook("sessionStart", source="startup", sessionId=RUNTIME)
+        self.read_globals(RUNTIME)
+        self.read_skills("delegation", "orchestration", session=RUNTIME)
+        self.assertEqual(self.hook(
+            "preToolUse", sessionId=RUNTIME, toolName="functions.send_session_message",
+            toolCallId="to-parent", toolArgs={"session_id": SESSION, "message": "Report"},
+        ), {})
 
     def test_desktop_counts_a_handoff_once_after_the_runtime_transcript_grows(self) -> None:
         self.set_cap(2)
@@ -652,6 +794,24 @@ class ClaudeParityTest(unittest.TestCase):
                                  "deny")
                 self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:resume"})
 
+    def test_unphased_reply_requires_matching_turn_end_before_idle_notice(self) -> None:
+        self.set_cap(1)
+        args = {"agent_id": "worker", "message": "continue"}
+        request, accepted, consumed, final, idle = self.resumed_write_events(**args)
+        del final["data"]["phase"]
+        final.update(id="reply-record")
+        final["data"]["turnId"] = "6"
+        self.transcript(request)
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(accepted, consumed, final, idle)
+        self.assertIn("1/1 busy", str(self.pre_work("task", "early")))
+        end = {"type": "assistant.turn_end", "agentId": "worker",
+               "parentId": "other", "data": {"turnId": "6"}}
+        self.transcript(end, idle)
+        self.assertIn("1/1 busy", str(self.pre_work("task", "wrong-end")))
+        self.transcript({**end, "parentId": "reply-record"}, idle)
+        self.assertEqual(self.pre_work("task", "ready"), {})
+
     def test_admission_state_writes_are_denied(self) -> None:
         self.set_cap(1)
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -727,10 +887,8 @@ class ClaudeParityTest(unittest.TestCase):
                    "data": {"toolCallId": "launch"}}
         self.transcript(started)
         args = {"agent_id": "runtime-id", "message": "continue"}
-        self.assertEqual(self.pre_work("write_agent", "follow-up", **args)
-                         ["permissionDecision"], "deny")
-        self.transcript({**started, "type": "subagent.completed"})
         self.assertEqual(self.pre_work("write_agent", "follow-up", **args), {})
+        self.transcript({**started, "type": "subagent.completed"})
         self.assertEqual(self.pre_work("write_agent", "parallel", **args)
                          ["permissionDecision"], "deny")
         resumed = {**started, "data": {"toolCallId": "follow-up"}}
@@ -784,17 +942,27 @@ class ClaudeParityTest(unittest.TestCase):
 
     def test_child_kickoff_reserves_capacity_but_empty_creation_does_not(self) -> None:
         self.set_cap(1)
-        self.assertEqual(self.pre_work("create_session", "empty", name="empty"), {})
+        self.assertEqual(self.pre_work("create_session", "empty", notify_on_idle="always"), {})
         kickoff = {"prompt": "work"}
-        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff), {})
-        self.assertEqual(self.pre_work("create_session", "other", kickoff=kickoff)
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff, notify_on_idle="always"), {})
+        self.assertEqual(self.pre_work("create_session", "other", kickoff=kickoff, notify_on_idle="always")
                          ["permissionDecision"], "deny")
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:launch"})
+
+    def test_coordinated_sessions_need_recurring_idle_notifications(self) -> None:
+        for tool in ("create_session", "open_pr_session", "open_issue_session"):
+            for args in ({}, {"notify_on_idle": "once"}):
+                with self.subTest(tool=tool, args=args):
+                    denied = self.pre_work(tool, "no-future-wake", **args)
+                    self.assertIn('notify_on_idle="always"', denied["permissionDecisionReason"])
+            self.assertEqual(self.pre_work(tool, "independent", coordinate_with_creator=False), {})
+            self.assertEqual(self.pre_work(tool, "notified", notify_on_idle="always"), {})
+        self.assertEqual(json.loads(self.ledger.read_text()), {})
 
     def test_child_invalid_workspace_does_not_reserve_slot(self) -> None:
         self.set_cap(1)
         result = self.pre_work("create_session", "invalid", workspace_type="folder",
-                               kickoff={"prompt": "work"})
+                               kickoff={"prompt": "work"}, notify_on_idle="always")
         self.assertEqual(result["permissionDecision"], "deny")
         self.assertEqual(self.pre_work("task", "next"), {})
         self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:next"})
@@ -803,7 +971,7 @@ class ClaudeParityTest(unittest.TestCase):
         self.set_cap(2)
         self.desktop_send("other")
         kickoff = {"prompt": "work"}
-        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff), {})
+        self.assertEqual(self.pre_work("create_session", "launch", kickoff=kickoff, notify_on_idle="always"), {})
         error = {
             "code": "failure",
             "message": "create_session workspace_type must be 'worktree' or 'branch', got 'folder'",
@@ -847,10 +1015,10 @@ class ClaudeParityTest(unittest.TestCase):
                         {"coordinate_with_creator": False}, {"schedule": {"interval": "daily"}}):
             with self.subTest(options=options):
                 result = self.pre_work("create_session", "launch",
-                                       kickoff={"prompt": "work"}, **options)
+                                       kickoff={"prompt": "work"}, notify_on_idle="always", **options)
                 self.assertEqual(result["permissionDecision"], "deny")
         self.assertEqual(self.pre_work("create_session", "scheduled",
-                                      schedule={"interval": "daily"})
+                                      schedule={"interval": "daily"}, notify_on_idle="always")
                          ["permissionDecision"], "deny")
         self.assertEqual(json.loads(self.ledger.read_text()), {})
 
@@ -1032,14 +1200,22 @@ class ClaudeParityTest(unittest.TestCase):
                     hashlib.sha256(path.read_bytes()).hexdigest(),
                 )
 
-    def read_code_style(self) -> None:
-        """Acknowledge the topic that the task-read gate requires for source edits."""
-        arguments = {"path": str(self.home / ".config/claude/reference/code-style.md")}
-        self.hook("preToolUse", toolName="view", toolCallId="topic", toolArgs=arguments)
-        self.hook(
-            "postToolUse", toolName="view", toolCallId="topic", toolArgs=arguments,
-            toolResult={"resultType": "success", "textResultForLlm": "Fixture code style"},
-        )
+    def read_globals(self, session: str = SESSION) -> None:
+        self.view_file(self.home / ".copilot/copilot-instructions.md", session)
+        for name in ("CLAUDE.md", "work.md", "ste.md"):
+            self.view_file(self.home / ".config/claude" / name, session)
+
+    def view_file(self, path: Path, session: str) -> None:
+        args = {"sessionId": session, "toolName": "view", "toolCallId": str(path),
+                "toolArgs": {"path": str(path)}}
+        self.assertEqual(self.hook("preToolUse", **args), {})
+        self.hook("postToolUse", **args, toolResult={
+            "resultType": "success", "textResultForLlm": path.read_text().removesuffix("\n"),
+        })
+
+    def read_skills(self, *names: str, session: str = SESSION) -> None:
+        for name in names:
+            self.view_file(self.home / ".config/claude/skills" / name / "SKILL.md", session)
 
     def escalation(self, path: Path) -> None:
         """Store a reader escalation through the real stop hook."""
@@ -1080,35 +1256,94 @@ class ClaudeParityTest(unittest.TestCase):
             )
             if first == 1:
                 denied = self.hook(
-                    "preToolUse", toolName="bash", toolArgs={"command": "pwd"},
+                    "preToolUse", toolName="glob", toolArgs={"pattern": "*.md"},
                 )
                 self.assertIn("Unread lines: 2-2", denied["permissionDecisionReason"])
+        self.read_globals()
         self.assertEqual(
             self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"}), {},
         )
 
     def test_oversized_plan_startup_and_recovery_tools(self) -> None:
         plan = self.bind()
-        plan.write_text("x\n" * 30_000)
+        original = "x\n" * 30_000
+        plan.write_text(original)
         header = self.hook("sessionStart", source="startup")["additionalContext"]
         self.assertIn("60,000 bytes, over the 56,000-byte limit", header)
         self.assertNotIn(f"cat {plan}", header)
         full = self.hook("preToolUse", toolName="view", toolArgs={"path": str(plan)})
         self.assertIn(f"Compact {plan} first", full["permissionDecisionReason"])
+        self.read_globals()
         self.assertEqual(self.hook(
             "preToolUse", toolName="view",
             toolArgs={"path": str(plan), "view_range": [1, 1]},
         ), {})
         script = self.home / ".config" / "claude" / "hooks" / "plan_gate.py"
+        for tool, arguments in (
+            ("bash", {"command": f"git -C {plan.parent} status --short"}),
+            ("apply_patch", f"*** Begin Patch\n*** Delete File: {plan}\n*** End Patch\n"),
+            ("bash", {"command": f"python3 -c 'print(\"compact\")' | python3 {script} {KEY}"}),
+        ):
+            with self.subTest(blocked_tool=tool):
+                self.assertEqual(
+                    self.hook(
+                        "preToolUse", toolName=tool, toolArgs=arguments,
+                    )["permissionDecision"],
+                    "deny",
+                )
         text = "Keep the user's current decision and the literal $(pwd)\n"
         helper = shlex.join(["python3", str(script), KEY])
-        command = f"{helper} <<'END_COMPACTED_PLAN'\n{text}END_COMPACTED_PLAN"
+        command = f"{helper} <<'END_COMPACTED_PLAN'\n{text}END_COMPACTED_PLAN\n"
         self.assertIn(helper, header)
+        denied = self.hook("preToolUse", toolName="bash", toolArgs={"command": command})
+        self.assertIn("skills/session/SKILL.md", denied["permissionDecisionReason"])
+        self.read_skills("session")
         self.assertEqual(self.hook(
             "preToolUse", toolName="bash", toolArgs={"command": command},
         ), {})
         subprocess.run(["sh", "-c", command], env=self.environment, check=True)
         self.assertEqual(plan.read_text(), text)
+        self.assertEqual(
+            self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"})[
+                "permissionDecision"
+            ],
+            "deny",
+        )
+        read = {"path": str(plan)}
+        self.assertEqual(self.hook(
+            "preToolUse", toolName="view", toolArgs=read,
+        ), {})
+        self.hook(
+            "postToolUse", toolName="view", toolArgs=read,
+            toolResult={"resultType": "success", "textResultForLlm": text.rstrip("\n")},
+        )
+        self.assertEqual(
+            self.hook("preToolUse", toolName="bash", toolArgs={"command": "pwd"}), {},
+        )
+        self.assertNotEqual(plan.read_text(), original)
+
+    def test_plan_recovery_rejects_invalid_oversized_and_wrong_session_input(
+        self,
+    ) -> None:
+        plan = self.bind()
+        original = "x" * 69_609
+        plan.write_text(original)
+        self.hook("sessionStart", source="startup")
+        script = self.home / ".config" / "claude" / "hooks" / "plan_gate.py"
+
+        for name, key, text in (
+            ("empty", KEY, b""),
+            ("invalid", KEY, b"\xff"),
+            ("oversized", KEY, b"x" * 56_001),
+            ("wrong binding", "copilot-wrong-session", b"valid\n"),
+        ):
+            with self.subTest(name=name):
+                completed = subprocess.run(
+                    [sys.executable, str(script), key], input=text,
+                    capture_output=True, env=self.environment,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertEqual(plan.read_bytes(), original.encode())
 
     def test_gate_denial_limit_and_expiration(self) -> None:
         """Four refusals and the one-hour limit retain Claude's fail-open behavior."""
@@ -1119,12 +1354,12 @@ class ClaudeParityTest(unittest.TestCase):
             gate = json.loads(gate_path.read_text())
             gate["batch_started_at"] = 0
             gate_path.write_text(json.dumps(gate))
-            output = self.hook("preToolUse", toolName="bash")
+            output = self.hook("preToolUse", toolName="glob")
             self.assertEqual(output["permissionDecision"], "deny")
         gate = json.loads(gate_path.read_text())
         gate["batch_started_at"] = 0
         gate_path.write_text(json.dumps(gate))
-        event = {"sessionId": SESSION, "toolName": "bash"}
+        event = {"sessionId": SESSION, "toolName": "glob"}
         completed = subprocess.run(
             [sys.executable, str(ADAPTER), "preToolUse"],
             input=json.dumps(event), text=True, capture_output=True,
@@ -1137,10 +1372,10 @@ class ClaudeParityTest(unittest.TestCase):
         gate = json.loads(gate_path.read_text())
         gate["armed_at"] = 0
         gate_path.write_text(json.dumps(gate))
-        self.assertEqual(self.hook("preToolUse", toolName="bash"), {})
+        self.assertEqual(self.hook("preToolUse", toolName="glob"), {})
 
     def test_large_read_exact_threshold_and_exemptions(self) -> None:
-        """350 lines pass, 351 require a reader, targeted and child reads pass."""
+        """Above 350 lines, offer a targeted view without requiring delegation."""
         path = self.home / "large.py"
         path.write_text("line\n" * 350)
         self.assertEqual(
@@ -1150,6 +1385,7 @@ class ClaudeParityTest(unittest.TestCase):
         denied = self.hook("preToolUse", toolName="view", toolArgs={"path": str(path)})
         self.assertEqual(denied["permissionDecision"], "deny")
         self.assertIn("351-line", denied["permissionDecisionReason"])
+        self.assertIn("view_range", denied["permissionDecisionReason"])
         self.assertIn("custom-agent tool", denied["permissionDecisionReason"])
         self.assertEqual(self.hook(
             "preToolUse", toolName="view",
@@ -1176,10 +1412,11 @@ class ClaudeParityTest(unittest.TestCase):
     def test_compaction_tail_gate_and_header(self) -> None:
         """Compaction checkpoints bounded complete records and re-arms recovery."""
         plan = self.bind()
-        transcript = self.home / "events.jsonl"
+        transcript = self.transcript()
         transcript.write_text(
             '{"type":"user.message","data":{"content":"fixture"}}\n' * 2000,
         )
+        self.compaction_event("start", "current")
         self.hook("preCompact", transcriptPath=str(transcript), trigger="auto")
         checkpoint = plan.parent / "pre-compact-checkpoint.json"
         self.assertLessEqual(checkpoint.stat().st_size, 8 * 1024)
@@ -1188,6 +1425,13 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertTrue(document["entries"])
         for entry in document["entries"]:
             self.assertEqual(entry, {"role": "user", "text": "fixture"})
+        for action in ("preToolUse", "postToolUse", "agentStop"):
+            output = self.hook(action, toolName="view", toolArgs={"path": str(plan)})
+            self.assertNotIn("AFTER COMPACTION", json.dumps(output))
+        self.compaction_event("complete", "different", success=True)
+        self.assertEqual(self.hook("agentStop"), {})
+        self.assertTrue(checkpoint.is_file())
+        self.compaction_event("complete", "current", success=True)
         output = self.hook("preToolUse", toolName="bash")
         self.assertEqual(output["permissionDecision"], "deny")
         self.assertIn("AFTER COMPACTION", output["permissionDecisionReason"])
@@ -1199,16 +1443,105 @@ class ClaudeParityTest(unittest.TestCase):
     def test_compaction_recovery_without_tool_call(self) -> None:
         """Stop forces exactly one recovery turn if no tool ran."""
         self.bind()
-        self.hook("preCompact")
+        self.compaction_event("start", "old")
+        self.compaction_event("complete", "old", success=True)
+        self.hook("preCompact", transcriptPath=str(self.transcript()))
+        self.assertEqual(self.hook("agentStop"), {})
+        self.compaction_event("start", "current")
+        self.compaction_event("complete", "current", success=True)
         output = self.hook("agentStop")
         self.assertEqual(output["decision"], "block")
         self.assertIn("AFTER COMPACTION", output["reason"])
         self.assertEqual(self.hook("agentStop"), {})
 
+    def test_completed_compaction_invalidates_skills_before_the_next_edit(self) -> None:
+        def edit() -> dict:
+            return self.hook("preToolUse", toolName="edit", toolArgs={"path": "app.py"})
+
+        self.read_skills("code-style", "verification")
+        self.assertEqual(edit(), {})
+        self.compaction_event("start", "current")
+        self.hook("preCompact", transcriptPath=str(self.transcript()))
+        self.assertEqual(edit(), {})
+        self.compaction_event("complete", "current", success=True)
+        self.assertEqual(edit()["permissionDecision"], "deny")
+        reason = edit()["permissionDecisionReason"]
+        self.assertIn("skills/code-style/SKILL.md", reason)
+        self.assertIn("skills/verification/SKILL.md", reason)
+
+    def test_compaction_failure_preserves_the_checkpoint(self) -> None:
+        plan = self.bind()
+        self.compaction_event("start", "failed")
+        self.hook("preCompact", transcriptPath=str(self.transcript()))
+        checkpoint = plan.parent / "pre-compact-checkpoint.json"
+        initial = checkpoint.read_bytes()
+        self.transcript({"type": "user.message", "data": {"content": "during"}})
+        self.compaction_event("complete", "failed", success=False)
+        self.assertEqual(self.hook("agentStop"), {})
+        self.assertEqual(checkpoint.read_bytes(), initial)
+        self.assertTrue((self.root / ".copilot-recovery" / f"{KEY}.json").is_file())
+
+    def test_compaction_recovery_includes_only_conversation_through_completion(self) -> None:
+        plan = self.bind()
+        transcript = self.transcript({
+            "type": "user.message", "data": {"content": "before save"},
+        })
+        self.compaction_event("start", "current")
+        self.hook("preCompact", transcriptPath=str(transcript))
+        checkpoint = plan.parent / "pre-compact-checkpoint.json"
+        pending = self.root / ".copilot-recovery" / f"{KEY}.json"
+        initial_marker = pending.read_bytes()
+        self.transcript(
+            {"type": "user.message", "data": {"content": "during compaction"}},
+            {"type": "tool.execution_complete", "data": {"content": "x" * (600 * 1024)}},
+            {"type": "assistant.message", "data": {"content": "reply during compaction"}},
+        )
+        self.compaction_event("complete", "current", success=True)
+        self.transcript({"type": "user.message", "data": {"content": "after completion"}})
+        self.assertEqual(self.hook("agentStop")["decision"], "block")
+        final = checkpoint.read_bytes()
+        self.assertEqual(json.loads(final)["entries"], [
+            {"role": "user", "text": "before save"},
+            {"role": "user", "text": "during compaction"},
+            {"role": "assistant", "text": "reply during compaction"},
+        ])
+        self.assertLessEqual(len(final), 8 * 1024)
+        pending.write_bytes(initial_marker)
+        self.assertEqual(self.hook("agentStop")["decision"], "block")
+        self.assertEqual(checkpoint.read_bytes(), final)
+
+    def test_replaced_log_cannot_confirm_compaction(self) -> None:
+        self.bind()
+        self.compaction_event("start", "current")
+        transcript = self.transcript()
+        self.hook("preCompact", transcriptPath=str(transcript))
+        transcript.rename(transcript.with_suffix(".old"))
+        self.compaction_event("start", "current")
+        self.compaction_event("complete", "current", success=True)
+        self.assertEqual(self.hook("agentStop"), {})
+
+    def test_compaction_complete_during_tool_is_delivered_after_tool(self) -> None:
+        plan = self.bind()
+        self.compaction_event("start", "current")
+        self.hook("preCompact", transcriptPath=str(self.transcript()))
+        self.hook("preToolUse", toolName="view", toolArgs={"path": str(plan)})
+        self.compaction_event("complete", "current", success=True)
+        output = self.hook("postToolUse", toolName="view", toolArgs={"path": str(plan)})
+        self.assertIn("AFTER COMPACTION", output["additionalContext"])
+        self.assertEqual(self.hook("agentStop"), {})
+
+    def compaction_event(
+        self, phase: str, attempt: str, *, success: bool | None = None,
+    ) -> None:
+        self.transcript({
+            "type": f"session.compaction_{phase}",
+            "data": {"compactionAttemptId": attempt, "success": success},
+        })
+
     def test_escalation_announcement_and_range_coverage(self) -> None:
         """Only reads covering the entire escalated range release an edit."""
         path = self.home / "code.py"
-        self.read_code_style()
+        self.read_skills("code-style", "verification")
         self.escalation(path)
         output = self.hook("postToolUse", toolName="bash")
         self.assertIn("READER ESCALATIONS", output["additionalContext"])
@@ -1229,7 +1562,7 @@ class ClaudeParityTest(unittest.TestCase):
     def test_patch_targets_and_freeform_input(self) -> None:
         """A later patch target and a move destination cannot bypass the gate."""
         target = self.home / "target.py"
-        self.read_code_style()
+        self.read_skills("code-style", "verification")
         self.escalation(target)
         patch = (
             f"*** Begin Patch\n*** Update File: {self.home / 'other.py'}\n"
@@ -1267,7 +1600,7 @@ class ClaudeParityTest(unittest.TestCase):
         (self.home / ".config" / "claude" / "ste.md").write_text("Changed rules\n")
         header = self.hook("sessionStart", source="resume")["additionalContext"]
         self.assertIn("CHANGED - follow the separate freshness read requirements", header)
-        self.assertIn("read complete diff", header)
+        self.assertIn("ste.md: 1 lines, 14 bytes; unread lines: 1", header)
 
     def test_invalid_input_is_visible_and_does_not_deadlock(self) -> None:
         """An invalid pre-tool event returns a denial and a diagnostic."""

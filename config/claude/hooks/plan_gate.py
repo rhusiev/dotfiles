@@ -17,7 +17,6 @@ from pathlib import Path
 from instruction_state import (
     RUNTIMES,
     add_coverage,
-    artifact_path,
     metadata_matches,
     native_view_request,
     read_key,
@@ -29,6 +28,7 @@ from instruction_state import (
 )
 from plan_state import disarm_gate, gate_path, load_gate, plan_for, write_atomically
 from plan_decisions import compare as compare_decisions
+from task_topics import skill_path
 
 COPILOT_CHUNK_BYTES = 15_000
 PLAN_MAX_BYTES = 56_000
@@ -93,10 +93,25 @@ def is_instruction_read(event: dict, path: Path) -> bool:
     path = path.resolve()
     for runtime in RUNTIMES:
         for source in sources(runtime, event.get("cwd")):
-            diff = artifact_path(event, runtime, source, "diff").resolve()
-            if path in (source.resolve(), diff):
+            if path == source.resolve():
                 return True
-    return False
+    return path == skill_path("session").resolve()
+
+
+def is_bound_regular_plan(session_id: str, plan: Path) -> bool:
+    """Whether the gate and current session binding select this regular file."""
+    gate = load_gate(session_id)
+    try:
+        bound = plan_for(session_id)
+    except (OSError, ValueError):
+        return False
+    return (
+        gate is not None
+        and gate.get("plan") == str(plan)
+        and bound == plan
+        and not plan.is_symlink()
+        and plan.is_file()
+    )
 
 
 def allows_compaction_tool(event: dict, plan: Path) -> bool:
@@ -107,7 +122,12 @@ def allows_compaction_tool(event: dict, plan: Path) -> bool:
         return False
     if name == "Write":
         text = args.get("content")
-        if args.get("file_path") != str(plan) or not isinstance(text, str) or not valid_replacement(text):
+        if (
+            not is_bound_regular_plan(event["session_id"], plan)
+            or args.get("file_path") != str(plan)
+            or not isinstance(text, str)
+            or not valid_replacement(text)
+        ):
             return False
         try:
             compare_decisions(plan.read_text(), text)
@@ -116,17 +136,21 @@ def allows_compaction_tool(event: dict, plan: Path) -> bool:
         return True
     if name in {"Bash", "exec_command"}:
         command = args.get("command", args.get("cmd"))
-        if command == prefix_command(plan) or is_replacement_command(
-            command, event["session_id"],
-        ):
-            return True
+        if command == prefix_command(plan):
+            return is_bound_regular_plan(event["session_id"], plan)
+        if is_replacement_command(command, event["session_id"]):
+            return is_bound_regular_plan(event["session_id"], plan)
 
     path = read_path(event)
     if path is None:
         return False
     if path.resolve() != plan.resolve():
         return is_instruction_read(event, path)
-    if name != "Read" or args.get("limit") is None:
+    if (
+        not is_bound_regular_plan(event["session_id"], plan)
+        or name != "Read"
+        or args.get("limit") is None
+    ):
         return False
     try:
         start, end, _ = requested_span(event, plan.read_bytes())
@@ -217,18 +241,20 @@ def replace_plan(session_id: str, text: str) -> None:
     """Atomically replace only the bound, oversized plan with a smaller version."""
     if not re.fullmatch(r"[\w-]+", session_id):
         raise SystemExit("Invalid session ID")
-    plan = plan_for(session_id)
-    gate = load_gate(session_id)
+    try:
+        plan = plan_for(session_id)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
     if (
         plan is None
-        or gate is None
-        or gate.get("plan") != str(plan)
-        or plan.is_symlink()
+        or not is_bound_regular_plan(session_id, plan)
         or plan_size(plan) <= PLAN_MAX_BYTES
     ):
         raise SystemExit("No oversized regular plan is bound to this session")
     if not valid_replacement(text):
-        raise SystemExit(f"Replacement must be nonempty and at most {PLAN_MAX_BYTES} bytes")
+        raise SystemExit(
+            f"Replacement must be nonempty and at most {PLAN_MAX_BYTES:,} bytes",
+        )
     try:
         compare_decisions(plan.read_text(), text)
     except ValueError as error:
@@ -241,5 +267,9 @@ if __name__ == "__main__":
         raise SystemExit("Usage: plan_gate.py SESSION_ID < compacted-plan.md")
     data = sys.stdin.buffer.read(PLAN_MAX_BYTES + 1)
     if len(data) > PLAN_MAX_BYTES:
-        raise SystemExit(f"Replacement exceeds {PLAN_MAX_BYTES} bytes")
-    replace_plan(sys.argv[1], data.decode())
+        raise SystemExit(f"Replacement exceeds {PLAN_MAX_BYTES:,} bytes")
+    try:
+        text = data.decode()
+    except UnicodeDecodeError as error:
+        raise SystemExit("Replacement must be UTF-8 text") from error
+    replace_plan(sys.argv[1], text)

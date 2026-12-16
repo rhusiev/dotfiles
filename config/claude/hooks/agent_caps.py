@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import fcntl
 import json
 import os
@@ -21,8 +22,8 @@ CAPS = USER_HOME / ".config/agent-caps.json"
 SLOTS = USER_HOME / ".local/state/pt-agent-slots.json"
 BOOT = SLOTS.with_suffix(".bootstrapped")
 WORKERS = USER_HOME / ".local/share/ai-sessions/.workers"
-WORKER_BACKENDS = {"claude", "codex", "opencode"}
-BACKENDS = WORKER_BACKENDS | {"copilot"}
+WORKER_BACKENDS = {"claude", "codex", "opencode", "copilot"}
+BACKENDS = WORKER_BACKENDS
 LOCK_TIMEOUT_S = 5
 LOCK_POLL_S = 0.05
 PS_TIMEOUT_S = 1
@@ -115,13 +116,18 @@ def init_slots(caps: dict[str, int]) -> None:
         raise ValueError(f"{SLOTS}: an agent slot ledger already exists.")
 
 
+def unidentified_call(slot: dict) -> bool:
+    """A generated reservation key cannot identify a missing host call."""
+    return slot.get("kind") == "copilot" and "call" in slot and not slot["call"]
+
+
 def recover_slot(key: str, caps: dict[str, int]) -> None:
-    """Release one user-confirmed terminal reservation under the ledger lock."""
+    """Release one confirmed terminal reservation under the ledger lock."""
     slots = load_slots()
     if key not in slots:
         raise ValueError(f"No reservation with ID {key!r}.")
-    if caps.get(slots[key]["kind"]) != 0:
-        raise ValueError(f"Set the {slots[key]['kind']} cap to zero before recovery.")
+    if unidentified_call(slots[key]) and caps.get("copilot") != 0:
+        raise ValueError("Pause Copilot admission before recovering an unidentified call.")
     if key.startswith("worker:"):
         worker = key.removeprefix("worker:").rpartition(":")[0]
         if not worker or Path(worker).name != worker or worker in {".", ".."}:
@@ -180,7 +186,9 @@ def _pid_exists(pid: int) -> bool:
 def turn_pid(worker: Path) -> int | None:
     """Identify a live worker turn. An unreadable record refuses admission."""
     try:
-        pid = int((worker / "turn.pid").read_text())
+        with (worker / "turn.pid").open() as record:
+            pid = int(record.read())
+            registered = os.fstat(record.fileno()).st_ctime
     except (FileNotFoundError, NotADirectoryError):
         return None
     if pid <= 0:
@@ -189,12 +197,24 @@ def turn_pid(worker: Path) -> int | None:
         return None
     try:
         result = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
-            timeout=PS_TIMEOUT_S,
+            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=PS_TIMEOUT_S,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
         )
     except (OSError, subprocess.TimeoutExpired):
         return pid if _pid_exists(pid) else None
-    return None if result.stdout.strip().startswith("Z") or not _pid_exists(pid) else pid
+    fields = result.stdout.split(maxsplit=1)
+    if not _pid_exists(pid) or (fields and fields[0].startswith("Z")):
+        return None
+    if result.returncode == 0 and len(fields) == 2:
+        try:
+            started = calendar.timegm(time.strptime(fields[1].strip(), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            return pid
+        # The launcher registers the PID after spawn. Allow for ps rounding to seconds.
+        if started > int(registered) + 1:
+            return None
+    return pid
 
 
 def worker_count(root: Path, backend: str) -> int:
@@ -227,9 +247,18 @@ def slot_refusal(backend: str, caps: dict[str, int], slots: dict,
     busy = sum(slot["kind"] == backend for slot in slots.values())
     if workers is not None:
         busy += worker_count(workers, backend)
-    if busy >= cap:
-        return f"{backend} {busy}/{cap} busy; wait for a turn to finish"
-    return None
+    if busy < cap:
+        return None
+    count = f"{backend} {busy}/{cap} busy"
+    if cap == 0:
+        return f"{count}; admission paused by the configured zero cap"
+    return (
+        f"{count}; run agent-slots status and inspect the counted turns and pending launches. "
+        "If a finished turn is still counted, verify its exact completion and fix "
+        "reconciliation. Recover an exact proven-stopped reservation with "
+        "`agent-slots recover ID --confirm-stopped`. "
+        "Retry only when capacity is confirmed."
+    )
 
 
 def native_call_id(event: dict) -> str:
@@ -476,6 +505,16 @@ def expand_home(path: str) -> str:
     return re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", str(USER_HOME), path)
 
 
+def editable_control_path(path: str, cwd: Path) -> bool:
+    """Allow the reviewed worker launcher and its test, but no sibling tools."""
+    candidate = cwd / Path(expand_home(path)).expanduser()
+    if candidate.name not in {"agent-worker", "agent_worker_test.py"}:
+        return False
+    directory = USER_HOME / ".config/claude/bin"
+    return (candidate.parent.name == "bin" and candidate.parent.resolve() == directory.resolve()
+            and not candidate.is_symlink())
+
+
 def protected_path(path: str, cwd: Path) -> bool:
     """Recognize admission inputs, their ancestors and existing aliases."""
     candidate = cwd / Path(expand_home(path)).expanduser()
@@ -535,20 +574,47 @@ def tool_refusal(event: dict) -> str | None:
                     any(Path(word).name in CALLBACK_SCRIPTS for word in words[1:])
                 ):
                     return "Only the host may invoke agent admission hooks."
-                if runs_script and any(
-                    Path(word).name == "agent-slots" for word in words[1:]
-                ):
-                    return "Invoke agent-slots status directly. Only the user may change slots."
+                slot_index = next(
+                    (
+                        index
+                        for index, word in enumerate(words)
+                        if Path(word).name == "agent-slots"
+                    ),
+                    None,
+                )
+                slot_args = words[slot_index + 1:] if slot_index is not None else None
+                is_slot_command = command_name == "agent-slots" or (
+                    runs_script and slot_index is not None
+                )
+                allowed_slot = slot_args in ([], ["status"]) or (
+                    slot_args is not None
+                    and len(slot_args) == 3
+                    and slot_args[0] == "recover"
+                    and bool(slot_args[1])
+                    and slot_args[2] == "--confirm-stopped"
+                )
+                if is_slot_command and not allowed_slot:
+                    return (
+                        "Agent tools may inspect slots and recover only an exact "
+                        "proven-stopped reservation with "
+                        "`agent-slots recover ID --confirm-stopped`."
+                    )
+                if is_slot_command and slot_args and slot_args[0] == "recover":
+                    with slot_lock():
+                        if unidentified_call(load_slots().get(slot_args[1], {})):
+                            return "Only the user may recover an unidentified Copilot call."
                 targets = write_targets(command_name, words[1:], cwd)
                 if any(protected_path(path, cwd) for path in targets):
                     return "Only the user may edit protected agent control files."
-                if command_name == "agent-slots" and words[1:] not in ([], ["status"]):
-                    return "Agent tools may only read agent slot status."
             previous_separator = separator
     if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "functions.apply_patch"}:
         patch = args.get("input") or args.get("patch") or args.get("patch_text") or args.get("command") or ""
         paths = PATCH_TARGET.findall(patch)
         paths.extend(args[key] for key in ("file_path", "path", "notebook_path") if args.get(key))
-        if any(protected_path(path, cwd) for path in paths):
-            return "Only the user may edit protected agent control files."
+        # Only structured edits expose the launcher path to the skill gate.
+        for path in paths:
+            if not event.get("agent_id") and editable_control_path(path, cwd):
+                continue
+            if protected_path(path, cwd):
+                return "Only the user may edit protected agent control files."
     return None

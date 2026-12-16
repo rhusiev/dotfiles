@@ -25,6 +25,8 @@ Terse. Like this file. Applies to chat, plans, docs, guides and agent instructio
 - Show each connected piece of code before explaining it. Confirm behavior at the caller, not from a name
 - Separate what a component does not know from a missing step. Say what each timing or rate bounds
 - End with the mechanism that explains the result
+- Separate observations, inferences and guesses. Name the evidence for each inference. Use prior art when it changes the choice
+- Name the component, task or person that acts. Check who owns what and which way a request travels. If you cannot identify the actor, say what is unknown
 - Reread the draft for clarity and these rules before sending
 
 ## Rewriting

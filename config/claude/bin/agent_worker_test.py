@@ -13,6 +13,7 @@ import runpy
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import ModuleType
 import unittest
 from unittest import mock
@@ -45,6 +46,26 @@ else:
     reply = "READY" if "--session" not in args else "READY from " + session
     emit("text", part={"type": "text", "text": reply})
 emit("step_finish", part={"type": "step-finish", "cost": 0})
+'''
+
+FAKE_COPILOT = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+with open(os.environ["FAKE_OPENCODE_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+if prompt == "FAIL STARTUP":
+    print("fixture launcher failed", file=sys.stderr)
+    sys.exit(7)
+session = "af119ded-abed-4ecf-a772-1d44e1be6136"
+print(json.dumps({"type": "session.start", "data": {"sessionId": session}}), flush=True)
+print(json.dumps({"type": "assistant.message", "data": {"content": prompt.strip()}}), flush=True)
+code = 8 if prompt == "FAIL RESULT" else 0
+print(json.dumps({"type": "result", "exitCode": code, "sessionId": session}), flush=True)
+sys.exit(code)
 '''
 
 
@@ -154,20 +175,38 @@ class AgentWorkerTest(unittest.TestCase):
             self.assertEqual(code, 0, error)
         self.assertEqual(self.wait()[0], 0)
 
+    def test_later_process_does_not_hold_capacity_or_receive_stop(self) -> None:
+        import agent_caps
+
+        self.assertEqual(self.init()[0], 0)
+        worker = self.workers / "oc"
+        (worker / "turn.pid").write_text(str(os.getpid()))
+        later = time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(time.time() + 60))
+        newer = self.module.subprocess.CompletedProcess(
+            [], 0, stdout=f"Ss   {later}\n",
+        )
+        with (
+            mock.patch.object(self.module.subprocess, "run", return_value=newer),
+            mock.patch.object(os, "killpg") as signal_group,
+        ):
+            self.assertEqual(self.run_cli("stop", "oc")[0], 0)
+            signal_group.assert_not_called()
+            self.assertEqual(agent_caps.worker_count(self.workers, "opencode"), 0)
+
     def test_unreadable_pid_record_refuses_without_crashing(self) -> None:
         self.assertEqual(self.init()[0], 0)
         other = self.workers / "other"
         other.mkdir()
         (other / "config.json").write_text(json.dumps({"backend": "opencode"}))
         pid_file = other / "turn.pid"
-        read_text = Path.read_text
+        open_file = Path.open
 
-        def guarded_read(path: Path, *args, **kwargs) -> str:
+        def guarded_read(path: Path, *args, **kwargs):
             if path == pid_file:
                 raise PermissionError(f"unreadable PID record: {path}")
-            return read_text(path, *args, **kwargs)
+            return open_file(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "read_text", guarded_read):
+        with mock.patch.object(Path, "open", guarded_read):
             code, _, error = self.run_cli("send", "oc", "first")
         self.assertEqual(code, 1)
         self.assertIn("unreadable PID record", error)
@@ -251,6 +290,24 @@ class AgentWorkerTest(unittest.TestCase):
             self.assertIn("agents.enabled=false", self.module.turn_command(
                 config, directory, 2, "work",
             ))
+
+    def test_claude_dotted_model_id_is_normalized(self) -> None:
+        self.caps.write_text(json.dumps({"claude": 1}))
+        code, _, error = self.run_cli(
+            "init", "cl", "--backend", "claude", "--cwd", str(self.cwd),
+            "--model", "claude-opus-5.5", "--effort", "high",
+        )
+        self.assertEqual(code, 0, error)
+        config = json.loads((self.workers / "cl" / "config.json").read_text())
+        self.assertEqual(config["model"], "claude-opus-5-5")
+        with mock.patch.dict(os.environ, {"AGENT_WORKER_CLAUDE": "fixture-claude"}):
+            command = self.module.turn_command(config, self.workers / "cl", 1, "work")
+        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-5")
+
+    def test_edited_claude_config_is_normalized_before_launch(self) -> None:
+        config = {"backend": "claude", "model": "claude-sonnet-5.5", "effort": "high"}
+        self.module.check_model(config)
+        self.assertEqual(config["model"], "claude-sonnet-5-5")
 
     def test_empty_ledger_denies_admission(self) -> None:
         self.assertEqual(self.init()[0], 0)
@@ -341,6 +398,79 @@ class AgentWorkerTest(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertIn("opencode", text)
         self.assertIn("--allow-paid", text)
+
+    def init_copilot(self, *extra: str) -> tuple[int, str, str]:
+        fake = self.base / "copilot-qwen4"
+        fake.write_text(FAKE_COPILOT)
+        fake.chmod(0o755)
+        self.module.QWEN4_LAUNCHER = fake
+        self.module.COPILOT_HOOKS = Path(__file__).resolve().parents[2] / "copilot" / "hooks"
+        self.caps.write_text(json.dumps({"opencode": 1, "copilot": 1}))
+        return self.run_cli("init", "qw", "--backend", "copilot", "--cwd", str(self.cwd), *extra)
+
+    def test_copilot_worker_delivers_prompts_and_resumes(self) -> None:
+        self.assertEqual(self.init_copilot()[0], 0)
+        for text in ("First local turn", "Second local turn"):
+            code, out, err = self.run_cli("run", "qw", text, "--timeout", "10")
+            self.assertEqual(code, 0, err)
+            self.assertIn(text, out)
+            self.assertIn(text, self.run_cli("last", "qw")[1])
+        first, second = self.calls()
+        self.assertIn("--trust-folder", first)
+        self.assertNotIn("--trust-folder", second)
+        self.assertIn("--resume=af119ded-abed-4ecf-a772-1d44e1be6136", second)
+        self.assertNotIn("Second local turn", second)
+
+    def test_copilot_worker_respects_pending_copilot_reservation(self) -> None:
+        self.assertEqual(self.init_copilot()[0], 0)
+        slots = self.base / "slots.json"
+        slots.write_text(json.dumps({"worker:paused:fixture": {"kind": "copilot", "task": "pending"}}))
+        code, _, err = self.run_cli("send", "qw", "Must not launch")
+        self.assertEqual(code, 1)
+        self.assertIn("copilot 1/1 busy", err)
+        self.assertEqual(self.calls(), [])
+
+    def test_copilot_last_saves_session_after_late_start(self) -> None:
+        self.assertEqual(self.init_copilot()[0], 0)
+        worker = self.workers / "qw"
+        session = "af119ded-abed-4ecf-a772-1d44e1be6136"
+        (worker / "out-1.jsonl").write_text("\n".join(json.dumps(event) for event in (
+            {"type": "session.start", "data": {"sessionId": session}},
+            {"type": "assistant.message", "data": {"content": "Late turn finished"}},
+            {"type": "result", "sessionId": session, "exitCode": 0},
+        )))
+        self.assertIn("Late turn finished", self.run_cli("last", "qw")[1])
+        self.assertEqual((worker / "session_id").read_text(), session)
+        self.assertEqual(self.run_cli("run", "qw", "Follow-up", "--timeout", "10")[0], 0)
+        self.assertIn(f"--resume={session}", self.calls()[0])
+
+    def test_copilot_rejects_hosted_model(self) -> None:
+        code, _, err = self.init_copilot("--model", "gpt-6.2-sol")
+        self.assertEqual(code, 1)
+        self.assertIn("only supports local/qwen4-35b-a3b", err)
+
+    def test_copilot_startup_failure_surfaces_stderr(self) -> None:
+        self.assertEqual(self.init_copilot()[0], 0)
+        code, out, _ = self.run_cli("run", "qw", "FAIL STARTUP", "--timeout", "10")
+        self.assertEqual(code, 1)
+        self.assertIn("without a terminal result", out)
+        self.assertIn("fixture launcher failed", out)
+
+    def test_copilot_terminal_failure_is_not_a_successful_run(self) -> None:
+        self.assertEqual(self.init_copilot()[0], 0)
+        code, out, _ = self.run_cli("run", "qw", "FAIL RESULT", "--timeout", "10")
+        self.assertEqual(code, 1)
+        self.assertIn("Copilot exited with code 8", out)
+
+    def test_last_keeps_turn_unread_if_worker_was_running_at_read_start(self) -> None:
+        self.assertEqual(self.init_copilot()[0], 0)
+        worker = self.workers / "qw"
+        (worker / "out-1.jsonl").write_text("")
+        with mock.patch.object(self.module, "turn_pid", side_effect=[123, None]):
+            code, out, _ = self.run_cli("last", "qw")
+        self.assertEqual(code, 0)
+        self.assertNotIn("terminal result", out)
+        self.assertFalse((worker / "read-1").exists())
 
 
 def load_worker_module() -> ModuleType:

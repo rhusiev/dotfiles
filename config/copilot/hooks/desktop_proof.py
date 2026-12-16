@@ -3,16 +3,19 @@
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Callable
 
 READ_BYTES = 1024 * 1024
 SCAN_BYTES = 16 * READ_BYTES
+PROOF_VERSION = 4
 
 
 def scan(
     path: Path, slot: dict, runtime: str, message: str,
     delivered: Callable[[dict], bool], timestamp: Callable[[dict], float | None],
+    *, deadline: float = 0.0,
 ) -> tuple[dict, str]:
     """Return proof only after reading an intact, stable file through its final LF."""
     cache = slot.get("desktop_proof", {})
@@ -20,7 +23,7 @@ def scan(
     try:
         with path.open("rb") as stream:
             info = os.fstat(stream.fileno())
-            identity = [runtime, key, info.st_dev, info.st_ino]
+            identity = [PROOF_VERSION, runtime, key, info.st_dev, info.st_ino]
             stamp = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
             if (identity == cache.get("identity") and stamp == cache.get("stamp")
                     and info.st_size and cache.get("offset") == info.st_size):
@@ -39,7 +42,9 @@ def scan(
                 digest = hashlib.sha256()
                 cache = {"identity": identity, "offset": 0, "matches": 0, "first": True}
             start = stream.tell()
-            while stream.tell() < info.st_size and stream.tell() - start < SCAN_BYTES:
+            while stream.tell() < info.st_size and (
+                stream.tell() - start < SCAN_BYTES or time.monotonic() < deadline
+            ):
                 line = stream.readline(info.st_size - stream.tell())
                 if not line.endswith(b"\n"):
                     break
@@ -84,7 +89,30 @@ def observe(state: dict, record: dict, task: str, delivered: Callable[[dict], bo
         else:
             state["latest"] = max(at, state.get("latest", at))
     if kind == "user.message":
+        group = [data.get("interactionId"), data.get("parentAgentTaskId")]
+        origin = data.get("messageId")
+        submitted = (data.get("hasSubmittedTask") is True
+                     and all(isinstance(v, str) and v for v in [*group, origin]))
+        # A steering delivery joins the running interaction, not a new task.
+        if (submitted and data.get("delivery") == "steering"
+                and group == state.get("active_group") and origin not in state["active_inputs"]):
+            state["active_inputs"].append(origin)
+        elif submitted and data.get("delivery") == "idle":
+            state["active_group"], state["active_inputs"] = group, [origin]
+        else:
+            state.pop("active_group", None)
+            state.pop("active_inputs", None)
         if state.get("origin"):
+            earlier_end = state.pop("earlier_end", False)
+            ended = state.pop("ended_reply", False) or earlier_end
+            state.pop("final_reply", None)
+            state.pop("successor", None)
+            if (ended and data.get("source") != "autopilot"
+                    and data.get("messageId") and data["messageId"] != state["origin"]
+                    and data.get("interactionId") and data["interactionId"] not in (
+                        state["interaction"], state.get("resume"),
+                    )):
+                state["successor"] = data["interactionId"]
             if data.get("source") != "autopilot":
                 state["no_resume"] = True
             state["resume"] = None if state.get("no_resume") else data.get("interactionId")
@@ -92,14 +120,40 @@ def observe(state: dict, record: dict, task: str, delivered: Callable[[dict], bo
             state["matches"] += 1
             state["origin"], state["interaction"] = data.get("messageId"), data.get("interactionId")
         state["first"] = False
+    elif kind == "assistant.turn_start":
+        ended = state.pop("ended_reply", False)
+        team = data.get("interactionId")
+        if not team or team in (state.get("interaction"), state.get("resume")):
+            state.pop("earlier_end", None)
+        elif ended:
+            # Background notifications can resume another interaction before a new input.
+            state["earlier_end"] = True
+        state.pop("final_reply", None)
+        if state.get("successor") and data.get("interactionId") == state.pop("successor"):
+            state["superseded"] = True
+    elif kind == "assistant.turn_end" and (reply := state.pop("final_reply", None)):
+        state["ended_reply"] = reply == [record.get("parentId"), data.get("turnId")]
+        if state["ended_reply"] and (at := timestamp(record)) is not None:
+            state["latest"] = max(at, state.get("latest", at))
+        else:
+            state["ended_reply"] = False
     elif state.get("origin") and (team := data.get("interactionId")) and team in (
         state.get("interaction"), state.get("resume"),
     ):
-        if kind == "assistant.message" and data.get("originatingMessageId") == state["origin"]:
+        origin = data.get("originatingMessageId")
+        same_input = origin == state["origin"]
+        inputs = state.get("active_inputs", [])
+        same_steered_task = (team == state["interaction"]
+                             and state["origin"] in inputs and origin in inputs)
+        if kind == "assistant.message" and (same_input or same_steered_task):
             requests = data.get("toolRequests", [])
             if not isinstance(requests, list):
                 state["invalid"] = True
                 return
+            if (data.get("phase") == "final_answer" and data.get("toolRequests") == []
+                    and record.get("id") and data.get("turnId") is not None
+                    and (same_steered_task or (same_input and not state.get("no_resume")))):
+                state["final_reply"] = [record["id"], data["turnId"]]
             for req in requests:
                 if isinstance(req, dict) and req.get("name") == "task_complete" and isinstance(req.get("toolCallId"), str):
                     state.setdefault("requests", []).append([team, req["toolCallId"]])

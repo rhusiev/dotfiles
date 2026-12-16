@@ -1,7 +1,7 @@
 ---
 name: hard-problem-solver
 description: Use only to plan a genuinely complex task, find a novel solution when ordinary approaches fall short, or diagnose a bug that sustained debugging has not resolved
-model: gpt-6.2-astra
+model: gpt-6.3-astra
 reasoning-effort: high
 ---
 

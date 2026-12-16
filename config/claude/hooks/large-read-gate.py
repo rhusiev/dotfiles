@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Keep whole large files out of the main context by routing them to readers.
+"""Limit whole-file reads in the main context, not targeted or child reads.
 
-A full Read of a big file puts every line into the most expensive context in
-the session, usually to answer a question about a few of them. This refuses
-such reads in the main agent and points at the reader subagents, whose context
-is cheap and thrown away. Targeted reads (offset or limit) pass, so editing
-still works. Subagents are never gated - they are where the reading belongs
+Only the caller knows whether a separate reader would save context or
+allow independent work in parallel.
 
 Like the plan gate, it fails open: any error allows the call
 """
@@ -65,10 +62,9 @@ def deny(lines: int, threshold: int) -> None:
     """Refuse the read and say what to do instead."""
     reason = (
         f"BLOCKED: whole-file Read of a {lines}-line file (threshold {threshold}). "
-        "Delegate it: Agent with subagent_type careful-reader (needs understanding; "
-        "the default) or bulk-reader (mechanical: exports, definitions, shapes). "
-        "Give it the paths and one precise question. If you need exact lines to "
-        "edit, Read again with offset/limit for just that section"
+        "Read again with offset/limit for the relevant section. "
+        "If delegation saves context or enables parallel investigation, use "
+        "Agent with subagent_type careful-reader for behavior or bulk-reader for lookups."
     )
     print(
         json.dumps(

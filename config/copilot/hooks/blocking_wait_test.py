@@ -34,6 +34,12 @@ class CopilotBlockingWaitTest(unittest.TestCase):
         copilot.mkdir()
         (copilot / "copilot-instructions.md").write_text("Fixture instructions\n")
         self.hook("sessionStart")
+        for path in (*config.glob("*.md"), copilot / "copilot-instructions.md"):
+            args = {"toolName": "view", "toolCallId": path.name, "toolArgs": {"path": str(path)}}
+            self.assertEqual(self.hook(**args), {})
+            self.hook("postToolUse", **args, toolResult={
+                "resultType": "success", "textResultForLlm": path.read_text(),
+            })
 
     def hook(self, action: str = "preToolUse", **fields: object) -> dict:
         """Invoke the adapter and reject hidden adapter errors."""

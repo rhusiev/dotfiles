@@ -220,16 +220,7 @@ def report_pruned(bindings: int, topics: list[str]) -> None:
 
 
 def instructions_line(session_id: str) -> str:
-    """Name the global instruction files, and say whether they need re-reading.
-
-    The host already injects this file into context every session, so a blanket
-    re-read on each compaction costs tens of kilobytes to learn nothing. The
-    digest is remembered per session instead: the line says UNCHANGED, and only
-    says CHANGED when someone actually edited the file mid-session.
-
-    Printing both digests also makes the keep-them-identical rule
-    self-checking: drift shows up here rather than waiting for a cmp.
-    """
+    """Report drift. Only the separate freshness hook tracks reads."""
     claude = digest(CLAUDE_INSTRUCTIONS)
     codex = digest(CODEX_INSTRUCTIONS)
     drift = "" if claude == codex else "  DRIFT: the two copies differ"
@@ -387,7 +378,7 @@ def print_compact_plan_pointer(plan: Path, tail: Path | None, session_id: str) -
     print_plan_read_prompt(plan, tail, session_id)
     print(
         "AFTER COMPACTION the plan outranks the summary and your recollection. "
-        "Read global instructions only when the freshness output reports a change.",
+        "Read the current global instructions and applicable skills in full.",
     )
 
 

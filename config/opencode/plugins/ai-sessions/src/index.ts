@@ -17,7 +17,7 @@
  *                   the transcript before the summary runs, then flags the
  *                   next context call as post-compaction so the gate re-arms.
  *
- * Every hook fails open: an internal error lets the call proceed.
+ * Instruction checks fail closed. The older plan and escalation hooks do not.
  */
 
 import { Plugin } from "@opencode/plugin"
@@ -69,7 +69,7 @@ import type { EscalationEntry, Gate } from "./state"
 /** Thrown to refuse a tool call; the message becomes the tool's error result */
 class Block extends Error {}
 
-type SessionState = { known: boolean; compact: boolean; fork: boolean; cwd: string }
+type SessionState = { known: boolean; compact: boolean; fork: boolean; cwd: string; instructionError?: string }
 
 const contextState = new Map<string, SessionState>()
 const announcePending = new Map<string, EscalationEntry[]>()
@@ -271,11 +271,15 @@ async function onContext(ctx: any, event: any): Promise<void> {
     contextState.set(sessionID, state)
   }
   const postCompact = state.compact
-  state.compact = false
   const source = postCompact ? "compact" : state.fork ? "fork" : "startup"
   const firstSight = !state.known
-  state.known = true
   if (!firstSight && !postCompact) return
+
+  const freshness = instructionHook("start", { session_id: sessionID, cwd: state.cwd, source })
+  state.instructionError = undefined
+  state.compact = false
+  state.known = true
+  if (freshness.additionalContext) event.system.push({ type: "text", text: freshness.additionalContext })
 
   const alreadySeen = await seenBefore(sessionID)
   await markSeen(sessionID)
@@ -307,7 +311,7 @@ async function onContext(ctx: any, event: any): Promise<void> {
   const header = [
     planHeader(sessionID, plan, source, state.cwd, tail),
     source === "compact"
-      ? "AFTER COMPACTION the plan file outranks the summary and outranks your recollection. Re-read it from disk now - and the global instructions only if the line below says they CHANGED."
+      ? "AFTER COMPACTION read the plan, global instructions and applicable skills again."
       : "",
     tailMissing ? "PRE-COMPACTION TAIL MISSING - continue from the plan and say so" : "",
     await instructionsLine(sessionID),
@@ -431,9 +435,9 @@ async function largeReadGate(event: any, input: any): Promise<void> {
   if (lines !== null && lines > threshold) {
     throw new Block(
       `BLOCKED: whole-file Read of a ${lines}-line file (threshold ${threshold}). ` +
-        "Delegate it: subagent with agent careful-reader (needs understanding; the default) or bulk-reader " +
-        "(mechanical: exports, definitions, shapes). Give it the paths and one precise question. If you need " +
-        "exact lines to edit, Read again with offset/limit for just that section",
+        "Read again with offset/limit for the relevant section. " +
+        "If delegation saves context or enables parallel investigation, use " +
+        "careful-reader for behavior or bulk-reader for lookups.",
     )
   }
 }
@@ -642,13 +646,45 @@ function overlapsEntry(entry: { start: number; end: number }, offset?: number, l
 
 /* ---------- plugin ---------- */
 
+function instructionHook(phase: "start" | "pre" | "post", payload: object): {
+  permissionDecision?: string
+  permissionDecisionReason?: string
+  additionalContext?: string
+} {
+  const hook = path.join(os.homedir(), ".config", "claude", "hooks", "instruction-hook.py")
+  try {
+    const output = execFileSync("python3", [hook, "opencode", phase], {
+      input: JSON.stringify(payload), encoding: "utf8", timeout: 15000,
+    })
+    return JSON.parse(output)
+  } catch (error) {
+    throw new Block(`Instruction check failed: ${String(error)}`)
+  }
+}
+
+function instructionEvent(event: any, cwd: string) {
+  const names: Record<string, string> = {
+    bash: "Bash", read: "Read", edit: "Edit", write: "Write", multiedit: "MultiEdit",
+    patch: "apply_patch", notebookedit: "NotebookEdit", glob: "Glob", grep: "Grep",
+  }
+  const input = event.input ?? {}
+  return {
+    session_id: event.sessionID, tool_use_id: event.id, cwd,
+    tool_name: names[event.tool] ?? event.tool,
+    tool_input: { ...input, file_path: input.filePath ?? input.file_path, patch: input.patchText ?? input.patch },
+  }
+}
+
 export default Plugin.define({
   id: "ai-sessions",
   async setup(ctx) {
     await ctx.session.hook("context", (event: any) =>
       Promise.resolve()
         .then(() => onContext(ctx, event))
-        .catch(() => {}),
+        .catch((error) => {
+          const state = contextState.get(event.sessionID)
+          if (state && error instanceof Block) state.instructionError = error.message
+        }),
     )
 
     await ctx.session.hook("compaction", (event: any) =>
@@ -658,10 +694,18 @@ export default Plugin.define({
     )
 
     await ctx.tool.hook("execute.before", async (event: any) => {
-      try {
-        const sessionID = event?.sessionID as string
-        const input = event?.input ?? {}
+      const sessionID = event?.sessionID as string
+      const input = event?.input ?? {}
 
+      if (!isAux(event?.agent)) {
+        const state = contextState.get(sessionID)
+        if (state?.instructionError) throw new Block(state.instructionError)
+        if (state?.compact) throw new Block("Waiting for the post-compaction context")
+        const check = instructionHook("pre", instructionEvent(event, state?.cwd ?? ctx.location.directory))
+        if (check.permissionDecision === "deny") throw new Block(check.permissionDecisionReason)
+      }
+
+      try {
         // The plan read gate. It fails open: after four refusals and after an
         // hour it disarms, and any internal error allows the call.
         const gate = loadGate(sessionID)
@@ -700,6 +744,18 @@ export default Plugin.define({
     })
 
     await ctx.tool.hook("execute.after", async (event: any) => {
+      if (!isAux(event.agent) && (event.tool === "bash" || event.tool === "read")) {
+        const cwd = contextState.get(event.sessionID)?.cwd ?? ctx.location.directory
+        const result = event.result
+        const text = resultText(result)
+        const receipt = instructionHook("post", {
+          ...instructionEvent(event, cwd),
+          success: event.status === "completed",
+          truncated: result?.metadata?.truncated,
+          tool_response: event.tool === "read" ? text : { stdout: text, exit_code: result?.metadata?.exit },
+        })
+        if (receipt.additionalContext) throw new Block(receipt.additionalContext)
+      }
       try {
         await onToolAfter(ctx, event)
       } catch {}
@@ -715,6 +771,8 @@ export default Plugin.define({
 async function preCompact(ctx: any, event: any): Promise<void> {
   const sessionID = event?.sessionID as string
   if (!sessionID) return
+  const state = contextState.get(sessionID)
+  if (state) state.compact = true
   const topicDir = await topicDirFor(sessionID).catch(() => null)
   if (!topicDir) return
   const messages = Array.isArray(event?.messages) ? event.messages : []
@@ -723,8 +781,6 @@ async function preCompact(ctx: any, event: any): Promise<void> {
     path.join(topicDir, CHECKPOINT_FILENAME),
     checkpointTail(messages),
   )
-  const state = contextState.get(sessionID)
-  if (state) state.compact = true
 }
 
 /* re-exports used by tests of the module surface */
