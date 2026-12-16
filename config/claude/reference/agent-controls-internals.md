@@ -194,6 +194,12 @@ If Copilot Desktop times out before it receives a hook decision, normal permissi
 - Once the plan fits, a fresh full-read gate applies. Read the compacted version from disk before other work. Elapsed time and refusals during oversized recovery do not spend the full-read allowance
 - Claude, Codex and Copilot share this gate. OpenCode's separate port still clears on a path mention and does not enforce this limit
 
+## UI detector
+
+`ui_detect.py --hook` runs after Claude `Edit`, `Write` and `MultiEdit`, also in sub-agents. Codex, OpenCode and Copilot have no registration. It only adds context and never blocks. It skips other suffixes, plain `.js` and `.ts` included, and generated directories. A file over 1 MB gets a note instead of a check. It reports a finding once per session and file, and again after it went away. State: `$XDG_STATE_HOME/ui-detect/<session>.json`
+
+HTML files render in a child process with a 25 s deadline and the Chromium sandbox. The page's own scripts run. On Linux the child has an empty network namespace. Without `unshare`, only Chromium settings block the network. Needs Python Playwright, with system or bundled Chromium. A check that cannot run says so
+
 ## Validation
 
 From the checkout:

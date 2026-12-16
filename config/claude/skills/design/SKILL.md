@@ -97,6 +97,8 @@ See [orchestration.md](../orchestration/SKILL.md#roles) for reviewer dispatch an
 
 AI slop: patterns that generators reach for by reflex. Ask of each screen: could an unrelated product use it unchanged? If so, the design fails review. Each pattern below is a finding unless the product's design language chose it on purpose
 
+`../../hooks/ui_detect.py` catches part of this list and measurable faults such as contrast, overflow and clipped text. In Claude Code it runs on each edit of a UI file and renders only HTML files. Before review, also run `python3 ~/.config/claude/hooks/ui_detect.py <file or URL>...` on the rendered pages or the dev server. A clean run covers only those checks
+
 - Color: purple or violet gradients, neon or cyan on dark, gradient text, colored glows, halos or spotlights behind content, a cream or beige background
 - Surfaces: an accent stripe or thick accent border on a rounded card, cards inside cards, a hairline border plus a wide soft shadow on every card, frosted glass, very large corner radii, decorative grid or stripe backgrounds, hard offset shadows
 - Layout: the same spacing everywhere, rows of identical cards, a hero block of a big number with a small label, numbered section labels, an icon in a rounded tile above a heading, a badge or small uppercase label above a heading

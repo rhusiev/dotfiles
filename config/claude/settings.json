@@ -113,6 +113,17 @@
             "command": "python3 \"$HOME/.config/claude/hooks/escalation-notify.py\""
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.config/claude/hooks/ui_detect.py\" --hook",
+            "timeout": 30,
+            "statusMessage": "Checking UI changes"
+          }
+        ]
       }
     ],
     "SubagentStop": [
