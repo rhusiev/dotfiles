@@ -74,7 +74,8 @@ resume_one() {
         return 0
     fi
     title="$(title_of "$file")"
-    tmux new-session -d -s "$name" -c "$cwd" \
+    # Its own scope: a tmux server started inside a service dies when that service stops
+    systemd-run --user --scope --quiet --collect tmux new-session -d -s "$name" -c "$cwd" \
         "$CLAUDE" --resume "$uuid" --remote-control ${title:+"$title"}
     echo "RESUMED $uuid in $cwd as tmux $name${title:+, title \"$title\"}"
 }
