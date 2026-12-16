@@ -94,12 +94,16 @@ def check_page(url: str) -> tuple[list[Finding], list[str]]:
         notes.append(f"contrast not measured on {result['unmeasured']} texts over images")
     if result["blocked"]:
         # The advice comes first, because a long host list gets cut in the report
-        lost = " Script errors are not reported." if result["blocked_script"] else ""
         notes.append(
             "local files render offline, so results may differ: check the URL of a "
-            f"served page instead.{lost} Not loaded: {', '.join(result['blocked'])}"
+            f"served page instead. Not loaded: {', '.join(result['blocked'])}"
         )
     return findings, notes
+
+
+def first_line(error: str) -> str:
+    """Return the line that names a script error."""
+    return (error.splitlines() or ["no message"])[0]
 
 
 def measure(url: str) -> dict:
@@ -110,12 +114,11 @@ def measure(url: str) -> dict:
     system_browser = next(
         filter(None, map(shutil.which, ("chromium-browser", "chromium"))), None
     )
-    # (rule, selector, text) -> [first message, viewports, most such elements in one]
+    # (rule, selector, text) -> [first message, viewports, the elements' indexes]
     seen: dict[tuple[str, str, str], list] = {}
     unmeasured = 0
-    # Remote hosts a local page asked for, and whether a script was among them
+    # Remote hosts a local page asked for
     blocked: set[str] = set()
-    blocked_scripts: list[str] = []
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
             executable_path=system_browser,
@@ -135,37 +138,38 @@ def measure(url: str) -> dict:
 
                 def record(request: object) -> None:
                     address = urlsplit(request.url)
-                    if address.scheme in ("http", "https"):
+                    # `//host/x` in a local page resolves to `file://host/x`
+                    is_remote = address.scheme in ("http", "https")
+                    if is_remote or (address.scheme == "file" and address.netloc):
                         blocked.add(address.netloc)
-                        if request.resource_type == "script":
-                            blocked_scripts.append(address.netloc)
 
                 page.on("request", record)
             page.goto(url, timeout=LOAD_TIMEOUT_MS)
             page.wait_for_timeout(SETTLE_MS)
             result = page.evaluate(MEASURE_JS, is_local)
             unmeasured = max(unmeasured, result["unmeasured"])
+            # A missing remote library fails the page's own code, so say so
+            cause = ", a blocked remote resource may be why" if blocked else ""
             script_errors = [
-                ("script-error", "script failed", "", (text.splitlines() or ["no message"])[0])
-                for text in errors
-                # Without its remote scripts, a page's errors prove nothing
-                if not blocked_scripts
+                ("script-error", f"script failed{cause}", "", first_line(text), number)
+                for number, text in enumerate(errors)
             ]
-            here: dict[tuple[str, str, str], int] = {}
-            for rule, message, selector, text in result["found"] + script_errors:
-                key = (rule, selector, text)
-                here[key] = here.get(key, 0) + 1
-                entry = seen.setdefault(key, [message, [], 0])
+            for rule, message, selector, text, index in (
+                result["found"] + script_errors
+            ):
+                entry = seen.setdefault((rule, selector, text), [message, [], set()])
                 if viewport not in entry[1]:
                     entry[1].append(viewport)
-                entry[2] = max(entry[2], here[key])
+                entry[2].add(index)
             context.close()
         browser.close()
     return {
-        "findings": [[*key, *entry] for key, entry in seen.items()],
+        "findings": [
+            [*key, message, viewports, len(elements)]
+            for key, (message, viewports, elements) in seen.items()
+        ],
         "unmeasured": unmeasured,
         "blocked": sorted(blocked),
-        "blocked_script": bool(blocked_scripts),
     }
 
 

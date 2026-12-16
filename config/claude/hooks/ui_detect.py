@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Deterministic detector for generic-looking and broken interfaces. No model calls.
 
-Two engines report `Finding`s:
+Two engines report `ui_findings.Finding`s, and this module runs them:
 
-- this module matches the source of style, markup and component files
-- `ui_page_checks` renders an HTML file or URL and measures the page
+- `ui_source_checks` matches the source of style, markup, component and script files
+- `ui_page_checks` renders an HTML file or URL, and `ui_page_checks.js` measures it
 
 `--hook` takes the PostToolUse event of an edit: Claude registers it, the OpenCode
 plugin calls it. It reports each finding once per session and file, and again when
@@ -28,19 +28,35 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from ui_findings import MAX_FIELD_CHARS, Finding, report_lines  # noqa: E402
-from ui_source_checks import (  # noqa: E402
+# The engines are imported where used: a broken rule file then shows as a failed
+# check of one UI file, not as a failing hook on every edit
+from ui_findings import (  # noqa: E402
     MARKUP_SUFFIXES,
+    MAX_FIELD_CHARS,
     PAGE_SUFFIXES,
+    SCRIPT_SUFFIXES,
     STYLE_SUFFIXES,
-    check_source,
+    Finding,
+    report_lines,
 )
 
 # Build output, third-party code and test data: not an interface anyone designs
 GENERATED_DIRS = {
     "node_modules", "dist", "build", "vendor", "external", ".git",
     "testdata", "fixtures", "__fixtures__", "__snapshots__",
+    "htmlcov", "lcov-report", "site-packages", ".venv", "venv",
+    ".next", ".nuxt", ".svelte-kit",
 }
+# Ordinary folder names in source trees, but build output when they hold HTML
+HTML_OUTPUT_DIRS = {"target", "out", "coverage"}
+# Documentation and report generators, whose pages nobody designs by hand
+GENERATOR_META = re.compile(
+    r"<meta[^>]+name=[\"']generator[\"'][^>]+content=[\"']"
+    r"(?:doxygen|docutils|sphinx|rustdoc|jacoco|coverage|pytest|javadoc|dokka|lcov)",
+    re.I,
+)
+# Minified, declaration and test scripts
+SKIPPED_SCRIPTS = re.compile(r"\.(min|test|spec)\.|\.d\.ts$")
 MAX_SOURCE_BYTES = 1_000_000
 MAX_REPORTED = 20
 # Note prefixes that mean a check did not run, so a hand run must not look clean
@@ -60,6 +76,8 @@ def check_target(target: str) -> tuple[list[Finding], list[str]]:
         path = Path(target)
         if path.stat().st_size > MAX_SOURCE_BYTES:
             return [], [f"skipped, larger than {MAX_SOURCE_BYTES} bytes"]
+        from ui_source_checks import check_source
+
         findings = check_source(path.read_text(errors="replace"), suffix)
     if is_url or suffix in PAGE_SUFFIXES:
         from ui_page_checks import PageCheckError, check_page
@@ -86,9 +104,12 @@ def is_generated(path: Path, cwd: Path) -> bool:
     Only directories below `cwd` count, so a project that lives under a directory
     named `build` or `vendor` is still checked.
     """
-    if path.is_relative_to(cwd):
-        return bool(GENERATED_DIRS & set(path.relative_to(cwd).parts))
-    return bool({"node_modules", ".git"} & set(path.parts))
+    if not path.is_relative_to(cwd):
+        return bool({"node_modules", ".git"} & set(path.parts))
+    skipped = GENERATED_DIRS
+    if path.suffix.lower() in PAGE_SUFFIXES:
+        skipped = skipped | HTML_OUTPUT_DIRS
+    return bool(skipped & set(path.relative_to(cwd).parts))
 
 
 def load_seen(record: Path) -> dict:
@@ -120,15 +141,23 @@ def hook_report(event: dict) -> str:
         return ""
     cwd = Path(event.get("cwd") or ".")
     path = cwd / raw_path
-    if path.suffix.lower() not in STYLE_SUFFIXES | MARKUP_SUFFIXES:
+    suffix = path.suffix.lower()
+    if suffix not in STYLE_SUFFIXES | MARKUP_SUFFIXES | SCRIPT_SUFFIXES:
+        return ""
+    if suffix in SCRIPT_SUFFIXES and SKIPPED_SCRIPTS.search(path.name):
         return ""
     if is_generated(path, cwd) or not path.is_file():
         return ""
+    if suffix in PAGE_SUFFIXES:
+        with path.open(errors="replace") as page:
+            if GENERATOR_META.search(page.read(4096)):
+                return ""
     findings, notes = check_target(str(path))
     record = state_file(event.get("session_id", ""))
     seen = load_seen(record)
     old = seen.get(str(path))
     old = old if isinstance(old, dict) else {}
+    old = {key: value for key, value in old.items() if isinstance(value, int)}
     fresh = [f for f in findings if f.count > old.get(f.key, 0)]
     new_notes = [note for note in notes if note_key(note) not in old]
     keys = {f.key: f.count for f in findings} | {note_key(n): 1 for n in notes}

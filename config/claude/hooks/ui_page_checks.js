@@ -4,6 +4,8 @@ isLocal => {
   let unmeasured = 0;
   // Code points, so that cutting never leaves half of an emoji
   const short = text => Array.from(text.replace(/\s+/g, ' ')).slice(0, 40).join('');
+  // Numbers elements, so one seen at two viewports counts once
+  const order = new Map([...document.querySelectorAll('*')].map((el, i) => [el, i]));
   const add = (rule, message, el) => {
     const name = el.tagName.toLowerCase() + (el.id ? '#' + el.id : '')
       + [...el.classList].slice(0, 2).map(c => '.' + c).join('');
@@ -11,7 +13,8 @@ isLocal => {
     // Children's text would rename a container whenever its content changed
     const own = [...el.childNodes].filter(n => n.nodeType === 3)
       .map(n => n.textContent).join(' ').trim();
-    found.push([rule, message, name, el === document.body ? '' : short(own)]);
+    const text = el === document.body ? '' : short(own);
+    found.push([rule, message, name, text, order.get(el)]);
   };
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 1;
@@ -46,6 +49,15 @@ isLocal => {
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
+  // How colorful a color looks, from 0 to 1. HSL saturation will not do: it calls
+  // an off-white page saturated
+  const chroma = ([r, g, b]) => (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+  const isShouting = (style, text) => style.textTransform === 'uppercase'
+    || (/\p{Lu}/u.test(text) && !/\p{Ll}/u.test(text));
+  const animatesForever = style => style.animationName !== 'none'
+    && style.animationIterationCount.split(', ').includes('infinite');
+  const isShown = el => el.checkVisibility({checkOpacity: true,
+    checkVisibilityCSS: true}) && el.getBoundingClientRect().height > 0;
   const isBoxed = style => style.boxShadow !== 'none'
     || (parseFloat(style.borderTopWidth) > 0 && parseFloat(style.borderLeftWidth) > 0);
   const isCard = el => {
@@ -67,13 +79,30 @@ isLocal => {
     const box = el.getBoundingClientRect();
     // A local file has no network, so its remote images cannot load here
     if (el.tagName === 'IMG' && el.complete && !el.naturalWidth
-        && !(isLocal && /^https?:/.test(el.src)))
+        && !(isLocal && /^(https?:|file:\/\/[^/])/.test(el.src)))
       add('broken-image', 'image did not load', el);
     if (style.opacity === '0' && el.textContent.trim().length >= 80
         && !el.closest('[role="tooltip"], [role="menu"], dialog, [popover]'))
       add('hidden-content', 'text stays invisible after load, check its reveal', el);
     if (!el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})
-        || !box.width || !box.height) continue;
+        || !box.width || !box.height) {
+      if (el.tagName === 'IMG' && style.opacity > 0 && style.opacity < 0.15)
+        add('buried-image', 'image too faint to be seen', el);
+      continue;
+    }
+    if (el.tagName === 'IMG' && style.opacity > 0 && style.opacity < 0.15)
+      add('buried-image', 'image too faint to be seen', el);
+    if (animatesForever(style)) {
+      if (box.width <= 16 && box.height <= 16
+          && parseFloat(style.borderTopLeftRadius) >= box.width / 2 - 1)
+        add('pulsing-dot', 'pulsing dot, keep only for live data', el);
+      else if (box.width <= 4 && box.height >= 12)
+        add('blinking-cursor', 'blinking cursor where nothing is typed', el);
+      else if (box.width > width * 0.4 && el.getAnimations().some(a =>
+          a.effect.getKeyframes().some(k => /translate/.test(k.transform || k.translate))))
+        add('marquee', 'content scrolls by itself', el);
+    }
+    if (el.tagName === 'MARQUEE') add('marquee', 'content scrolls by itself', el);
     if (el.matches('button, a[href], input:not([type=hidden]), select, [role=button]')) {
       const inline = style.display === 'inline' && el.tagName === 'A';
       // A label enlarges a checkbox's target. A 1px box is for screen readers
@@ -117,12 +146,50 @@ isLocal => {
         && el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 4)
       add('clipped-text', 'text is cut off', el);
     const fill = rgba(style.backgroundColor);
-    // Inline highlights such as <mark> hug their text on purpose
+    // Highlights hug their text on purpose, rounded inline badges do not
+    const highlight = style.display === 'inline'
+      && (el.matches('mark, code, kbd') || !parseFloat(style.borderTopLeftRadius));
     if ((fill[3] || isBoxed(style)) && el !== document.body && rows.length
-        && style.display !== 'inline') {
+        && !highlight) {
       const inset = Math.min(...rows.map(r => r.left - box.left));
       if (inset >= 0 && inset < 4)
         add('cramped-padding', 'text touches the edge of its box', el);
+    }
+    const wording = texts.map(n => n.textContent.trim()).join(' ');
+    if (length >= 80 && isShouting(style, wording) && !el.closest('pre, code'))
+      add('all-caps-body', 'a long passage in capitals', el);
+    if (el.tagName === 'H1' && size >= 48 && el.textContent.trim().length >= 60)
+      add('oversized-h1', 'a whole sentence at display size', el);
+    const family = style.fontFamily.toLowerCase();
+    const serif = /(?<!sans-)serif|fraunces|playfair|recoleta|newsreader/;
+    if (size >= 40 && style.fontStyle === 'italic' && serif.test(family))
+      add('italic-serif-display', 'oversized italic serif headline', el);
+    // Hit testing only reaches what is on screen
+    if (rows[0] && (rows[0].top < 0 || rows[0].bottom > innerHeight))
+      el.scrollIntoView({block: 'center', inline: 'nearest'});
+    const spot = range.getClientRects()[0];
+    if (spot && spot.top >= 0 && spot.bottom <= innerHeight) {
+      const hit = document.elementFromPoint(
+        spot.left + spot.width / 2, spot.top + spot.height / 2);
+      let floating = false;
+      for (let node = hit; node; node = node.parentElement)
+        floating ||= ['fixed', 'sticky'].includes(getComputedStyle(node).position);
+      if (hit && !floating && !el.contains(hit) && !hit.contains(el)
+          && rgba(getComputedStyle(hit).backgroundColor)[3] === 1)
+        add('text-occlusion', 'text is covered by another element', el);
+    }
+    if (style.position === 'absolute') {
+      let frame = el.parentElement;
+      while (frame && getComputedStyle(frame).overflow === 'visible')
+        frame = frame.parentElement;
+      if (frame && frame !== document.body && frame !== document.documentElement
+          && getComputedStyle(frame).overflow === 'hidden') {
+        const edge = frame.getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        if (box.right > edge.right + 2 || box.bottom > edge.bottom + 2
+            || box.left < edge.left - 2 || box.top < edge.top - 2)
+          add('clipped-overlay', 'positioned content is cut off by its container', el);
+      }
     }
     const under = background(el);
     if (!under || style.webkitBackgroundClip === 'text') { unmeasured++; continue; }
@@ -130,9 +197,65 @@ isLocal => {
     const back = luminance(under);
     const ratio = (Math.max(front, back) + 0.05) / (Math.min(front, back) + 0.05);
     const needed = size >= 24 || (size >= 18.66 && style.fontWeight >= 700) ? 3 : 4.5;
+    const ink = rgba(style.color);
+    const gray = (ink[0] + ink[1] + ink[2]) / 3;
+    if (chroma(ink) < 0.1 && gray > 64 && gray < 192 && chroma(under) > 0.25)
+      add('gray-on-color', 'gray text on a colored background', el);
     if (ratio < needed && !el.closest(':disabled, [aria-disabled="true"]'))
       add('low-contrast', `contrast ${ratio.toFixed(2)}:1, needs ${needed}:1`, el);
   }
+
+  scrollTo(0, 0);
+  const page = background(document.body);
+  if (page) {
+    const [r, g, b] = page;
+    if (Math.min(r, g, b) > 220 && r >= g && g >= b && r - b >= 8 && r - b <= 40)
+      add('cream-background', 'cream or beige page background', document.body);
+  }
+
+  const headings = [...document.querySelectorAll('h1, h2, h3')].filter(isShown);
+  const running = [...document.querySelectorAll('p, li')].filter(isShown);
+  if (headings.length && running.map(el => el.textContent).join('').length >= 200) {
+    const bySize = new Map();
+    for (const el of running) {
+      const size = parseFloat(getComputedStyle(el).fontSize);
+      bySize.set(size, (bySize.get(size) || 0) + el.textContent.length);
+    }
+    const body = [...bySize].sort((a, b) => b[1] - a[1])[0][0];
+    const largest = Math.max(...headings.map(
+      el => parseFloat(getComputedStyle(el).fontSize)));
+    if (largest / body < 1.25)
+      add('flat-type-hierarchy', 'headings under 1.25x the body size', headings[0]);
+  }
+
+  const numbered = [];
+  for (const heading of document.querySelectorAll('h1, h2, h3, h4')) {
+    if (!isShown(heading)) continue;
+    const box = heading.getBoundingClientRect();
+    const before = heading.previousElementSibling;
+    const after = heading.nextElementSibling;
+    if (before && isShown(before)) {
+      const style = getComputedStyle(before);
+      const label = before.textContent.trim();
+      const edge = before.getBoundingClientRect();
+      if (/^(0\d|\d{2})(\s*[./\u2014-].{0,30})?$/.test(label)) numbered.push(before);
+      else if (label && label.length < 40 && parseFloat(style.fontSize) <= 14
+          && isShouting(style, label) && parseFloat(style.letterSpacing) > 0)
+        add('eyebrow-label', 'small capitals label above a heading', before);
+      if (edge.width >= 24 && edge.width <= 80 && Math.abs(edge.width - edge.height) < 8
+          && parseFloat(style.borderTopLeftRadius) > 0 && label.length <= 2
+          && (rgba(style.backgroundColor)[3] || isBoxed(style)))
+        add('icon-tile', 'icon in a tile above a heading', before);
+      if (after && isShown(after) && heading.tagName !== 'H1') {
+        const above = box.top - edge.bottom;
+        const below = after.getBoundingClientRect().top - box.bottom;
+        if (above >= 0 && below >= 0 && above + 2 < below)
+          add('heading-rhythm', 'more space below the heading than above it', heading);
+      }
+    }
+  }
+  if (numbered.length >= 2)
+    add('numbered-labels', 'numbered section labels', numbered[0]);
 
   let level = 0;
   for (const heading of document.querySelectorAll('h1, h2, h3, h4, h5, h6')) {

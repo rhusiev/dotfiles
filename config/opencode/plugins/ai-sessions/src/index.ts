@@ -649,14 +649,17 @@ function overlapsEntry(entry: { start: number; end: number }, offset?: number, l
 /* ---------- UI detector ---------- */
 
 const UI_DETECT_TIMEOUT_MS = 30000
+// Mirrors the suffixes of `ui_findings.py`, so other edits start no process
+const UI_FILE = /\.(css|scss|sass|less|html?|jsx|tsx|vue|svelte|astro|[mc]?js|ts)$/i
 
 /** Files an edit tool changed. `patch` names them only in its result. */
 function editedFiles(event: any): string[] {
-  if (event.tool === "edit" || event.tool === "write") {
+  const tool = String(event.tool).toLowerCase()
+  if (tool === "edit" || tool === "write" || tool === "multiedit") {
     const single = inputPath(event.input)
     return single ? [single] : []
   }
-  if (event.tool !== "patch") return []
+  if (tool !== "patch") return []
   const files = event.result?.metadata?.files
   return Array.isArray(files) ? files.map((entry: any) => entry?.file).filter(Boolean) : []
 }
@@ -688,7 +691,7 @@ function uiReport(sessionID: string, cwd: string, file: string): Promise<string>
 
 async function appendUiReports(ctx: any, event: any): Promise<void> {
   if (event.status !== "completed") return
-  const files = editedFiles(event)
+  const files = editedFiles(event).filter((file) => UI_FILE.test(file))
   if (!files.length) return
   // Edit paths can be relative, and a subagent has no entry in `contextState`
   const cwd =

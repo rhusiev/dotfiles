@@ -6,11 +6,7 @@ import colorsys
 import re
 from collections.abc import Iterator
 
-from ui_findings import Finding, merged
-
-STYLE_SUFFIXES = {".css", ".scss", ".sass", ".less"}
-PAGE_SUFFIXES = {".html", ".htm"}
-MARKUP_SUFFIXES = PAGE_SUFFIXES | {".jsx", ".tsx", ".vue", ".svelte", ".astro"}
+from ui_findings import MARKUP_SUFFIXES, SCRIPT_SUFFIXES, Finding, merged
 EM_DASH_LIMIT = 8
 MIN_FONT_PX = 12
 ROOT_FONT_PX = 16
@@ -19,6 +15,19 @@ WIDE_SHADOW_PX = 24
 HARD_SHADOW_PX = 4
 LARGE_RADIUS_PX = 24
 PILL_RADIUS_PX = 100
+WIDE_TRACKING_EM = 0.05
+GLOW_BLUR_PX = 8
+JAGGED_CLIP_POINTS = 10
+# Declarations that resize or move things when they change on hover
+LAYOUT_PROPERTIES = re.compile(
+    r"(padding|margin)(-\w+)?|font-(weight|size)|border-width|width|height"
+)
+# "Not a feature. A platform." and its variants
+CONTRAST_SLOGAN = re.compile(
+    r"\bNot (?:just |only )?(?:a|an) [^.!?<>{}\n]{2,40}\.\s+(?:A|An|It'?s) \w+"
+)
+TEMPLATE_LITERAL = re.compile(r"`([^`]*)`")
+PLACEHOLDER = re.compile(r"\$\{[^{}]*\}")
 DEFAULT_FONTS = {
     "inter", "roboto", "geist", "plus jakarta sans", "space grotesk", "fraunces",
 }
@@ -42,9 +51,13 @@ LINE_RULES = [
      r"\b(?:from|via|to)-(?:purple|violet|fuchsia)-\d"),
     ("frosted-glass", "frosted glass", r"backdrop-filter\s*:\s*blur|\bbackdrop-blur"),
     ("bounce-easing", "bounce or elastic easing",
-     r"\banimate-bounce\b|animation[^;{}]*\b(?:bounce|elastic)\w*|"
+     r"\banimate-bounce\b|"
+     r"animation(?:-name|-timing-function)?\s*:[^;{}]*\b(?:bounce|elastic)\w*|"
      r"cubic-bezier\(\s*[\d.]+\s*,\s*(?:-[\d.]+|1\.[1-9]\d*|[2-9][\d.]*)\s*,|"
      r"cubic-bezier\([^,()]+,[^,()]+,[^,()]+,\s*(?:-[\d.]+|1\.[1-9]\d*|[2-9][\d.]*)\s*\)"),
+    ("pulsing-dot", "pulsing dot, keep only for live data", r"\banimate-ping\b"),
+    ("stripe-background", "decorative stripes",
+     r"repeating-(?:linear|radial|conic)-gradient\("),
     ("transition-all", "`transition: all` animates layout too",
      r"transition\s*:\s*all\b|\btransition-all\b"),
     ("justified-text", "justified text leaves uneven gaps",
@@ -64,14 +77,25 @@ def to_px(number: str, unit: str) -> float:
     return float(number) * (1 if unit == "px" else ROOT_FONT_PX)
 
 
+def hue_and_saturation(color: str) -> tuple[float, float]:
+    """Return hue in degrees and HLS saturation of a `#hex` or `rgb()` color."""
+    if color.startswith("#"):
+        digits = color.lstrip("#")
+        if len(digits) <= 4:
+            digits = "".join(c * 2 for c in digits)
+        channels = [int(digits[i : i + 2], 16) for i in (0, 2, 4)]
+    else:
+        channels = [float(n) for n in re.findall(r"\d*\.?\d+", color)[:3]]
+    if len(channels) < 3:
+        return 0, 0
+    hue, _, saturation = colorsys.rgb_to_hls(*(n / 255 for n in channels))
+    return hue * 360, saturation
+
+
 def is_purple(color: str) -> bool:
-    """Tell whether a `#rgb` or `#rrggbb` color is a saturated purple."""
-    digits = color.lstrip("#")
-    if len(digits) == 3:
-        digits = "".join(c * 2 for c in digits)
-    red, green, blue = (int(digits[i : i + 2], 16) / 255 for i in (0, 2, 4))
-    hue, _, saturation = colorsys.rgb_to_hls(red, green, blue)
-    return 250 <= hue * 360 <= 300 and saturation > 0.4
+    """Tell whether a color is a saturated purple."""
+    hue, saturation = hue_and_saturation(color)
+    return 250 <= hue <= 300 and saturation > 0.4
 
 
 def declarations(body: str) -> dict[str, str]:
@@ -111,6 +135,20 @@ def block_problems(
             yield "hard-shadow", "hard offset shadow", shadow
     outline = block.get("outline", "")
     # `:focus:not(:focus-visible)` drops the ring for pointers only, which is fine
+    image = block.get("background-image", "") or block.get("background", "")
+    tiled = re.search(r"\d+px", block.get("background-size", ""))
+    if tiled and image.count("linear-gradient(") >= 2 and "1px" in image:
+        yield "grid-background", "decorative grid", block["background-size"]
+    tracking = re.match(r"(\d*\.?\d+)em", block.get("letter-spacing", ""))
+    if tracking and float(tracking[1]) > WIDE_TRACKING_EM:
+        if block.get("text-transform") != "uppercase":
+            spacing = block["letter-spacing"]
+            yield "wide-tracking", "wide letter spacing on running text", spacing
+    if ":hover" in selector and not re.search(r"::?(before|after)", selector):
+        moved = sorted(filter(LAYOUT_PROPERTIES.fullmatch, block))
+        if moved:
+            what = f"{selector} {{{', '.join(moved)}}}"
+            yield "hover-shift", "hover changes layout and moves content", what
     hides_keyboard_focus = (
         re.search(r":focus(?!-within)", selector)
         and ":not(:focus-visible)" not in selector
@@ -132,7 +170,23 @@ def value_problems(block: dict[str, str]) -> Iterator[tuple[str, str, str]]:
     tracking = re.match(r"(-\d*\.?\d+)em", block.get("letter-spacing", ""))
     if tracking and float(tracking[1]) <= CRUSHED_TRACKING_EM:
         yield "crushed-tracking", "crushed letter spacing", block["letter-spacing"]
+    for name in ("box-shadow", "text-shadow"):
+        shadow = block.get(name, "")
+        glow = re.match(r"0(?:px)?\s+0(?:px)?\s+(\d+)px", shadow)
+        color = re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)", shadow)
+        if glow and color and int(glow[1]) >= GLOW_BLUR_PX:
+            if hue_and_saturation(color[0])[1] > 0.4:
+                yield "colored-glow", "colored glow", shadow
+    clip = block.get("clip-path", "")
+    if clip.startswith("path(") or (
+        clip.startswith("polygon(") and clip.count(",") + 1 >= JAGGED_CLIP_POINTS
+    ):
+        yield "jagged-clip-path", "clip path faking a torn or curved edge", clip
     for value in block.values():
+        if "radial-gradient(" in value and "transparent" in value:
+            colors = re.findall(r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)", value)
+            if any(hue_and_saturation(color)[1] > 0.4 for color in colors):
+                yield "radial-glow", "colored glow or spotlight", value
         if "gradient(" not in value:
             continue
         colors = re.findall(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", value)
@@ -150,7 +204,16 @@ def check_source(text: str, suffix: str) -> list[Finding]:
                 findings.append(
                     Finding(rule, message, f"line {number}", match[0].strip())
                 )
-    for index, selector, block in css_blocks(code):
+    styles = code
+    if suffix in SCRIPT_SUFFIXES:
+        # Code braces are not CSS blocks. Each template string is one block, as in
+        # styled components, and the code between them is blanked
+        kept = [" " if char != "\n" else char for char in code]
+        for match in TEMPLATE_LITERAL.finditer(code):
+            body = PLACEHOLDER.sub(lambda m: " " * len(m[0]), match[1])
+            kept[match.start() : match.end()] = "{" + body + "}"
+        styles = "".join(kept)
+    for index, selector, block in css_blocks(styles):
         for rule, message, evidence in (
             *block_problems(selector, block),
             *value_problems(block),
@@ -160,6 +223,10 @@ def check_source(text: str, suffix: str) -> list[Finding]:
         for match in COPY_WORDS.finditer(code):
             where = line_of(code, match.start())
             findings.append(Finding("marketing-copy", "filler word", where, match[0]))
+        for match in CONTRAST_SLOGAN.finditer(code):
+            where = line_of(code, match.start())
+            message = "slogan built on a contrast"
+            findings.append(Finding("contrast-slogan", message, where, match[0]))
         dashes = code.count("—") + code.count("&mdash;")
         if dashes >= EM_DASH_LIMIT:
             findings.append(Finding("em-dashes", f"{dashes} em dashes in the copy"))

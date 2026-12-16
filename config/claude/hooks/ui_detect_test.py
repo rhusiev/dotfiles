@@ -74,6 +74,42 @@ HANGING_PAGE = "<p>x</p><script>setTimeout(() => { for (;;) {} }, 100)</script>"
 MARKER = "UI_DETECT_TEST_MARKER"
 
 
+DOT = (
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+)
+# One instance of each newer rendered rule
+NEWER_FAULTS = f"""<!doctype html><meta name="viewport" content="width=device-width">
+<style>
+body {{ margin: 24px; background: #faf6ee; font: 16px/1.5 sans-serif }}
+h1 {{ font: italic 56px/1.1 Georgia, serif }}
+h2 {{ font-size: 18px; margin: 4px 0 40px }}
+.kicker {{ text-transform: uppercase; letter-spacing: 2px; font-size: 12px }}
+.tile {{ width: 48px; height: 48px; border-radius: 12px; background: #ddd }}
+.gray {{ color: #777; background: #1d4ed8 }}
+@keyframes blink {{ 50% {{ opacity: .2 }} }}
+@keyframes slide {{ to {{ transform: translateX(-50%) }} }}
+.dot {{ width: 8px; height: 8px; border-radius: 50%; animation: blink 1s infinite }}
+.cursor {{ width: 2px; height: 20px; animation: blink 1s infinite }}
+.strip {{ animation: slide 5s linear infinite }}
+.cover {{ position: relative; margin-top: -24px; height: 24px; background: #000 }}
+.frame {{ position: relative; overflow: hidden; height: 30px }}
+.tip {{ position: absolute; top: 20px }}
+</style>
+<h1>This headline is a complete sentence that runs on for quite a while</h1>
+<p>{"Body text that sets the usual size of this page. " * 3}</p>
+<h1 style="font-size: 18px; font-style: normal">{"Small"}</h1>
+<div class="kicker">Features</div><h2>One</h2><p>{"More body text here. " * 4}</p>
+<div>01</div><h2>Two</h2><p>x</p><div>02</div><h2>Three</h2><p>x</p>
+<div class="tile"></div><h2>Four</h2><p>x</p>
+<p style="text-transform: uppercase">{"a long shouted passage " * 5}</p>
+<p class="gray">Gray words</p>
+<div class="dot"></div><div class="cursor"></div><div class="strip">News</div>
+<p style="margin: 0">Hidden under a bar</p><div class="cover"></div>
+<div class="frame"><span class="tip">Tooltip</span></div>
+<img src="{DOT}" alt="" style="opacity: .05; width: 40px; height: 40px">
+"""
+
+
 def processes_with(marker: str) -> list[int]:
     """Return the processes that inherited `marker` in their environment."""
     found = []
@@ -132,6 +168,47 @@ class SourceTest(unittest.TestCase):
         [finding] = check_source(text, ".css")
 
         self.assertEqual(finding.count, 2)
+
+    def test_newer_style_rules(self) -> None:
+        css = """
+        .a { background: repeating-linear-gradient(45deg, red 0 2px, blue 2px 4px) }
+        .b { background-image: linear-gradient(#000 1px, transparent 1px),
+             linear-gradient(90deg, #000 1px, transparent 1px);
+             background-size: 40px 40px }
+        .c { letter-spacing: 0.2em }
+        .d:hover { padding: 12px; color: red }
+        .e { box-shadow: 0 0 24px #22d3ee }
+        .f { background: radial-gradient(circle, rgba(99,102,241,.4), transparent) }
+        .g { clip-path: polygon(0 0, 1% 2%, 3% 0, 5% 2%, 7% 0, 9% 2%, 11% 0,
+             13% 2%, 15% 0, 100% 100%) }
+        """
+        self.assertEqual(
+            rules(check_source(css, ".css")),
+            {
+                "stripe-background", "grid-background", "wide-tracking",
+                "hover-shift", "colored-glow", "radial-glow", "jagged-clip-path",
+            },
+        )
+        quiet = (
+            ".a{letter-spacing:.1em;text-transform:uppercase}"
+            ".b:hover{color:red}.c:hover::after{width:100%}"
+            ".d{box-shadow:0 0 24px rgba(0,0,0,.2)}"
+        )
+        self.assertEqual(check_source(quiet, ".css"), [])
+        slogan = "<p>Not a tool. A movement.</p>"
+        self.assertEqual(rules(check_source(slogan, ".html")), {"contrast-slogan"})
+
+    def test_scripts_are_checked_for_styles_only(self) -> None:
+        code = (
+            'const c = "bg-clip-text animate-ping"\n'
+            "const s = styled.a`\n  font-size: 9px;\n`\n"
+            "const o = { outline: none; width: 1 }\n"
+            '// streamline the animation.elasticity\n'
+        )
+        found = check_source(code, ".ts")
+
+        self.assertEqual(rules(found), {"gradient-text", "pulsing-dot", "tiny-text"})
+        self.assertIn("line 2", [finding.location for finding in found])
 
     def test_copy_is_checked_in_markup_only(self) -> None:
         text = "<p>Supercharge your day" + " — " * 8 + "</p>"
@@ -245,11 +322,45 @@ class PageTest(unittest.TestCase):
         findings, notes = self.check(
             '<script src="https://cdn.example/lib.js"></script>'
             '<img src="https://img.example/a.png" alt="a">'
+            '<img src="//other.example/b.png" alt="b">'
             "<script>lib.start()</script>"
         )
 
-        self.assertEqual(rules(findings) & {"script-error", "broken-image"}, set())
-        self.assertIn("cdn.example, img.example", notes[0])
+        self.assertNotIn("broken-image", rules(findings))
+        [error] = [f for f in findings if f.rule == "script-error"]
+        self.assertIn("blocked remote resource", error.message)
+        self.assertIn("cdn.example, img.example, other.example", notes[0])
+
+    def test_newer_page_rules(self) -> None:
+        findings, _ = self.check(NEWER_FAULTS)
+
+        self.assertEqual(
+            rules(findings),
+            {
+                "cream-background", "cramped-padding", "eyebrow-label",
+                "numbered-labels", "icon-tile", "heading-rhythm", "all-caps-body",
+                "gray-on-color", "pulsing-dot", "blinking-cursor", "marquee",
+                "text-occlusion", "clipped-overlay", "buried-image",
+                "oversized-h1", "italic-serif-display", "low-contrast",
+            },
+        )
+
+    def test_muted_text_and_inline_code_are_ordinary(self) -> None:
+        findings, _ = self.check(
+            '<body style="margin: 24px; background: #fbfaf7; font: 16px/1.5 serif">'
+            '<p style="color: #66635c">Muted <code style="background: #eee; '
+            'border-radius: 3px; padding: 1px 3px">npm i</code></p>'
+        )
+
+        self.assertEqual(findings, [])
+
+    def test_headings_close_to_the_body_size_are_flat(self) -> None:
+        findings, _ = self.check(
+            '<body style="margin: 24px; font: 16px/1.5 serif">'
+            f'<h2 style="font-size: 18px">T</h2><p>{"Body text here. " * 20}</p>'
+        )
+
+        self.assertEqual(rules(findings), {"flat-type-hierarchy"})
 
     def test_clean_page_has_no_findings(self) -> None:
         self.assertEqual(self.check(CLEAN_PAGE), ([], []))
@@ -370,6 +481,17 @@ class HookTest(unittest.TestCase):
         report = self.edit("a.html", '<p style="color: #ccc">Pale</p>')
 
         self.assertIn("low-contrast [p]", report)
+
+    def test_scripts_and_generated_pages(self) -> None:
+        bad = 'const c = "text-justify"'
+
+        self.assertIn("justified-text", self.edit("a.ts", bad))
+        for name in ("a.test.ts", "a.min.js", "a.d.ts"):
+            self.assertEqual(self.edit(name, bad), "", name)
+        meta = '<meta name="generator" content="Doxygen 1.9"><p class="text-justify">'
+        self.assertEqual(self.edit("doc.html", meta), "")
+        self.assertEqual(self.edit("coverage/a.html", "<p class=text-justify>"), "")
+        self.assertIn("justified-text", self.edit("coverage/a.tsx", bad))
 
     def test_other_and_generated_files_are_ignored(self) -> None:
         bad = ".a { text-align: justify }"
