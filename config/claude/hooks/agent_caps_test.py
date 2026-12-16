@@ -2,18 +2,20 @@
 
 import contextlib
 import io
+import importlib.util
 import json
+import os
 import runpy
 import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import agent_caps
 import plan_state
-import tempfile
 
 HOOK = Path(__file__).with_name("agent-cap-hook.py")
 CONFIG = HOOK.parents[2]
@@ -211,28 +213,121 @@ class NativeAdmissionTest(unittest.TestCase):
                         "hook_event_name": "PreToolUse"}),
                 )
 
-    def test_native_terminal_proof_frees_the_slot(self) -> None:
-        directory = Path(self.tmp)
-        transcript = directory / "-nonexistent" / "owner-1.jsonl"
-        transcript.parent.mkdir()
-        transcript.write_text(json.dumps({
-            "type": "user", "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "call-1",
-                 "content": "done"}]},
-        }) + "\n")
+    @contextlib.contextmanager
+    def ledger(self, directory: Path):
+        """Point admission at a disposable ledger that allows two turns."""
+        (directory / "caps.json").write_text('{"claude": 2}')
         with (mock.patch.object(agent_caps, "CAPS", directory / "caps.json"),
               mock.patch.object(agent_caps, "SLOTS", directory / "slots.json"),
-              mock.patch.object(agent_caps, "WORKERS", directory / "workers"),
-              mock.patch.object(agent_caps, "claude_transcript_path",
-                                return_value=transcript)):
+              mock.patch.object(agent_caps, "BOOT", directory / "boot"),
+              mock.patch.object(agent_caps, "WORKERS", directory / "workers")):
+            yield
+
+    def reserve_in_session(self, records: list[dict]) -> set[str]:
+        """Reserve call-1, write the transcript, reserve call-2 and list held."""
+        directory = Path(tempfile.mkdtemp(dir=self.tmp))
+        transcript = directory / "owner-1.jsonl"
+        transcript.touch()
+        with self.ledger(directory):
             event = {"session_id": "owner-1", "tool_name": "Task",
-                     "tool_use_id": "call-1", "tool_input": {"cwd": "/nonexistent"},
+                     "tool_use_id": "call-1", "tool_input": {},
+                     "transcript_path": str(transcript),
                      "hook_event_name": "PreToolUse"}
             self.assertIsNone(agent_caps.reserve_native("claude", event))
+            transcript.write_text("".join(json.dumps(record) + "\n" for record in records))
             other = {**event, "tool_use_id": "call-2"}
             self.assertIsNone(agent_caps.reserve_native("claude", other))
-            held = json.loads((directory / "slots.json").read_text())
-            self.assertEqual(set(held), {"owner-1:call-2"})
+            return set(json.loads((directory / "slots.json").read_text()))
+
+    @staticmethod
+    def tool_result(result: object, **entry: object) -> dict:
+        return {"type": "user", "toolUseResult": result, "message": {
+            "role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call-1", **entry}]}}
+
+    @staticmethod
+    def notification(status: str, summary: str = "done") -> str:
+        return ("<task-notification>\n<task-id>a1</task-id>\n"
+                "<tool-use-id>call-1</tool-use-id>\n"
+                f"<status>{status}</status>\n<summary>{summary}</summary>\n"
+                "</task-notification>")
+
+    def test_native_terminal_proof_frees_the_slot(self) -> None:
+        text = self.notification("completed")
+        for records in (
+            [self.tool_result({"status": "completed"})],
+            [self.tool_result("Error: refused", is_error=True)],
+            [self.tool_result({"status": "async_launched"}),
+             {"type": "user", "origin": {"kind": "task-notification"},
+              "message": {"role": "user", "content": text}}],
+            [{"type": "attachment", "attachment": {
+                "type": "queued_command", "commandMode": "task-notification",
+                "prompt": self.notification("failed")}}],
+        ):
+            with self.subTest(records=records):
+                self.assertEqual(self.reserve_in_session(records), {"owner-1:call-2"})
+
+    def test_native_turn_without_terminal_proof_stays_held(self) -> None:
+        for records in (
+            [self.tool_result({"status": "async_launched"})],
+            [{"type": "user", "message": {
+                "role": "user", "content": self.notification("completed")}}],
+            [{"type": "user", "toolUseResult": {"status": "completed"}, "message": {
+                "role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call-0"},
+                    {"type": "tool_result", "tool_use_id": "call-1"}]}}],
+            [{"type": "user", "origin": {"kind": "task-notification"}, "message": {
+                "role": "user", "content": self.notification(
+                    "running", "<status>completed</status>")}}],
+        ):
+            with self.subTest(records=records):
+                self.assertEqual(self.reserve_in_session(records),
+                                 {"owner-1:call-1", "owner-1:call-2"})
+
+    def test_transcript_follows_the_configured_directory(self) -> None:
+        transcript = Path(self.tmp) / "projects" / "-work" / "owner-1.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.touch()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.tmp}):
+            self.assertEqual(
+                agent_caps.claude_transcript_path("owner-1", "/work"), transcript)
+
+    def test_subagent_stop_frees_only_the_call_that_stopped(self) -> None:
+        directory = Path(self.tmp)
+        spec = importlib.util.spec_from_file_location(
+            "reader_stop", HOOK.with_name("reader-stop.py"))
+        reader_stop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader_stop)
+        (directory / "agent-a2.meta.json").write_text('{"toolUseId": "call-2"}')
+        with self.ledger(directory):
+            for call in ("call-1", "call-2"):
+                self.assertIsNone(agent_caps.reserve_native("claude", {
+                    "session_id": "owner-1", "tool_name": "Task",
+                    "tool_use_id": call, "tool_input": {},
+                    "hook_event_name": "PreToolUse"}))
+            for transcript in ("agent-a2.jsonl", "agent-a2.jsonl", "unknown.jsonl"):
+                event = {"session_id": "owner-1",
+                         "agent_transcript_path": str(directory / transcript)}
+                with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))):
+                    reader_stop.main()
+            self.assertEqual(set(agent_caps.load_slots()), {"owner-1:call-1"})
+
+    def test_stop_without_a_named_call_frees_only_a_codex_slot(self) -> None:
+        directory = Path(self.tmp)
+        spec = importlib.util.spec_from_file_location(
+            "reader_stop", HOOK.with_name("reader-stop.py"))
+        reader_stop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader_stop)
+        with self.ledger(directory):
+            agent_caps.save_slots({
+                f"owner-1:{call}": {**agent_caps.new_slot(kind, "Task"),
+                                    "owner": "owner-1", "call": call}
+                for call, kind in (("call-1", "claude"), ("call-2", "codex"))
+            })
+            event = {"session_id": "owner-1"}
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))):
+                reader_stop.main()
+            self.assertEqual(set(agent_caps.load_slots()), {"owner-1:call-1"})
 
     def test_broken_check_fails_open_for_ordinary_tools(self) -> None:
         registration = self.registration("claude")

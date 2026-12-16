@@ -47,7 +47,8 @@ NATIVE_FREE = {
 NATIVE_DENIED = {
     "claude": {"TeamCreate", "SendMessage"},
 }
-TRANSCRIPT_TAIL_BYTES = 1024 * 1024
+TERMINAL_STATUSES = {"completed", "failed", "killed", "stopped"}
+NOTIFICATION_FIELD = re.compile(r"<(tool-use-id|status)>([^<]*)</\1>")
 CALLBACK_SCRIPTS = {"claude-parity.py", "agent-cap-hook.py"}
 SCRIPT_RUNNER = re.compile(r"(?:python(?:\d+(?:\.\d+)*)?|uv|bash|sh|zsh)")
 
@@ -279,50 +280,99 @@ def native_owner(event: dict) -> str:
     return ""
 
 
-def claude_transcript_path(session_id: str, cwd: str, root: Path | None = None) -> Path | None:
-    """Locate the parent transcript holding this session's tool results."""
-    if not re.fullmatch(r"[\w-]+", session_id) or not cwd.startswith("/"):
+def claude_transcript_path(
+    session_id: str, cwd: str, transcript: str = "",
+) -> Path | None:
+    """Locate the parent transcript holding this session's tool results.
+
+    The hook event names it. Without that, derive it from the config directory,
+    which `CLAUDE_CONFIG_DIR` can move away from `~/.claude`.
+    """
+    if not re.fullmatch(r"[\w-]+", session_id):
         return None
+    given = Path(transcript)
+    if given.name == f"{session_id}.jsonl" and given.is_file():
+        return given
     slug = "-" + cwd.lstrip("/").replace("/", "-")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+    if not cwd.startswith("/") or not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
         return None
-    base = root if root is not None else Path.home() / ".claude" / "projects"
-    candidate = base / slug / f"{session_id}.jsonl"
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = Path(config) if config else Path.home() / ".claude"
+    candidate = base / "projects" / slug / f"{session_id}.jsonl"
     return candidate if candidate.is_file() else None
 
 
+def task_notification(record: dict) -> str:
+    """Return a task notification that the harness itself wrote, or "".
+
+    Only the harness sets these markers, so pasted notification text does not
+    count.
+    """
+    origin, attachment = record.get("origin"), record.get("attachment")
+    message = record.get("message")
+    text = None
+    if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+        text = message.get("content") if isinstance(message, dict) else None
+    elif (isinstance(attachment, dict)
+          and attachment.get("commandMode") == "task-notification"):
+        text = attachment.get("prompt")
+    if not isinstance(text, str) or not text.startswith("<task-notification>"):
+        return ""
+    return text
+
+
+def finished_calls(record: dict) -> set[str]:
+    """Return the tool calls whose agent turn this record proves ended.
+
+    A background agent returns a tool result at launch, so a result alone does
+    not prove the turn ended.
+    """
+    notification = task_notification(record)
+    if notification:
+        # The summary and result that follow are agent-written text.
+        fields = dict(NOTIFICATION_FIELD.findall(notification.split("<summary>")[0]))
+        if fields.get("status") in TERMINAL_STATUSES:
+            return {fields.get("tool-use-id", "")}
+        return set()
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if record.get("type") != "user" or not isinstance(content, list):
+        return set()
+    entries = [entry for entry in content
+               if isinstance(entry, dict) and entry.get("type") == "tool_result"]
+    result = record.get("toolUseResult")
+    # The record holds one status, so it cannot speak for several results.
+    completed = (len(entries) == 1 and isinstance(result, dict)
+                 and result.get("status") == "completed")
+    return {
+        entry.get("tool_use_id", "") for entry in entries
+        if completed or entry.get("is_error") is True
+    }
+
+
 def proven_terminal_calls(path: Path, calls: set[str]) -> set[str]:
-    """Outstanding native calls with a tool result in the transcript tail."""
+    """Outstanding native calls that the transcript proves ended."""
+    needles = [call.encode() for call in calls]
+    proven: set[str] = set()
     try:
-        size = path.stat().st_size
         with path.open("rb") as stream:
-            start = max(0, size - TRANSCRIPT_TAIL_BYTES)
-            if start:
-                stream.seek(start - 1)
-                if stream.read(1) != b"\n":
-                    stream.readline()
-            tail = stream.read()
+            for line in stream:
+                if not any(needle in line for needle in needles):
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    proven.update(finished_calls(record) & calls)
     except OSError:
         return set()
-    proven = set()
-    for line in tail.split(b"\n"):
-        if not line or not any(call.encode() in line for call in calls):
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        message = record.get("message") if isinstance(record, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        entries = content if isinstance(content, list) else [content]
-        for entry in entries:
-            if (isinstance(entry, dict) and entry.get("type") == "tool_result"
-                    and entry.get("tool_use_id") in calls):
-                proven.add(entry["tool_use_id"])
     return proven
 
 
-def reconcile_native(slots: dict, backend: str, owner: str, cwd: str) -> dict:
+def reconcile_native(
+    slots: dict, backend: str, owner: str, cwd: str, transcript: str = "",
+) -> dict:
     """Drop native reservations whose turn provably ended in the transcript."""
     if backend != "claude":
         return slots
@@ -331,7 +381,7 @@ def reconcile_native(slots: dict, backend: str, owner: str, cwd: str) -> dict:
                and slot.get("call")}
     if not pending:
         return slots
-    path = claude_transcript_path(owner, cwd)
+    path = claude_transcript_path(owner, cwd, transcript)
     if path is None:
         return slots
     done = proven_terminal_calls(path, pending)
@@ -369,6 +419,7 @@ def reserve_native(backend: str, event: dict) -> str | None:
             return "This request already holds an agent slot."
         slots = reconcile_native(
             slots, backend, owner, str(args.get("cwd") or event.get("cwd") or ""),
+            str(event.get("transcript_path") or ""),
         )
         refusal = slot_refusal(backend, caps, slots, workers=WORKERS)
         if refusal:
