@@ -6,9 +6,10 @@ Two engines report `Finding`s:
 - this module matches the source of style, markup and component files
 - `ui_page_checks` renders an HTML file or URL and measures the page
 
-`--hook` is a PostToolUse hook for Edit and Write. It reports each finding once per
-session and file, and again only after it went away and came back. The only state
-is `$XDG_STATE_HOME/ui-detect/<session>.json`, owned by the hook
+`--hook` takes the PostToolUse event of an edit: Claude registers it, the OpenCode
+plugin calls it. It reports each finding once per session and file, and again when
+it occurs in more places or came back after going away. The only state is
+`$XDG_STATE_HOME/ui-detect/<session>.json`, owned by the hook
 
 `ui_detect.py TARGET...` checks files and URLs by hand. It exits 0 when clean, 1
 with findings and 2 when a check could not run
@@ -25,7 +26,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -33,9 +34,15 @@ sys.path.insert(0, str(Path(__file__).parent))
 STYLE_SUFFIXES = {".css", ".scss", ".sass", ".less"}
 PAGE_SUFFIXES = {".html", ".htm"}
 MARKUP_SUFFIXES = PAGE_SUFFIXES | {".jsx", ".tsx", ".vue", ".svelte", ".astro"}
-GENERATED_DIRS = {"node_modules", "dist", "build", "vendor", "external", ".git"}
+# Build output, third-party code and test data: not an interface anyone designs
+GENERATED_DIRS = {
+    "node_modules", "dist", "build", "vendor", "external", ".git",
+    "testdata", "fixtures", "__fixtures__", "__snapshots__",
+}
 MAX_SOURCE_BYTES = 1_000_000
 MAX_REPORTED = 20
+# Page text ends up in the agent's context, so each field is bounded
+MAX_FIELD_CHARS = 200
 EM_DASH_LIMIT = 8
 MIN_FONT_PX = 12
 ROOT_FONT_PX = 16
@@ -69,16 +76,20 @@ class Finding:
     message: str
     location: str = ""
     evidence: str = ""
+    count: int = 1
 
     @property
     def key(self) -> str:
         """Identity that survives moved lines."""
-        return f"{self.rule}|{self.evidence or self.location}"
+        where = "" if self.location.startswith("line ") else self.location
+        return f"{self.rule}|{where}|{self.evidence}"
 
     def __str__(self) -> str:
         where = f" [{self.location}]" if self.location else ""
-        quote = f": `{self.evidence}`" if self.evidence else ""
-        return f"- {self.rule}{where} {self.message}{quote}"
+        quote = f": `{self.evidence[:MAX_FIELD_CHARS]}`" if self.evidence else ""
+        places = f" ({self.count} places)" if self.count > 1 else ""
+        message = self.message[:MAX_FIELD_CHARS]
+        return f"- {self.rule}{where[:MAX_FIELD_CHARS]} {message}{places}{quote}"
 
 
 # (rule, message, pattern) checked on every line
@@ -140,7 +151,7 @@ def block_problems(
     selector: str, block: dict[str, str]
 ) -> Iterator[tuple[str, str, str]]:
     """Yield (rule, message, evidence) for declarations that only clash together."""
-    radius = re.match(r"([\d.]+)(px|rem|em)", block.get("border-radius", ""))
+    radius = re.match(r"(\d*\.?\d+)(px|rem|em)", block.get("border-radius", ""))
     radius_px = to_px(*radius.groups()) if radius else 0
     if LARGE_RADIUS_PX <= radius_px < PILL_RADIUS_PX:
         yield "large-radius", "very large corner radius", block["border-radius"]
@@ -173,10 +184,10 @@ def value_problems(block: dict[str, str]) -> Iterator[tuple[str, str, str]]:
     family = block.get("font-family", "").split(",")[0].strip().strip("'\"")
     if family.lower() in DEFAULT_FONTS:
         yield "default-font", "a generator's default font, keep only if chosen", family
-    size = re.match(r"([\d.]+)(px|rem)\b", block.get("font-size", ""))
+    size = re.match(r"(\d*\.?\d+)(px|rem)\b", block.get("font-size", ""))
     if size and 0 < to_px(*size.groups()) < MIN_FONT_PX:
         yield "tiny-text", f"text under {MIN_FONT_PX}px", block["font-size"]
-    tracking = re.match(r"(-[\d.]+)em", block.get("letter-spacing", ""))
+    tracking = re.match(r"(-\d*\.?\d+)em", block.get("letter-spacing", ""))
     if tracking and float(tracking[1]) <= CRUSHED_TRACKING_EM:
         yield "crushed-tracking", "crushed letter spacing", block["letter-spacing"]
     for value in block.values():
@@ -185,6 +196,22 @@ def value_problems(block: dict[str, str]) -> Iterator[tuple[str, str, str]]:
         colors = re.findall(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", value)
         if any(map(is_purple, colors)) or re.search(r"\b(purple|violet)\b", value):
             yield "purple-gradient", "default purple gradient", value
+
+
+def merged(findings: list[Finding]) -> list[Finding]:
+    """Join findings with one identity, adding their counts and source lines."""
+    joined: dict[str, Finding] = {}
+    for finding in findings:
+        first = joined.get(finding.key)
+        if not first:
+            joined[finding.key] = finding
+            continue
+        location = first.location
+        if finding.location.startswith("line "):
+            location += ", " + finding.location.removeprefix("line ")
+        count = first.count + finding.count
+        joined[finding.key] = replace(first, location=location, count=count)
+    return list(joined.values())
 
 
 def check_source(text: str, suffix: str) -> list[Finding]:
@@ -210,8 +237,20 @@ def check_source(text: str, suffix: str) -> list[Finding]:
         dashes = code.count("—") + code.count("&mdash;")
         if dashes >= EM_DASH_LIMIT:
             findings.append(Finding("em-dashes", f"{dashes} em dashes in the copy"))
-    # One report per rule and evidence: repeats add length, not information
-    return list({finding.key: finding for finding in findings}.values())
+    return merged(findings)
+
+
+def report_lines(findings: list[Finding]) -> list[str]:
+    """Format findings, one line for all that share a rule and a selector."""
+    groups: dict[tuple[str, str], list[Finding]] = {}
+    for finding in findings:
+        # Without a location, as for script errors, each one is its own problem
+        place = finding.location or finding.evidence
+        groups.setdefault((finding.rule, place), []).append(finding)
+    return [
+        f"{first}" + (f" (+{len(rest)} more like it)" if rest else "")
+        for first, *rest in groups.values()
+    ]
 
 
 def check_target(target: str) -> tuple[list[Finding], list[str]]:
@@ -258,20 +297,26 @@ def is_generated(path: Path, cwd: Path) -> bool:
     return bool({"node_modules", ".git"} & set(path.parts))
 
 
-def load_seen(record: Path) -> dict[str, list[str]]:
-    """Read the reported keys. A missing or damaged record only repeats reports."""
+def load_seen(record: Path) -> dict:
+    """Read what was reported. A missing or damaged record only repeats reports."""
     try:
-        return json.loads(record.read_text())
-    except (FileNotFoundError, ValueError):
+        seen = json.loads(record.read_text())
+    except (OSError, ValueError):
         return {}
+    return seen if isinstance(seen, dict) else {}
 
 
-def save_seen(record: Path, seen: dict[str, list[str]]) -> None:
+def save_seen(record: Path, seen: dict) -> None:
     """Replace the record atomically, because parallel sub-agents share it."""
     record.parent.mkdir(parents=True, exist_ok=True)
     partial = record.with_name(f"{record.name}.{os.getpid()}")
     partial.write_text(json.dumps(seen))
     partial.replace(record)
+
+
+def note_key(note: str) -> str:
+    """Identity of a note. A changed number alone is not news."""
+    return "note|" + re.sub(r"\d+", "N", note)
 
 
 def hook_report(event: dict) -> str:
@@ -288,27 +333,31 @@ def hook_report(event: dict) -> str:
     findings, notes = check_target(str(path))
     record = state_file(event.get("session_id", ""))
     seen = load_seen(record)
-    old = set(seen.get(str(path), []))
-    fresh = [finding for finding in findings if finding.key not in old]
-    new_notes = [note for note in notes if f"note|{note}" not in old]
-    keys = [f.key for f in findings] + [f"note|{note}" for note in notes]
+    old = seen.get(str(path))
+    old = old if isinstance(old, dict) else {}
+    fresh = [f for f in findings if f.count > old.get(f.key, 0)]
+    new_notes = [note for note in notes if note_key(note) not in old]
+    keys = {f.key: f.count for f in findings} | {note_key(n): 1 for n in notes}
     if any(note.startswith(NOT_RUN) for note in notes):
         # What was not checked did not go away
-        keys = sorted(old.union(keys))
+        keys = old | keys
     seen[str(path)] = keys
-    save_seen(record, seen)
+    try:
+        save_seen(record, seen)
+    except OSError as error:
+        new_notes.append(f"these findings will repeat, state not saved: {error}")
     if not fresh and not new_notes:
         return ""
+    advice = "Fix each, or say why the design chose it. " if fresh else ""
+    shown = report_lines(fresh)
     lines = [
         f"UI DETECT {path}: {len(fresh)} new, {len(findings) - len(fresh)} reported "
-        "before. Fix each, or say why the design chose it. A clean scan is not a "
-        "design review",
-        *map(str, fresh[:MAX_REPORTED]),
+        f"before. {advice}A clean scan is not a design review",
+        *shown[:MAX_REPORTED],
     ]
-    if len(fresh) > MAX_REPORTED:
-        by_hand = f"python3 {Path(__file__)} {path}"
-        lines.append(f"- {len(fresh) - MAX_REPORTED} more, list all: {by_hand}")
-    return "\n".join(lines + [f"- {note}" for note in new_notes])
+    if len(shown) > MAX_REPORTED or len(shown) < len(fresh):
+        lines.append(f"- list every one: python3 {Path(__file__)} {path}")
+    return "\n".join(lines + [f"- {note[:MAX_FIELD_CHARS]}" for note in new_notes])
 
 
 def run_hook() -> int:

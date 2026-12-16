@@ -125,6 +125,13 @@ class SourceTest(unittest.TestCase):
 
         self.assertEqual(rules(check_source(text, ".tsx")), {"zoom-disabled"})
 
+    def test_repeats_are_counted_and_bad_numbers_skipped(self) -> None:
+        text = ".a{text-align:justify}\n.b{text-align:justify}\n.c{font-size:..px}"
+
+        [finding] = check_source(text, ".css")
+
+        self.assertEqual(finding.count, 2)
+
     def test_copy_is_checked_in_markup_only(self) -> None:
         text = "<p>Supercharge your day" + " — " * 8 + "</p>"
 
@@ -223,6 +230,26 @@ class PageTest(unittest.TestCase):
                 if not killed_parent:
                     self.assertIn("no result in 8 s", output)
 
+    def test_highlights_and_named_controls_are_not_faults(self) -> None:
+        findings, _ = self.check(
+            '<body style="margin: 24px"><p>A <mark>marked</mark> word</p>'
+            '<input type="submit" style="height: 30px">'
+            '<button style="padding: 8px 16px"><svg width="24" height="24">'
+            "<title>Close</title></svg></button>"
+        )
+
+        self.assertEqual(rules(findings) & {"cramped-padding", "unnamed-control"}, set())
+
+    def test_blocked_remote_resources_are_named_not_blamed(self) -> None:
+        findings, notes = self.check(
+            '<script src="https://cdn.example/lib.js"></script>'
+            '<img src="https://img.example/a.png" alt="a">'
+            "<script>lib.start()</script>"
+        )
+
+        self.assertEqual(rules(findings) & {"script-error", "broken-image"}, set())
+        self.assertIn("cdn.example, img.example", notes[0])
+
     def test_clean_page_has_no_findings(self) -> None:
         self.assertEqual(self.check(CLEAN_PAGE), ([], []))
 
@@ -262,11 +289,53 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.edit("a.css", ".a {}"), "")
         self.assertIn("justified-text", self.edit("a.css", bad))
 
+    def test_another_place_with_the_same_fault_is_reported(self) -> None:
+        one = ".a{text-align:justify}"
+        self.edit("a.css", one)
+
+        self.assertIn("(2 places)", self.edit("a.css", one + "\n.b" + one[2:]))
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "needs Python Playwright and Chromium")
+    def test_a_second_bad_element_with_the_same_tag_is_reported(self) -> None:
+        pale = '<p style="color: #ccc">{}</p>'
+        self.edit("a.html", pale.format("First"))
+
+        report = self.edit("a.html", pale.format("First") + pale.format("Second"))
+
+        self.assertIn("`Second`", report)
+        self.assertNotIn("`First`", report)
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "needs Python Playwright and Chromium")
+    def test_like_elements_share_a_line(self) -> None:
+        pale = '<p style="color: #ccc">{}</p>'
+
+        report = self.edit("a.html", "".join(map(pale.format, "abc")))
+
+        self.assertEqual(report.count("low-contrast"), 1)
+        self.assertIn("(+2 more like it)", report)
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "needs Python Playwright and Chromium")
+    def test_a_second_identical_element_is_reported(self) -> None:
+        button = '<button class="icon" style="width: 30px; height: 30px"></button>'
+        self.edit("a.html", button)
+
+        self.assertIn("(2 places)", self.edit("a.html", button * 2))
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "needs Python Playwright and Chromium")
+    def test_a_second_script_error_is_not_hidden_by_the_first(self) -> None:
+        page = "<script>first()</script>{}"
+        self.edit("a.html", page.format("<script>second()</script>"))
+
+        report = self.edit("a.html", page.format("<script>third()</script>"))
+
+        self.assertIn("third is not defined", report)
+
     def test_damaged_state_does_not_stop_checks(self) -> None:
         self.edit("a.css", ".a {}")
-        (self.root / "state" / "ui-detect" / "s.json").write_text("{}}")
-
-        self.assertIn("justified-text", self.edit("a.css", ".a{text-align:justify}"))
+        record = self.root / "state" / "ui-detect" / "s.json"
+        for damaged in ("{}}", "[]"):
+            record.write_text(damaged)
+            self.assertIn("justified-text", self.edit("a.css", ".a{text-align:justify}"))
 
     def test_project_under_a_generated_name_is_checked(self) -> None:
         self.root = self.root / "build"
