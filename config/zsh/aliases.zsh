@@ -85,7 +85,7 @@ J_IGNORE=(
   "bin/"
 )
 if [[ $OSTYPE == darwin* ]]; then
-  J_IGNORE+=(".local" "Library" ".espressif" ".codex" ".claude")
+  J_IGNORE+=(".local" "Library" ".espressif" ".codex" ".claude" ".copilot")
   J_DEFAULT=("$HOME")
 else
   J_IGNORE+=("qmk_config" "simulators/" "fdroid/" "SteamLibrary" "FamilyStorage" "fdroiddata" "home-bulk" "grass-maps-worktrees" "craft-review" "gm-review-snapshots" "t-0026-evidence" ".Trash-1000")
