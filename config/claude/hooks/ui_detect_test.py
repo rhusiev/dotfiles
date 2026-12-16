@@ -17,7 +17,8 @@ from pathlib import Path
 HOOKS = Path(__file__).parent
 sys.path.insert(0, str(HOOKS))
 
-from ui_detect import check_source, check_target  # noqa: E402
+from ui_detect import check_target  # noqa: E402
+from ui_source_checks import check_source  # noqa: E402
 
 HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 
@@ -252,6 +253,27 @@ class PageTest(unittest.TestCase):
 
     def test_clean_page_has_no_findings(self) -> None:
         self.assertEqual(self.check(CLEAN_PAGE), ([], []))
+
+
+class CommandTest(unittest.TestCase):
+    def test_exit_status_tells_clean_findings_and_not_run_apart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for name, content, expected in (
+                ("clean.css", ".a {}", 0),
+                ("bad.css", ".a { text-align: justify }", 1),
+                ("gone.css", None, 2),
+            ):
+                path = Path(directory) / name
+                if content:
+                    path.write_text(content)
+
+                result = subprocess.run(
+                    [sys.executable, str(HOOKS / "ui_detect.py"), str(path)],
+                    capture_output=True,
+                    check=False,
+                )
+
+                self.assertEqual(result.returncode, expected, name)
 
 
 class HookTest(unittest.TestCase):
