@@ -93,16 +93,6 @@
             "command": "\"$HOME/.config/claude/hooks/session-start.py\" || echo 'PLAN HOOK FAILED - resolver missing or crashed, treat as NO ACTIVE PLAN'"
           }
         ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ ! -f '/Users/rhusiev/.claude/skills/impeccable/scripts/impeccable' ] || '/Users/rhusiev/.claude/skills/impeccable/scripts/impeccable' hook",
-            "timeout": 5,
-            "statusMessage": "Preparing build session"
-          }
-        ]
       }
     ],
     "PostToolUse": [
@@ -123,17 +113,6 @@
             "command": "python3 \"$HOME/.config/claude/hooks/escalation-notify.py\""
           }
         ]
-      },
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ ! -f '/Users/rhusiev/.claude/skills/impeccable/scripts/impeccable' ] || '/Users/rhusiev/.claude/skills/impeccable/scripts/impeccable' hook",
-            "timeout": 5,
-            "statusMessage": "Checking UI changes"
-          }
-        ]
       }
     ],
     "SubagentStop": [
@@ -142,18 +121,6 @@
           {
             "type": "command",
             "command": "python3 \"$HOME/.config/claude/hooks/reader-stop.py\""
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ ! -f '/Users/rhusiev/.claude/skills/impeccable/scripts/impeccable' ] || '/Users/rhusiev/.claude/skills/impeccable/scripts/impeccable' hook",
-            "timeout": 30,
-            "statusMessage": "Design deep pass"
           }
         ]
       }
@@ -205,5 +172,7 @@
   "autoContinueAtUsageLimit": true,
   "inputNeededNotifEnabled": true,
   "agentPushNotifEnabled": true,
-  "description": "Impeccable design detector: immediate-tier checks after Edit/Write on UI files, full-rule deep pass on Stop."
+  "skillOverrides": {
+    "impeccable": "off"
+  }
 }
