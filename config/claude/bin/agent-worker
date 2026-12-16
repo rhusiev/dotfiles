@@ -4,7 +4,7 @@
 init NAME --backend claude|codex|opencode|copilot --cwd DIR [--model M] [--effort E]
          [--add-dir DIR ...] [--allow-paid]
 send NAME TEXT|@FILE     start one turn detached (new session, or resume the worker's session)
-run NAME TEXT|@FILE      send, then wait: run it in an async shell so its exit notifies you
+run NAME TEXT|@FILE [--keep-unread]  send, wait and print; optionally require a later `last`
 status NAME              print the status record and whether a turn is running
 last NAME                print the final message of the latest turn in full
 wait NAME [--timeout S]  block until the running turn ends, then print `last`
@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -66,6 +67,17 @@ POLL_S = 5.0
 SESSION_WAIT_S = 90
 
 
+def normalize_model(backend: str, model: str) -> str:
+    """Translate human 5.x Claude IDs to the runtime's hyphenated IDs."""
+    if backend != "claude":
+        return model
+    return re.sub(
+        r"^(claude-[a-z-]+-\d+)\.(\d+)$",
+        r"\1-\2",
+        model,
+    )
+
+
 def binary(backend: str) -> str:
     env = os.environ.get(f"AGENT_WORKER_{backend.upper()}")
     if env:
@@ -82,6 +94,7 @@ def binary(backend: str) -> str:
 
 def check_model(cfg: dict) -> None:
     """Enforce each backend's approved model and effort before launch."""
+    cfg["model"] = normalize_model(cfg["backend"], cfg.get("model") or "")
     if cfg["backend"] == "copilot":
         if cfg.get("model") != QWEN4_MODEL or cfg.get("effort") != "high":
             sys.exit(f"The Copilot worker only supports {QWEN4_MODEL} at High")
@@ -377,7 +390,7 @@ def print_turn_error(d: Path, n: int, error: str) -> None:
         print(log.read_text(errors="replace")[-3000:])
 
 
-def cmd_last(a: argparse.Namespace) -> int:
+def cmd_last(a: argparse.Namespace, *, acknowledge: bool = True) -> int:
     d, cfg = worker(a.name)
     n = turn_number(d)
     finished = not turn_pid(d)
@@ -386,7 +399,8 @@ def cmd_last(a: argparse.Namespace) -> int:
     if n and finished:
         if info["session_id"] and not session_of(d):
             write_atomically(d / "session_id", info["session_id"].encode())
-        (d / f"read-{n}").touch()
+        if acknowledge:
+            (d / f"read-{n}").touch()
     if info["error"]:
         print_turn_error(d, n, info["error"])
         if cfg["backend"] == "copilot" and finished:
@@ -402,7 +416,7 @@ def cmd_wait(a: argparse.Namespace) -> int:
     if turn_pid(d):
         print(f"{a.name}: still running after {a.timeout:.0f} s")
         return 1
-    return cmd_last(a)
+    return cmd_last(a, acknowledge=not getattr(a, "keep_unread", False))
 
 
 def cmd_run(a: argparse.Namespace) -> int:
@@ -445,7 +459,11 @@ def main() -> int:
     i.add_argument("name")
     i.add_argument("--backend", choices=sorted(WORKER_BACKENDS), required=True)
     i.add_argument("--cwd", required=True)
-    i.add_argument("--model", default="")
+    i.add_argument(
+        "--model",
+        default="",
+        help="runtime model ID; Claude 5.x dotted IDs are normalized to hyphenated IDs",
+    )
     i.add_argument("--effort", default="high")
     i.add_argument("--add-dir", action="append", default=[])
     i.add_argument("--allow-paid", action="store_true",
@@ -456,6 +474,10 @@ def main() -> int:
         s.add_argument("text")
         s.add_argument("--force", action="store_true")
     sub.choices["run"].add_argument("--timeout", type=float, default=43200)
+    sub.choices["run"].add_argument(
+        "--keep-unread", action="store_true",
+        help="keep the result unread until the coordinator calls last or wait",
+    )
     for c in ("status", "last", "stop"):
         sub.add_parser(c).add_argument("name")
     w = sub.add_parser("wait")

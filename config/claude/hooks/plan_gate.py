@@ -17,7 +17,6 @@ from pathlib import Path
 from instruction_state import (
     RUNTIMES,
     add_coverage,
-    artifact_path,
     metadata_matches,
     native_view_request,
     read_key,
@@ -29,6 +28,7 @@ from instruction_state import (
 )
 from plan_state import disarm_gate, gate_path, load_gate, plan_for, write_atomically
 from plan_decisions import compare as compare_decisions
+from task_topics import skill_path
 
 COPILOT_CHUNK_BYTES = 15_000
 PLAN_MAX_BYTES = 56_000
@@ -93,10 +93,9 @@ def is_instruction_read(event: dict, path: Path) -> bool:
     path = path.resolve()
     for runtime in RUNTIMES:
         for source in sources(runtime, event.get("cwd")):
-            diff = artifact_path(event, runtime, source, "diff").resolve()
-            if path in (source.resolve(), diff):
+            if path == source.resolve():
                 return True
-    return False
+    return path == skill_path("session").resolve()
 
 
 def is_bound_regular_plan(session_id: str, plan: Path) -> bool:

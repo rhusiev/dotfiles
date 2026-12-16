@@ -15,6 +15,7 @@ import desktop_proof
 
 SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
+OWNER_LOOKUP_MAX_AGE_S = 60
 WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
 DESKTOP_TRANSCRIPT_BYTES = 8 * TRANSCRIPT_TAIL_BYTES
 DESKTOP_SCAN_BUDGET_S = 2
@@ -468,6 +469,48 @@ def consumed_send(slot: dict) -> str | None:
     return dispatch[0]
 
 
+def fresh_owner_lookup(owner: str, target: str) -> bool:
+    """Verify the sender's latest host self-lookup for this new report only."""
+    sender = owner.removeprefix("copilot-")
+    if not SESSION_ID.fullmatch(sender) or sender == target:
+        return False
+    events = desktop_events(desktop_records(sender, TRANSCRIPT_TAIL_BYTES))
+    for record, data in reversed(events):
+        if record.get("type") != "tool.execution_start":
+            continue
+        if data.get("toolName") in {"get_session", "get_sessions_status"}:
+            break
+    else:
+        return False
+    call = data.get("toolCallId")
+    if (data.get("toolName") != "get_session" or not isinstance(call, str) or not call
+            or data.get("arguments") != {"project_session_id": sender}):
+        return False
+    pair = [(event, body) for event, body in events
+            if body.get("toolCallId") == call
+            and event.get("type") in {"tool.execution_start", "tool.execution_complete"}]
+    if (len(pair) != 2 or pair[0][0] is not record
+            or pair[1][0].get("type") != "tool.execution_complete"):
+        return False
+    end, result = pair[1]
+    started, finished = desktop_time(record), desktop_time(end)
+    now = time.time()
+    if (started is None or finished is None
+            or not now - OWNER_LOOKUP_MAX_AGE_S <= started <= finished <= now
+            or result.get("success") is not True or result.get("error") is not None):
+        return False
+    payload = result.get("result")
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+        return False
+    try:
+        row = json.loads(payload["content"])
+    except ValueError:
+        return False
+    return (isinstance(row, dict) and row.get("id") == sender
+            and row.get("creator_session_id") == target
+            and row.get("coordinating_creator_session_id") == target)
+
+
 def coordinator_report(slot: dict, parents: dict, snapshots: dict) -> bool:
     """Prove the return route from host receipts or status, never message text."""
     sender = slot["owner"].removeprefix("copilot-")
@@ -606,6 +649,8 @@ def reserve(event: dict) -> str | None:
         else:
             candidate = {**agent_caps.new_slot("copilot", tool), "owner": owner,
                          "call": call, "target": target, "agent": agent, "position": {}}
+            if target and fresh_owner_lookup(owner, target):
+                candidate["to_coordinator"] = True
             counted = copilot_capacity({**remaining, key: candidate})
             adds_worker = key in counted
             counted.pop(key, None)

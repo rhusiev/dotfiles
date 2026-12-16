@@ -542,10 +542,7 @@ export function checkpointTail(messages: unknown[]): Buffer {
   return Buffer.concat(chunks)
 }
 
-/**
- * The digest line naming the global instruction files. The digest comparison is
- * what lets a session skip re-reading its own injected instructions.
- */
+/** Report drift between entry points. The Python checker verifies reads. */
 export async function instructionsLine(sessionID: string): Promise<string> {
   const digests = INSTRUCTION_FILES.map((file) => `${file.split(path.sep).slice(-2).join("/")}: ${digest(file)}`)
   const digestsSeen = new Set(INSTRUCTION_FILES.map((file) => digest(file)))
@@ -556,7 +553,7 @@ export async function instructionsLine(sessionID: string): Promise<string> {
   const verdict =
     previous !== null && previous !== current
       ? "CHANGED since this session started - re-read it"
-      : "unchanged - already in your context, do not re-read"
+      : "observed digest unchanged - see the separate freshness status"
   return (
     `GLOBAL INSTRUCTIONS: ${INSTRUCTION_FILES.join(" or ")} - whichever you are (blake2b ${digests.join("/")}), ` +
     `${same ? "copies agree" : "check drift"}${drift}, ${verdict}`

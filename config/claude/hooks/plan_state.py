@@ -223,11 +223,8 @@ def mark_seen(session_id: str) -> None:
 def remember_instructions(session_id: str, current: str) -> str | None:
     """Record the instruction-file digest this session was last told about.
 
-    The global instruction file is already injected into context by the host on
-    every session, so re-reading 34 kilobytes of it on each compaction buys
-    almost nothing. What it does buy is catching an edit made mid-session - and
-    that is a digest comparison, not a read. This remembers the digest so the
-    header can say "unchanged" and spare the read.
+    This comparison detects drift for the header. Only instruction_state
+    verifies that the host returned the current contents.
 
     Args:
         session_id: Session to remember against

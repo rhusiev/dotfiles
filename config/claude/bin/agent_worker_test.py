@@ -291,6 +291,24 @@ class AgentWorkerTest(unittest.TestCase):
                 config, directory, 2, "work",
             ))
 
+    def test_claude_dotted_model_id_is_normalized(self) -> None:
+        self.caps.write_text(json.dumps({"claude": 1}))
+        code, _, error = self.run_cli(
+            "init", "cl", "--backend", "claude", "--cwd", str(self.cwd),
+            "--model", "claude-opus-5.5", "--effort", "high",
+        )
+        self.assertEqual(code, 0, error)
+        config = json.loads((self.workers / "cl" / "config.json").read_text())
+        self.assertEqual(config["model"], "claude-opus-5-5")
+        with mock.patch.dict(os.environ, {"AGENT_WORKER_CLAUDE": "fixture-claude"}):
+            command = self.module.turn_command(config, self.workers / "cl", 1, "work")
+        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-5")
+
+    def test_edited_claude_config_is_normalized_before_launch(self) -> None:
+        config = {"backend": "claude", "model": "claude-sonnet-5.5", "effort": "high"}
+        self.module.check_model(config)
+        self.assertEqual(config["model"], "claude-sonnet-5-5")
+
     def test_empty_ledger_denies_admission(self) -> None:
         self.assertEqual(self.init()[0], 0)
         (self.base / "slots.json").write_text("")

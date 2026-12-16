@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 from unittest import mock
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 import instruction_state as state
 
@@ -39,7 +39,6 @@ class InstructionStateTest(unittest.TestCase):
             "cwd": str(self.root),
             "tool_name": "Edit",
             "tool_input": {"file_path": str(self.root / "output")},
-            "instructions_injected": True,
         }
         for patch in (
             mock.patch.object(state, "ROOT", self.root / "sessions"),
@@ -48,6 +47,25 @@ class InstructionStateTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         state.startup_status(self.event, "claude")
+        self.read_globals(self.event, "claude")
+
+    def read_globals(self, event: dict, runtime: str) -> None:
+        for path in self.files:
+            read = self.read(path, session_id=event["session_id"])
+            if runtime == "copilot":
+                read["tool_response"] = {"resultType": "success", "textResultForLlm": path.read_text()}
+            state.before_tool(read, runtime)
+            state.after_tool(read, runtime)
+
+    def test_startup_injection_does_not_prove_delivery(self) -> None:
+        for runtime in state.RUNTIMES:
+            with self.subTest(runtime=runtime):
+                event = {**self.event, "source": "startup", "instructions_injected": True}
+                state.startup_status(event, runtime)
+                denial = state.before_tool(event, runtime)
+                self.assertEqual(denial["permissionDecision"], "deny")
+                self.read_globals(event, runtime)
+                self.assertIsNone(state.before_tool(event, runtime))
 
     def read(self, path: Path, text: str | None = None, **extra: object) -> dict:
         """Build one paired complete Claude read fixture."""
@@ -65,33 +83,24 @@ class InstructionStateTest(unittest.TestCase):
         self.files[0].write_bytes(b"changed line\nsecond line\n")
         return self.files[0]
 
-    def diff_path(self, runtime: str = "claude") -> Path:
-        """Find the offered diff through the public refusal text."""
-        reason = state.before_tool(self.event, runtime)["permissionDecisionReason"]
-        marker = "read complete diff "
-        self.assertIn(marker, reason)
-        return Path(reason.split(marker, 1)[1].split("\n", 1)[0])
-
-    def test_diff_read_acknowledges_and_refreshes_snapshot(self) -> None:
-        """A complete paired diff read advances the exact source baseline."""
+    def test_diff_read_does_not_advance_the_baseline(self) -> None:
         source = self.change()
-        diff = self.diff_path()
-        self.assertIn("-first line\n+changed line\n", diff.read_text())
+        diff = self.root / "change.diff"
+        diff.write_text("-first line\n+changed line\n")
         event = self.read(diff)
         state.before_tool(event, "claude")
         state.after_tool(event, "claude")
-        self.assertIsNone(state.before_tool(self.event, "claude"))
-        source.write_text("third version\nsecond line\n")
-        self.assertIn("-changed line\n+third version\n", self.diff_path().read_text())
+        reason = state.before_tool(self.event, "claude")["permissionDecisionReason"]
+        self.assertIn(str(source), reason)
+        self.assertIn("unread lines: 1-2", reason)
 
-    def test_truncated_diff_does_not_acknowledge(self) -> None:
+    def test_truncated_read_does_not_acknowledge(self) -> None:
         """Explicit truncation and silently missing bytes both leave the source unread."""
-        self.change()
-        diff = self.diff_path()
+        source = self.change()
         for event in (
-            self.read(diff, truncated=True),
-            self.read(diff, diff.read_text()[:-1]),
-            self.read(diff, is_error=True),
+            self.read(source, truncated=True),
+            self.read(source, source.read_text()[:-1]),
+            self.read(source, is_error=True),
         ):
             state.before_tool(event, "claude")
             state.after_tool(event, "claude")
@@ -100,27 +109,20 @@ class InstructionStateTest(unittest.TestCase):
                 state.fingerprint(self.files[0]),
             )
 
-    def test_second_change_rewrites_diff_from_acknowledged_version(self) -> None:
-        """An unread intermediate version never becomes the diff baseline."""
+    def test_change_during_read_needs_a_new_read(self) -> None:
         source = self.change()
-        diff = self.diff_path()
-        stale = self.read(diff)
+        stale = self.read(source)
         state.before_tool(stale, "claude")
         source.write_text("third version\nsecond line\n")
         state.after_tool(stale, "claude")
-        self.assertEqual(self.diff_path(), diff)
-        self.assertIn("-first line\n+third version\n", diff.read_text())
-        self.assertNotIn("changed line", diff.read_text())
-        event = self.read(diff)
+        self.assertIsNotNone(state.before_tool(self.event, "claude"))
+        event = self.read(source)
         state.before_tool(event, "claude")
         state.after_tool(event, "claude")
         self.assertIsNone(state.before_tool(self.event, "claude"))
 
-    def test_missing_snapshot_reports_full_read_ranges(self) -> None:
-        """Migrated sessions require full coverage and explain outstanding LF records."""
+    def test_changed_source_reports_full_read_ranges(self) -> None:
         source = self.change()
-        for snapshot in state.state_path(self.event, "claude").parent.glob("*.snapshot"):
-            snapshot.unlink()
         event = self.read(source, "changed line\n")
         event["tool_input"].update(offset=1, limit=1)
         state.before_tool(event, "claude")
@@ -133,7 +135,7 @@ class InstructionStateTest(unittest.TestCase):
         state.before_tool(event, "claude")
         state.after_tool(event, "claude")
         source.write_text("next version\n")
-        self.assertIn("read complete diff", state.before_tool(
+        self.assertIn("unread lines: 1", state.before_tool(
             self.event, "claude",
         )["permissionDecisionReason"])
 
@@ -146,24 +148,22 @@ class InstructionStateTest(unittest.TestCase):
             reason,
         )
 
-    def test_diff_read_past_eof_clamps_native_range(self) -> None:
-        """An oversized inclusive native range can acknowledge complete diff bytes."""
+    def test_read_past_eof_clamps_native_range(self) -> None:
         self.event["session_id"] = "copilot-fixture"
         state.startup_status(self.event, "copilot")
-        self.change()
-        diff = self.diff_path("copilot")
-        event = self.native_read(diff, diff.read_text(), [1, 1000])
+        self.read_globals(self.event, "copilot")
+        source = self.change()
+        event = self.native_read(source, source.read_text(), [1, 1000])
         state.before_tool(event, "copilot")
         state.after_tool(event, "copilot")
         self.assertIsNone(state.before_tool(self.event, "copilot"))
 
-    def test_diff_truncated_native_chunk_never_counts(self) -> None:
-        """Missing diff bytes cannot count even with an oversized end line."""
+    def test_truncated_native_chunk_never_counts(self) -> None:
         self.event["session_id"] = "copilot-fixture"
         state.startup_status(self.event, "copilot")
-        self.change()
-        diff = self.diff_path("copilot")
-        event = self.native_read(diff, diff.read_text()[:-2], [1, 1000])
+        self.read_globals(self.event, "copilot")
+        source = self.change()
+        event = self.native_read(source, source.read_text()[:-2], [1, 1000])
         state.before_tool(event, "copilot")
         state.after_tool(event, "copilot")
         self.assertIsNotNone(state.before_tool(self.event, "copilot"))
@@ -175,12 +175,12 @@ class InstructionStateTest(unittest.TestCase):
         barrier = threading.Barrier(len(events))
         original_load = state.load
 
-        def guarded_load(event: dict, runtime: str, startup: bool = False) -> dict:
+        def guarded_load(event: dict, runtime: str) -> dict:
             path = state.state_path(event, runtime).with_suffix(".lock")
             with path.open("a+b") as probe:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return original_load(event, runtime, startup=startup)
+            return original_load(event, runtime)
 
         def invoke(event: dict) -> None:
             barrier.wait(timeout=self.CALLBACK_TIMEOUT_S)
@@ -221,9 +221,11 @@ class InstructionStateTest(unittest.TestCase):
     def test_compaction_recovery_without_state_does_not_bless_disk(self) -> None:
         """Manufactured recovery cannot substitute for a real injection event."""
         adapter = self.copilot_adapter()
-        event = adapter.normalize({"sessionId": "compact-fixture"})
+        transcript = self.root / "events.jsonl"
+        transcript.touch()
+        event = adapter.normalize({"sessionId": "compact-fixture", "transcriptPath": str(transcript)})
         with (
-            mock.patch.object(adapter, "load_hook", return_value=SimpleNamespace()),
+            mock.patch.object(adapter, "load_hook", return_value=mock.Mock()),
             mock.patch.object(adapter, "call_hook", return_value="GLOBAL INSTRUCTIONS: fixture"),
             mock.patch.object(adapter, "recovery_path", return_value=self.root / "recovery.json"),
         ):
@@ -232,14 +234,15 @@ class InstructionStateTest(unittest.TestCase):
         self.assertEqual(observed["loaded"], {})
         self.assertEqual(state.changed_sources(observed, "copilot"), self.files)
 
-    def test_compaction_recovery_preserves_valid_loaded_state(self) -> None:
-        """Existing verified state survives recovery without unnecessary rereads."""
+    def test_pre_compact_preserves_reads_until_completion(self) -> None:
         adapter = self.copilot_adapter()
-        event = adapter.normalize({"sessionId": "compact-fixture"})
-        state.startup_status({**event, "instructions_injected": True}, "copilot")
+        transcript = self.root / "events.jsonl"
+        transcript.touch()
+        event = adapter.normalize({"sessionId": "compact-fixture", "transcriptPath": str(transcript)})
+        self.read_globals(event, "copilot")
         loaded = state.load(event, "copilot")["loaded"]
         with (
-            mock.patch.object(adapter, "load_hook", return_value=SimpleNamespace()),
+            mock.patch.object(adapter, "load_hook", return_value=mock.Mock()),
             mock.patch.object(adapter, "call_hook", return_value="GLOBAL INSTRUCTIONS: fixture"),
             mock.patch.object(adapter, "recovery_path", return_value=self.root / "recovery.json"),
         ):
@@ -411,7 +414,12 @@ class InstructionStateTest(unittest.TestCase):
                 )
                 state.before_tool(event, "copilot")
                 state.after_tool(event, "copilot")
-                self.assertIn(str(path), state.load(event, "copilot")["coverage"])
+                observed = state.load(event, "copilot")
+                if span == [2, 2]:
+                    self.assertIn(str(path), observed["coverage"])
+                    self.assertNotIn(str(path), observed["loaded"])
+                else:
+                    self.assertEqual(observed["loaded"][str(path)], state.fingerprint(path))
 
     def test_native_view_rejects_lost_content_wrong_numbers_and_explicit_truncation(self) -> None:
         """The delimiter exception cannot conceal missing content or an error flag."""
@@ -683,6 +691,7 @@ class InstructionStateTest(unittest.TestCase):
     def test_copilot_result_shape_is_explicit(self) -> None:
         """Unsupported or failed native results never acknowledge instructions."""
         state.startup_status(self.event, "copilot")
+        self.read_globals(self.event, "copilot")
         path = self.change()
         for result in ({}, {"resultType": "failure", "textResultForLlm": path.read_text()}):
             event = self.read(path, tool_response=result)
@@ -711,7 +720,7 @@ class InstructionStateTest(unittest.TestCase):
         """Codex sends bare text without exit status for completed Bash commands."""
         state.startup_status(self.event, "codex")
         self.assertIsNotNone(state.before_tool(self.event, "codex"))
-        for path in self.files[1:]:
+        for path in self.files:
             event = self.codex_cat(path, path.read_bytes().decode())
             pre = {**event, "hook_event_name": "PreToolUse"}
             del pre["tool_response"]
@@ -759,7 +768,7 @@ class InstructionStateTest(unittest.TestCase):
         """Codex startup does not pretend the runtime imports local modules."""
         state.startup_status(self.event, "codex")
         self.assertIsNotNone(state.before_tool(self.event, "codex"))
-        for path in self.files[1:]:
+        for path in self.files:
             event = self.read(path)
             state.before_tool(event, "codex")
             state.after_tool(event, "codex")
@@ -848,30 +857,26 @@ class InstructionStateTest(unittest.TestCase):
         state.after_tool(second, "claude")
         self.assertIn(path, state.changed_sources(state.load(second, "claude"), "claude"))
 
-    def test_unsupported_transport_has_bounded_explicit_unguarded_recovery(self) -> None:
-        """Denial exhaustion reports unread state instead of deadlock or fake ack."""
+    def test_repeated_denials_do_not_authorize_a_mutation(self) -> None:
         path = self.change()
-        for _ in range(state.GATE_MAX_DENIALS):
+        for _ in range(6):
             self.assertEqual(state.before_tool(self.event, "claude")["permissionDecision"], "deny")
-        output = state.before_tool(self.event, "claude")
-        self.assertNotIn("permissionDecision", output)
-        self.assertIn("UNGUARDED", output["additionalContext"])
         self.assertIn(path, state.changed_sources(state.load(self.event, "claude"), "claude"))
         event = self.read(path)
         state.before_tool(event, "claude")
         state.after_tool(event, "claude")
         self.assertIsNone(state.before_tool(self.event, "claude"))
 
-    def test_expired_freshness_gate_reports_unread_without_permanent_denial(self) -> None:
-        """Age expiry is explicit recovery and never a read acknowledgment."""
-        path = self.change()
-        state.before_tool(self.event, "claude")
-        observed = state.load(self.event, "claude")
-        observed["guard"]["started"] = time.time() - state.GATE_MAX_AGE_S - 1
-        state.save(self.event, "claude", observed)
-        output = state.before_tool(self.event, "claude")
-        self.assertIn("UNGUARDED", output["additionalContext"])
-        self.assertIn(path, state.changed_sources(state.load(self.event, "claude"), "claude"))
+    def test_compact_requires_full_global_reads_not_a_delta(self) -> None:
+        self.change()
+        header = state.startup_status({**self.event, "source": "compact"}, "claude")
+        self.assertNotIn("read complete diff", header)
+        for path in self.files:
+            self.assertEqual(state.before_tool(self.event, "claude")["permissionDecision"], "deny")
+            event = self.read(path)
+            state.before_tool(event, "claude")
+            state.after_tool(event, "claude")
+        self.assertIsNone(state.before_tool(self.event, "claude"))
 
     def test_unsafe_session_and_runtime_are_refused(self) -> None:
         """State paths cannot escape their runtime/session namespace."""
@@ -896,6 +901,7 @@ class InstructionStateTest(unittest.TestCase):
             mock.patch.object(state, "sources", return_value=[*self.files, conventions]),
         ):
             state.startup_status(event, "claude")
+            self.read_globals(event, "claude")
             self.assertIsNotNone(state.before_tool(event, "claude"))
             read = {**self.read(conventions), "session_id": "conventions"}
             state.before_tool(read, "claude")

@@ -51,18 +51,16 @@ Cloud sessions use the personal environment `ai-guides`. Its setup script clones
 | `implementer` | Sonnet 5.5 medium | GPT-6.2 Sol medium | MAI Code 2 medium |
 | `design-specialist` | Opus 5.5 low | Use Claude Code or Copilot | Opus 5.5 low |
 | `standard-code-reviewer` | Sonnet 5.5 medium | GPT-6.2 Sol medium | GPT-6.2 Sol medium |
-| `complex-code-reviewer` | Sonnet 5.5 high | GPT-6.2 Sol high | Gemini 4 Neon medium |
-| `hard-problem-solver` | Opus 5.5 high | GPT-6.2 Astra high | GPT-6.2 Astra high |
+| `complex-code-reviewer` | Sonnet 5.5 high | GPT-6.3 Astra medium | GPT-6.3 Astra medium |
+| `hard-problem-solver` | Opus 5.5 high | GPT-6.3 Astra high | GPT-6.3 Astra high |
 
 Use the matching role instead of raising effort on a general worker. Copilot can also use Sonnet 5.5 or GPT-6.2 Sol medium for implementation and ordinary review. For complex review, it can also use Sonnet 5.5 or GPT-6.2 Sol high. Give read-only reviewers a readable diff and the exact base and head
 
 Reserve `hard-problem-solver` for complex planning, novel solutions, or persistent bugs after ordinary debugging stalls. Copilot can also use Opus 5.5 high for this role. For file questions, `bulk-reader` handles lookups and `careful-reader` traces behavior. Both keep their `ESCALATE` prompts. `deep-reader` remains for narrow escalated reads, not planning or diagnosis
 
-See [agent controls](config/claude/reference/agent-controls.md) for the three hook runtimes' installation, freshness enforcement, failure recovery and coverage limits
-See [execution evidence](config/claude/reference/agent-evidence.md) for checked execution, provenance, measurements, shared stashes and accurate citations
-Transferable operating knowledge belongs in these reference files, not machine-local guides
+See [local Qwen4 routing](config/claude/skills/delegation/SKILL.md#local-qwen4), [agent controls](config/claude/skills/agent-controls/SKILL.md) for installation and recovery, and [execution evidence](config/claude/skills/agent-evidence/SKILL.md) for provenance, measurements and citations
 
-The [shared entry point](config/claude/CLAUDE.md#read-by-task-not-at-startup) names the instructions to read before each kind of work. An interface review needs design and review rules. A Git sync does not need design. The [task-read gate](config/claude/reference/agent-controls.md#on-demand-topic-reads) blocks recognized main-agent tool calls until the relevant Markdown files have been read. It does not import the whole directory. Chat, unrecognized operations and hosts without matching callbacks still depend on the entry point
+The [shared index](config/claude/CLAUDE.md#read-by-task-not-at-startup) maps tasks to skills. The [hook reference](config/claude/reference/agent-controls-internals.md#on-demand-topic-reads) lists observed actions and blind spots. The old `reference/*.md` task paths are compatibility links for existing clients and private policies
 
 Before landing instruction changes, check the tracked, always-loaded Copilot text from the repository root. The 17 KiB review threshold leaves a little room for core rules. Move task details into references instead of raising it. This counts source bytes, not runtime tokens. It excludes machine-local `work.md` and conditionally read files
 
@@ -70,20 +68,39 @@ Before landing instruction changes, check the tracked, always-loaded Copilot tex
 test "$(cat config/claude/CLAUDE.md config/claude/ste.md config/copilot/copilot-instructions.md | wc -c)" -le 17408
 ```
 
+### Rule ownership
+
+Source comparison: [AGENTS.md](https://github.com/hawkw/prompts/blob/377d95397ecd73e1013a609a2cbffb2f6e65958d/AGENTS.md) and [Write It Normal](https://github.com/hawkw/prompts/tree/377d95397ecd73e1013a609a2cbffb2f6e65958d/skills/write-it-normal). The examples illustrate choices. The evaluation explains the logging regression. The source notes distinguish explicit requests from inferences and withdrawn suggestions
+
+| Source or decision | Owner |
+| --- | --- |
+| Peer interaction, dissent, uncertainty, steering, fidelity, corrections and automation | Shared index and `ste.md` for explanations. Keep the local voice, punctuation and reasoning order. Exclude identity, cultural performance, personal word bans and machine restrictions |
+| Pairing, edit scope, dependencies, ownership, observability, docs and error handling | `code-style`. Repository practice first. Readability replaces function-length targets and blanket comment avoidance |
+| Skill lineage, shape, reuse, names, output, prose, calibration and self-review | `code-style` for portable choices, `rust` for language idioms. Preserve observable effects. No mechanical inlining, author-specific phrasing or crate-specific requirements |
+| Rust contracts, types, soundness, panic, async, atomics, diagnostics and documentation | `rust`. The shared `verification` skill owns snapshot regeneration |
+| Debugging, testing, fixtures, regression and acceptance evidence | `verification` and `agent-evidence`. The latter owns qualification and comparisons |
+| Review conduct, change descriptions, series and former fallback commit and MR rules | `reviews`. `git` owns worktrees, publication checks and release mechanics |
+| Local authority, protected actions, standing grants and holds | Shared index. Private terms stay in untracked `work.md`. Guide sync, branch retirement and lock operations stay with `guides`, `git` and `locks` |
+| Plan lifecycle, worker admission, dispatch and product qualification | `session`, `delegation`, `orchestration` and `design`. Installed decisions supersede older model, wake, cleanup and design handoff defaults |
+| Runtime loading and maintenance | `agent-controls`, the hook reference and the thin Copilot adapter. No skill body in a global import |
+
 ### Installing or updating the agent controls
+
+Apply the [installed-runtime rule](config/claude/skills/agent-controls/SKILL.md#hook-maintenance) to the steps below. Keep the shared Claude directory for any runtime that uses its hooks or skills.
 
 Requirements: Python 3.10 or later and Git. The state locks use POSIX `flock` on Linux and macOS. Windows needs a state-lock adapter. The execution helper supports Linux and macOS process groups, not Windows.
 Use one checkout for the shared policy, hooks and runtime adapters. Do not install over another session's live configuration without checking its current bytes. Use a session whose workspace includes the target checkout. A permission prompt does not expand that workspace. Allow old callbacks to finish before updating their shared state protocol.
 
-1. Install the files in `config/claude/reference/` under `~/.config/claude/reference/` before updating any entry point. All four runtimes read topics from that path. Install the rest of `config/claude` at `~/.config/claude`. Preserve the untracked `work.md`. Do not add the topic files to startup imports, runtime instruction globs or `~/.copilot/instructions/`.
+1. Copy the tracked skill directories into `~/.config/claude/skills/` before switching hooks or entry points. Preserve other installed skills, `work.md` and the relative links in `reference/`. Install the rest of `config/claude` at `~/.config/claude`. Keep skills out of startup imports, instruction globs and `~/.copilot/instructions/`.
 2. Link `~/.claude` to `~/.config/claude` when Claude uses its default directory.
 3. Install the Codex adapters at the active `CODEX_HOME`, normally `~/.codex`, and link its `AGENTS.md` to `~/.config/claude/CLAUDE.md`.
+   For OpenCode, check that `~/.config/opencode/AGENTS.md` resolves to `../claude/CLAUDE.md` before enabling the plugin. A missing entry point blocks writes in OpenCode only.
 4. Merge the hook registrations from `config/claude/settings.json` and `config/codex/hooks.json` with existing registrations. Merge Claude's `permissions.deny` rules as well.
 5. Copy `config/copilot` to the corresponding paths under `~/.copilot`.
 6. Keep `~/.copilot/instructions/claude.instructions.md` as a symlink to `~/.config/claude/CLAUDE.md`.
 7. Link `work.instructions.md` and `ste.instructions.md` in that directory to the shared modules.
 8. Keep machine-specific content in the untracked `work.md`.
-9. Start disposable sessions in each runtime and check the coverage in the agent controls reference before relying on enforcement.
+9. Start disposable sessions in each installed runtime and check the coverage in the agent controls reference before relying on enforcement.
 
 Do not replace an existing Codex or Copilot directory to install these files. The move scripts do not install Copilot or migrate separate runtime copies.
 Before replacing a live file, compare its hash with the reviewed original. Stop on a mismatch. Apply only the task delta when the checkout has staged or unstaged work. Preserve the index, unrelated files, symlinks and executable modes. Patches preserve executable bits, not every POSIX permission. Restore the reviewed modes after a task overlay.

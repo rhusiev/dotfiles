@@ -4,18 +4,22 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 
 SOURCE = Path.home() / ".config" / "claude"
 CONFIG = Path(__file__).resolve().parent.parent
 SESSION_PREFIX = "copilot-"
+COMPACTION_LOOKBEHIND_BYTES = 512 * 1024
 TOOL_NAMES = {
     "view": "Read",
     "edit": "Edit",
@@ -157,7 +161,7 @@ def startup(event: dict, *, injected: bool = False) -> str:
     if "GLOBAL INSTRUCTIONS:" not in header and event.get("source") != "compact":
         header += "\n" + instruction_status(event["session_id"])
     return header + "\n" + startup_status(
-        {**event, "instructions_injected": injected}, "copilot",
+        {**event, "source": "startup" if injected else "compact"}, "copilot",
     )
 
 
@@ -166,6 +170,92 @@ def recovery_path(event: dict) -> Path:
     from plan_state import ROOT
 
     return ROOT / ".copilot-recovery" / f"{event['session_id']}.json"
+
+
+@contextlib.contextmanager
+def recovery_lock(pending: Path) -> Iterator[None]:
+    """Serialize checkpoint creation and recovery claims for this session."""
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    with pending.with_suffix(".lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def compaction_event(raw: bytes) -> tuple[str, str, bool] | None:
+    """Read only complete Copilot lifecycle records with an attempt ID."""
+    if not raw.endswith(b"\n") or b"session.compaction_" not in raw:
+        return None
+    try:
+        record = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    data = record.get("data")
+    if not isinstance(data, dict):
+        return None
+    kind, attempt = record.get("type"), data.get("compactionAttemptId")
+    if kind not in {"session.compaction_start", "session.compaction_complete"}:
+        return None
+    if not isinstance(attempt, str) or not re.fullmatch(r"[\w-]{1,128}", attempt):
+        return None
+    return kind, attempt, data.get("success") is True
+
+
+def compaction_cursor(transcript: Path) -> dict:
+    """Record the log position and any start just before this callback."""
+    with transcript.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        start = max(0, stat.st_size - COMPACTION_LOOKBEHIND_BYTES)
+        stream.seek(start)
+        if start:
+            stream.readline(stat.st_size - start)
+        offset, attempt = stream.tell(), None
+        for raw in stream.read(stat.st_size - offset).splitlines(keepends=True):
+            if not raw.endswith(b"\n"):
+                break
+            offset += len(raw)
+            lifecycle = compaction_event(raw)
+            if lifecycle:
+                kind, identifier, _ = lifecycle
+                if kind == "session.compaction_start":
+                    attempt = identifier
+                elif identifier == attempt:
+                    attempt = None
+    return {"transcript": str(transcript), "device": stat.st_dev,
+            "inode": stat.st_ino, "offset": offset, "attempt": attempt}
+
+
+def completed_compaction(state: dict, session_id: str) -> bool:
+    """Merge messages up to the matching successful completion before recovery."""
+    if "transcript" not in state:
+        return False
+    try:
+        stream = Path(state["transcript"]).open("rb")
+    except FileNotFoundError:
+        return False
+    with stream:
+        stat = os.fstat(stream.fileno())
+        offset, attempt = state["offset"], state["attempt"]
+        if (stat.st_dev, stat.st_ino) != (state["device"], state["inode"]):
+            return False
+        if stat.st_size < offset:
+            return False
+        stream.seek(offset)
+        for raw in iter(stream.readline, b""):
+            lifecycle = compaction_event(raw)
+            if lifecycle is None:
+                continue
+            kind, identifier, succeeded = lifecycle
+            if kind == "session.compaction_start":
+                attempt = attempt or identifier
+            elif identifier == attempt:
+                if succeeded:
+                    load_hook("pre-compact.py").append_checkpoint(
+                        session_id, stream, offset, stream.tell() - len(raw), identifier,
+                    )
+                return succeeded
+    return False
 
 
 def pre_compact(event: dict) -> dict:
@@ -178,13 +268,14 @@ def pre_compact(event: dict) -> dict:
     if not transcript:
         session_id = event["session_id"].removeprefix(SESSION_PREFIX)
         transcript = CONFIG / "session-state" / session_id / "events.jsonl"
-    call_hook(
-        load_hook("pre-compact.py"),
-        {**event, "transcript_path": str(transcript)},
-    )
-    write_atomically(
-        recovery_path(event), json.dumps({"pending": True}).encode(),
-    )
+    pending = recovery_path(event)
+    with recovery_lock(pending):
+        path = Path(transcript)
+        cursor = compaction_cursor(path)
+        load_hook("pre-compact.py").save_checkpoint(
+            event["session_id"], path, end_offset=cursor["offset"],
+        )
+        write_atomically(pending, json.dumps(cursor).encode())
     return {}
 
 
@@ -193,9 +284,14 @@ def pending_recovery(event: dict) -> str:
     pending = recovery_path(event)
     if not pending.is_file():
         return ""
-    header = startup({**event, "source": "compact"})
-    pending.unlink()
-    return header
+    with recovery_lock(pending):
+        if not pending.is_file() or not completed_compaction(
+            json.loads(pending.read_bytes()), event["session_id"],
+        ):
+            return ""
+        header = startup({**event, "source": "compact"})
+        pending.unlink()
+        return header
 
 
 def with_recovery(output: dict, header: str) -> dict:
@@ -238,6 +334,8 @@ def pre_tool(event: dict) -> dict:
     from instruction_state import before_tool
 
     recovery = pending_recovery(event)
+    if recovery:
+        return {"permissionDecision": "deny", "permissionDecisionReason": recovery}
     try:
         freshness = before_tool(event, "copilot") or {}
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -250,10 +348,10 @@ def pre_tool(event: dict) -> dict:
             else {"permissionDecision": "deny", "permissionDecisionReason": message}
         )
     if freshness.get("permissionDecision") == "deny":
-        return with_recovery(freshness, recovery)
+        return freshness
     output = result(call_hook(load_hook("pre-tool-use.py"), event))
     if output.get("permissionDecision") == "deny":
-        return with_recovery(output, recovery)
+        return output
     if event["tool_name"] == "Read":
         module = load_hook("large-read-gate.py")
         module.EXEMPT_ROOTS += (CONFIG,)
@@ -267,7 +365,7 @@ def pre_tool(event: dict) -> dict:
                     "use view again with view_range",
                 )
             )
-        return with_recovery(output, recovery)
+        return output
     if event["tool_name"] in {"Edit", "Write", "MultiEdit", "NotebookEdit"}:
         module = load_hook("escalation-edit-gate.py")
         reasons = []
@@ -277,11 +375,11 @@ def pre_tool(event: dict) -> dict:
             if output.get("permissionDecision") == "deny":
                 reasons.append(output["permissionDecisionReason"])
         if reasons:
-            return with_recovery({
+            return {
                 "permissionDecision": "deny",
                 "permissionDecisionReason": "\n".join(reasons),
-            }, recovery)
-    return with_recovery(freshness, recovery)
+            }
+    return freshness
 
 
 def post_tool(event: dict) -> dict:

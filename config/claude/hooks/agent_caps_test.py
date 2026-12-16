@@ -50,6 +50,36 @@ class HereDocumentTest(unittest.TestCase):
                 "Only the user may edit protected agent control files.",
             )
 
+    def test_agent_worker_and_test_are_editable_but_siblings_stay_protected(self) -> None:
+        home = Path("/fixture-home")
+        with (
+            mock.patch.object(agent_caps, "USER_HOME", home),
+            mock.patch.object(agent_caps, "WORKERS", home / ".workers"),
+        ):
+            for path in (
+                home / ".config/claude/bin/agent-worker",
+                home / ".config/claude/bin/agent_worker_test.py",
+            ):
+                with self.subTest(path=path):
+                    event = {
+                        "tool_name": "apply_patch",
+                        "tool_input": {"patch": f"*** Update File: {path}\n"},
+                    }
+                    self.assertIsNone(agent_caps.tool_refusal(event))
+            event = {
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "patch": (
+                        "*** Update File: "
+                        "/fixture-home/.config/claude/bin/agent-slots\n"
+                    ),
+                },
+            }
+            self.assertEqual(
+                agent_caps.tool_refusal(event),
+                "Only the user may edit protected agent control files.",
+            )
+
     def test_empty_heredoc_ends_at_first_delimiter(self) -> None:
         command = "cat <<'END'\nEND\nprintf sample\nEND\n"
         shell_text = "\n".join(part for part, _ in agent_caps.shell_segments(command))
@@ -152,6 +182,17 @@ class NativeAdmissionTest(unittest.TestCase):
             self.assertEqual(agent_caps.release_native("owner-1"),
                              "owner-1:call-1")
             self.assertIsNone(agent_caps.reserve_native("claude", event))
+
+    def test_exact_stopped_reservation_recovers_without_changing_caps(self) -> None:
+        directory = Path(self.tmp)
+        key = "owner:stopped-call"
+        with (
+            mock.patch.object(agent_caps, "SLOTS", directory / "slots.json"),
+            mock.patch.object(agent_caps, "WORKERS", directory / "workers"),
+        ):
+            agent_caps.save_slots({key: agent_caps.new_slot("copilot", "Agent")})
+            agent_caps.recover_slot(key, {"copilot": 2})
+            self.assertEqual(agent_caps.load_slots(), {})
 
     def test_native_messaging_tools_take_no_slot(self) -> None:
         for backend, tool in (("codex", "send_input"),
@@ -260,16 +301,26 @@ class NativeAdmissionTest(unittest.TestCase):
         decision = module["supervise"]("copilot", ["-c", "print('{}')"])
         self.assertEqual(decision.get("permissionDecision"), "deny")
 
-    def test_native_hooks_deny_slot_maintenance_and_allow_status(self) -> None:
+    def test_native_hooks_allow_exact_recovery_and_deny_broad_maintenance(self) -> None:
         for backend in ("claude", "codex"):
             for command in (
                 "agent-slots init --confirm-drained",
-                "agent-slots recover old --confirm-stopped",
-                "env python3.15 ~/.config/claude/bin/agent-slots recover old --confirm-stopped",
+                "agent-slots recover old",
+                "agent-slots release copilot owner",
             ):
                 with self.subTest(backend=backend, command=command):
                     decision = self.pre_tool(backend, "Bash", tool_input={"command": command})
                     self.assertEqual(decision.get("permissionDecision"), "deny")
-            self.assertEqual(self.pre_tool(backend, "Bash", tool_input={
-                "command": "agent-slots status",
-            }), {})
+            for command in (
+                "agent-slots status",
+                "agent-slots recover old --confirm-stopped",
+                (
+                    "env python3.15 ~/.config/claude/bin/agent-slots "
+                    "recover old --confirm-stopped"
+                ),
+            ):
+                with self.subTest(backend=backend, command=command):
+                    self.assertEqual(
+                        self.pre_tool(backend, "Bash", tool_input={"command": command}),
+                        {},
+                    )

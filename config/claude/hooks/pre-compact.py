@@ -2,9 +2,11 @@
 """Checkpoint a bounded tail of the active transcript before compaction."""
 
 from collections import deque
+from collections.abc import Iterable, Iterator
 import json
 import sys
 from pathlib import Path
+from typing import BinaryIO
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -80,31 +82,73 @@ def bounded_text(text: str) -> str:
     return shortened + "..."
 
 
-def build_checkpoint(transcript: Path) -> bytes:
-    """Save recent user-visible turns without tool payloads or long transcripts."""
-    recent = deque(maxlen=ENTRY_LIMIT)
-    with transcript.open("rb") as stream:
-        stream.seek(0, 2)
-        size = stream.tell()
-        stream.seek(max(0, size - SCAN_MAX_BYTES))
-        if stream.tell():
-            stream.readline()
-        for raw in stream:
-            try:
-                entry = conversation_entry(json.loads(raw))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            if not entry or not entry["text"].strip():
-                continue
-            entry["text"] = bounded_text(entry["text"])
-            recent.append(entry)
+def rows_before(stream: BinaryIO, end_offset: int) -> Iterator[bytes]:
+    """Read whole log records without crossing a known byte boundary."""
+    while stream.tell() < end_offset:
+        raw = stream.readline(end_offset - stream.tell())
+        if not raw.endswith(b"\n"):
+            break
+        yield raw
 
-    selected = list(recent)
-    document = {"version": 1, "entries": selected}
-    while len(json.dumps(document, ensure_ascii=False).encode()) > CHECKPOINT_MAX_BYTES:
-        selected.pop(0)
-        document["entries"] = selected
-    return (json.dumps(document, ensure_ascii=False) + "\n").encode()
+
+def checkpoint_bytes(
+    rows: Iterable[bytes], previous: Iterable[dict[str, str]] = (),
+    *, completed_attempt: str | None = None,
+) -> bytes:
+    """Extend the bounded conversation trail without retaining tool payloads."""
+    recent = deque(previous, maxlen=ENTRY_LIMIT)
+    for raw in rows:
+        try:
+            entry = conversation_entry(json.loads(raw))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not entry or not entry["text"].strip():
+            continue
+        entry["text"] = bounded_text(entry["text"])
+        recent.append(entry)
+    while True:
+        document: dict[str, object] = {"version": 1, "entries": list(recent)}
+        if completed_attempt is not None:
+            document["completed_attempt"] = completed_attempt
+        data = (json.dumps(document, ensure_ascii=False) + "\n").encode()
+        if len(data) <= CHECKPOINT_MAX_BYTES:
+            return data
+        recent.popleft()
+
+
+def save_checkpoint(
+    session_id: str, transcript: Path, *, end_offset: int | None = None,
+) -> None:
+    """Save conversation up to the supplied log position, or current EOF."""
+    topic_dir = topic_dir_for(session_id)
+    if topic_dir is None or not transcript.is_file():
+        return
+    with transcript.open("rb") as stream:
+        size = stream.seek(0, 2) if end_offset is None else end_offset
+        start = stream.seek(max(0, size - SCAN_MAX_BYTES))
+        if start:
+            stream.readline(size - start)
+        rows = stream if end_offset is None else rows_before(stream, size)
+        data = checkpoint_bytes(rows)
+    write_atomically(topic_dir / CHECKPOINT_FILENAME, data)
+
+
+def append_checkpoint(
+    session_id: str, stream: BinaryIO, start: int, end: int, attempt: str,
+) -> None:
+    """Merge only conversation written between the save and completion."""
+    topic_dir = topic_dir_for(session_id)
+    if topic_dir is None:
+        return
+    checkpoint = topic_dir / CHECKPOINT_FILENAME
+    previous = json.loads(checkpoint.read_bytes())
+    if previous.get("completed_attempt") == attempt:
+        return
+    stream.seek(start)
+    data = checkpoint_bytes(
+        rows_before(stream, end), previous["entries"], completed_attempt=attempt,
+    )
+    write_atomically(checkpoint, data)
 
 
 def main() -> None:
@@ -116,11 +160,7 @@ def main() -> None:
     transcript_value = event.get("transcript_path")
     if not session_id or not transcript_value:
         return
-    topic_dir = topic_dir_for(session_id)
-    transcript = Path(transcript_value)
-    if topic_dir is None or not transcript.is_file():
-        return
-    write_atomically(topic_dir / CHECKPOINT_FILENAME, build_checkpoint(transcript))
+    save_checkpoint(session_id, Path(transcript_value))
 
 
 if __name__ == "__main__":
