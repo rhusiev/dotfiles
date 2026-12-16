@@ -202,13 +202,23 @@ class SourceTest(unittest.TestCase):
         code = (
             'const c = "bg-clip-text animate-ping"\n'
             "const s = styled.a`\n  font-size: 9px;\n`\n"
-            "const o = { outline: none; width: 1 }\n"
+            "const o = { letter-spacing: 1em; }\n"
             '// streamline the animation.elasticity\n'
         )
         found = check_source(code, ".ts")
 
         self.assertEqual(rules(found), {"gradient-text", "pulsing-dot", "tiny-text"})
         self.assertIn("line 2", [finding.location for finding in found])
+
+    def test_styled_templates_survive_placeholders_and_comments(self) -> None:
+        code = (
+            "// one ` backtick\n"
+            "const s = css`\n  color: ${({ theme }) => theme.ink};\n"
+            "  font-size: 9px;\n`\n"
+        )
+
+        self.assertEqual(rules(check_source(code, ".tsx")), {"tiny-text"})
+        self.assertEqual(rules(check_source(code, ".ts")), {"tiny-text"})
 
     def test_copy_is_checked_in_markup_only(self) -> None:
         text = "<p>Supercharge your day" + " — " * 8 + "</p>"
@@ -353,6 +363,41 @@ class PageTest(unittest.TestCase):
         )
 
         self.assertEqual(findings, [])
+
+    def test_hidden_layers_and_reader_text_are_not_faults(self) -> None:
+        hidden_overlay = (
+            '<div style="position: relative; padding: 8px"><p>Card text</p>'
+            '<div style="position: absolute; inset: 0; background: #000; opacity: 0">'
+            "</div></div>"
+        )
+        reader_only = (
+            '<span style="position: absolute; width: 1px; height: 1px; '
+            'overflow: hidden">Skip to content</span>'
+            '<div style="position: relative; height: 20px; background: #eee"></div>'
+        )
+        dropdown = (
+            '<div style="position: relative"><div style="overflow: hidden">'
+            '<span style="position: absolute; top: 40px">Menu</span></div></div>'
+        )
+
+        findings, _ = self.check(
+            f'<body style="margin: 24px">{reader_only}{hidden_overlay}{dropdown}'
+        )
+
+        self.assertEqual(
+            rules(findings) & {"text-occlusion", "clipped-overlay"}, set()
+        )
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "needs Python Playwright and Chromium")
+    def test_covered_text_below_a_smooth_scrolling_fold_is_found(self) -> None:
+        findings, _ = self.check(
+            '<style>html { scroll-behavior: smooth }</style><body style="margin: 24px">'
+            '<div style="height: 3000px"></div><p style="margin: 0">Under a bar</p>'
+            '<div style="position: relative; margin-top: -24px; height: 30px; '
+            'background: #000"></div><div style="height: 900px"></div>'
+        )
+
+        self.assertIn("text-occlusion", rules(findings))
 
     def test_headings_close_to_the_body_size_are_flat(self) -> None:
         findings, _ = self.check(

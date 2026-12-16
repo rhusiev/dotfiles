@@ -27,7 +27,8 @@ CONTRAST_SLOGAN = re.compile(
     r"\bNot (?:just |only )?(?:a|an) [^.!?<>{}\n]{2,40}\.\s+(?:A|An|It'?s) \w+"
 )
 TEMPLATE_LITERAL = re.compile(r"`([^`]*)`")
-PLACEHOLDER = re.compile(r"\$\{[^{}]*\}")
+# A backtick in a comment line would shift the pairing of all later ones
+COMMENT_LINE = re.compile(r"^\s*//.*$", re.M)
 DEFAULT_FONTS = {
     "inter", "roboto", "geist", "plus jakarta sans", "space grotesk", "fraunces",
 }
@@ -104,9 +105,44 @@ def declarations(body: str) -> dict[str, str]:
     return {name.strip().lower(): value.strip() for name, value in pairs}
 
 
-def css_blocks(text: str) -> Iterator[tuple[int, str, dict[str, str]]]:
+def blank_placeholders(body: str) -> str:
+    """Space out each `${...}`, braces inside it included, keeping the lines."""
+    chars = list(body)
+    depth = index = 0
+    while index < len(chars):
+        if not depth and body.startswith("${", index):
+            depth = 1
+            chars[index : index + 2] = "  "
+            index += 2
+            continue
+        if depth:
+            depth += {"{": 1, "}": -1}.get(body[index], 0)
+            if body[index] != "\n":
+                chars[index] = " "
+        index += 1
+    return "".join(chars)
+
+
+def template_blocks(code: str) -> str:
+    """Keep only the template strings of a script, each as one `{}` block.
+
+    Code braces are not CSS blocks. A template string is one, as in styled
+    components. Lines and positions are preserved.
+    """
+    kept = [" " if char != "\n" else char for char in code]
+    bare = COMMENT_LINE.sub(lambda m: " " * len(m[0]), code)
+    for match in TEMPLATE_LITERAL.finditer(bare):
+        body = blank_placeholders(match[1])
+        kept[match.start() : match.end()] = "{" + body + "}"
+    return "".join(kept)
+
+
+def css_blocks(
+    text: str, suffix: str
+) -> Iterator[tuple[int, str, dict[str, str]]]:
     """Yield (index, selector, declarations) of rule blocks and `style` attributes."""
-    for match in CSS_BLOCK.finditer(text):
+    is_script = suffix in SCRIPT_SUFFIXES | {".jsx", ".tsx"}
+    for match in CSS_BLOCK.finditer(template_blocks(text) if is_script else text):
         selector = match[1].strip().splitlines()
         yield match.start(2), selector[-1] if selector else "", declarations(match[2])
     for match in re.finditer(r"\bstyle\s*=\s*\"([^\"]*)\"", text):
@@ -133,8 +169,6 @@ def block_problems(
             yield "border-plus-shadow", "hairline border and wide soft shadow", shadow
         if blur == 0 and max(abs(x), abs(y)) >= HARD_SHADOW_PX:
             yield "hard-shadow", "hard offset shadow", shadow
-    outline = block.get("outline", "")
-    # `:focus:not(:focus-visible)` drops the ring for pointers only, which is fine
     image = block.get("background-image", "") or block.get("background", "")
     tiled = re.search(r"\d+px", block.get("background-size", ""))
     if tiled and image.count("linear-gradient(") >= 2 and "1px" in image:
@@ -149,6 +183,8 @@ def block_problems(
         if moved:
             what = f"{selector} {{{', '.join(moved)}}}"
             yield "hover-shift", "hover changes layout and moves content", what
+    # `:focus:not(:focus-visible)` drops the ring for pointers only, which is fine
+    outline = block.get("outline", "")
     hides_keyboard_focus = (
         re.search(r":focus(?!-within)", selector)
         and ":not(:focus-visible)" not in selector
@@ -204,16 +240,7 @@ def check_source(text: str, suffix: str) -> list[Finding]:
                 findings.append(
                     Finding(rule, message, f"line {number}", match[0].strip())
                 )
-    styles = code
-    if suffix in SCRIPT_SUFFIXES:
-        # Code braces are not CSS blocks. Each template string is one block, as in
-        # styled components, and the code between them is blanked
-        kept = [" " if char != "\n" else char for char in code]
-        for match in TEMPLATE_LITERAL.finditer(code):
-            body = PLACEHOLDER.sub(lambda m: " " * len(m[0]), match[1])
-            kept[match.start() : match.end()] = "{" + body + "}"
-        styles = "".join(kept)
-    for index, selector, block in css_blocks(styles):
+    for index, selector, block in css_blocks(code, suffix):
         for rule, message, evidence in (
             *block_problems(selector, block),
             *value_problems(block),

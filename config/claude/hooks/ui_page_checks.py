@@ -98,6 +98,8 @@ def check_page(url: str) -> tuple[list[Finding], list[str]]:
             "local files render offline, so results may differ: check the URL of a "
             f"served page instead. Not loaded: {', '.join(result['blocked'])}"
         )
+    if result["untested"]:
+        notes.append(f"covered text not checked on {result['untested']} texts")
     return findings, notes
 
 
@@ -116,7 +118,7 @@ def measure(url: str) -> dict:
     )
     # (rule, selector, text) -> [first message, viewports, the elements' indexes]
     seen: dict[tuple[str, str, str], list] = {}
-    unmeasured = 0
+    unmeasured = untested = 0
     # Remote hosts a local page asked for
     blocked: set[str] = set()
     with sync_playwright() as playwright:
@@ -148,11 +150,13 @@ def measure(url: str) -> dict:
             page.wait_for_timeout(SETTLE_MS)
             result = page.evaluate(MEASURE_JS, is_local)
             unmeasured = max(unmeasured, result["unmeasured"])
+            untested = max(untested, result["untested"])
             # A missing remote library fails the page's own code, so say so
             cause = ", a blocked remote resource may be why" if blocked else ""
+            # One per message: a timer repeats its error a varying number of times
             script_errors = [
-                ("script-error", f"script failed{cause}", "", first_line(text), number)
-                for number, text in enumerate(errors)
+                ("script-error", f"script failed{cause}", "", first_line(text), 0)
+                for text in errors
             ]
             for rule, message, selector, text, index in (
                 result["found"] + script_errors
@@ -169,6 +173,7 @@ def measure(url: str) -> dict:
             for key, (message, viewports, elements) in seen.items()
         ],
         "unmeasured": unmeasured,
+        "untested": untested,
         "blocked": sorted(blocked),
     }
 

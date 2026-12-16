@@ -2,6 +2,10 @@
 isLocal => {
   const found = [];
   let unmeasured = 0;
+  // Scrolling to each text can force layout on every step of a large page
+  const HIT_TEST_BUDGET_MS = 3000;
+  const started = performance.now();
+  let untested = 0;
   // Code points, so that cutting never leaves half of an emoji
   const short = text => Array.from(text.replace(/\s+/g, ' ')).slice(0, 40).join('');
   // Numbers elements, so one seen at two viewports counts once
@@ -56,6 +60,23 @@ isLocal => {
     || (/\p{Lu}/u.test(text) && !/\p{Ll}/u.test(text));
   const animatesForever = style => style.animationName !== 'none'
     && style.animationIterationCount.split(', ').includes('infinite');
+  const movesSideways = k =>
+    /translate(X|3d)?\(\s*(?!0(px|%)?\s*[,)])/.test(k.transform || '')
+      || Boolean(k.translate && !/^(none|0(px|%)?(\s|$))/.test(k.translate));
+  // The element below the point, after bringing the text on screen. Every scroll
+  // position it changed is put back, so later measurements see the page as it was
+  const covering = (el, range) => {
+    const scrolled = [];
+    for (let node = el; node; node = node.parentElement)
+      scrolled.push([node, node.scrollLeft, node.scrollTop]);
+    el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+    const spot = range.getClientRects()[0];
+    const hit = spot && document.elementFromPoint(
+      spot.left + spot.width / 2, spot.top + spot.height / 2);
+    for (const [node, left, top] of scrolled)
+      node.scrollTo({left, top, behavior: 'instant'});
+    return hit;
+  };
   const isShown = el => el.checkVisibility({checkOpacity: true,
     checkVisibilityCSS: true}) && el.getBoundingClientRect().height > 0;
   const isBoxed = style => style.boxShadow !== 'none'
@@ -86,8 +107,6 @@ isLocal => {
       add('hidden-content', 'text stays invisible after load, check its reveal', el);
     if (!el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})
         || !box.width || !box.height) {
-      if (el.tagName === 'IMG' && style.opacity > 0 && style.opacity < 0.15)
-        add('buried-image', 'image too faint to be seen', el);
       continue;
     }
     if (el.tagName === 'IMG' && style.opacity > 0 && style.opacity < 0.15)
@@ -99,7 +118,7 @@ isLocal => {
       else if (box.width <= 4 && box.height >= 12)
         add('blinking-cursor', 'blinking cursor where nothing is typed', el);
       else if (box.width > width * 0.4 && el.getAnimations().some(a =>
-          a.effect.getKeyframes().some(k => /translate/.test(k.transform || k.translate))))
+          a.effect.getKeyframes().some(movesSideways)))
         add('marquee', 'content scrolls by itself', el);
     }
     if (el.tagName === 'MARQUEE') add('marquee', 'content scrolls by itself', el);
@@ -164,22 +183,23 @@ isLocal => {
     const serif = /(?<!sans-)serif|fraunces|playfair|recoleta|newsreader/;
     if (size >= 40 && style.fontStyle === 'italic' && serif.test(family))
       add('italic-serif-display', 'oversized italic serif headline', el);
-    // Hit testing only reaches what is on screen
-    if (rows[0] && (rows[0].top < 0 || rows[0].bottom > innerHeight))
-      el.scrollIntoView({block: 'center', inline: 'nearest'});
-    const spot = range.getClientRects()[0];
-    if (spot && spot.top >= 0 && spot.bottom <= innerHeight) {
-      const hit = document.elementFromPoint(
-        spot.left + spot.width / 2, spot.top + spot.height / 2);
-      let floating = false;
-      for (let node = hit; node; node = node.parentElement)
-        floating ||= ['fixed', 'sticky'].includes(getComputedStyle(node).position);
-      if (hit && !floating && !el.contains(hit) && !hit.contains(el)
-          && rgba(getComputedStyle(hit).backgroundColor)[3] === 1)
-        add('text-occlusion', 'text is covered by another element', el);
+    // A 1px box is text for screen readers, which nothing can cover
+    if (box.width > 1 && box.height > 1) {
+      if (performance.now() - started > HIT_TEST_BUDGET_MS) untested++;
+      else {
+        const hit = covering(el, range);
+        let floating = false;
+        for (let node = hit; node; node = node.parentElement)
+          floating ||= ['fixed', 'sticky'].includes(getComputedStyle(node).position);
+        if (hit && !floating && !el.contains(hit) && !hit.contains(el)
+            && hit.checkVisibility({checkOpacity: true})
+            && rgba(getComputedStyle(hit).backgroundColor)[3] === 1)
+          add('text-occlusion', 'text is covered by another element', el);
+      }
     }
     if (style.position === 'absolute') {
-      let frame = el.parentElement;
+      // Only containers from the containing block upwards can clip it
+      let frame = el.offsetParent;
       while (frame && getComputedStyle(frame).overflow === 'visible')
         frame = frame.parentElement;
       if (frame && frame !== document.body && frame !== document.documentElement
@@ -205,7 +225,6 @@ isLocal => {
       add('low-contrast', `contrast ${ratio.toFixed(2)}:1, needs ${needed}:1`, el);
   }
 
-  scrollTo(0, 0);
   const page = background(document.body);
   if (page) {
     const [r, g, b] = page;
@@ -264,5 +283,5 @@ isLocal => {
       add('skipped-heading', `h${level} is followed by h${next}`, heading);
     level = next;
   }
-  return {found, unmeasured};
+  return {found, unmeasured, untested};
 }
