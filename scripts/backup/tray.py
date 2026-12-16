@@ -19,12 +19,14 @@ from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from tray_flash import Copier, FlashDialog
 from tray_jobs import JOBS, LABELS, State, ago, load_jobs, start_job, summary, worst
-from tray_ui import KeyDialog, SessionsDialog, StatusWindow, badge_icon, tray_icon
+from tray_ui import (
+    KeyDialog, SessionsDialog, StatusWindow, badge_icon, last_line, tray_icon, watch_process,
+)
 
 HERE = Path(__file__).resolve().parent
 KEY_SCRIPT = HERE / "codes" / "key.py"
 RELEASE_KEYS = HERE / "release-keys.sh"
-RC_RESUME = HERE.parent / "rc-resume.sh"
+RC_RESUME = HERE.parent / "bin" / "rc-resume.sh"
 ALIASES = HERE.parent.parent / "config" / "zsh" / "aliases.zsh"
 STAGED_DIR = "/hdd/drive/Backups/staged"
 LOCK_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "backup-tray.lock"
@@ -44,11 +46,6 @@ def open_terminal(*command: str) -> None:
     env = dict(os.environ)
     env.pop("TMUX", None)
     subprocess.Popen(["alacritty", "-e", *command], env=env)
-
-
-def _last_line(process: QProcess, code: int) -> str:
-    error = bytes(process.readAllStandardError()).decode(errors="replace").strip()
-    return error.splitlines()[-1] if error else f"exit code {code}"
 
 
 class Tray(QObject):
@@ -157,7 +154,7 @@ class Tray(QObject):
         process = QProcess(self)
 
         def finished(code: int, _status: QProcess.ExitStatus) -> None:
-            line = _last_line(process, code)
+            line = last_line(process, code)
             if code == 0 and mode == "seal":
                 self.notify("Codes sealed", "The bundle was replaced.")
             elif code != 0 and CANCELED_MARKER not in line:
@@ -190,13 +187,11 @@ class Tray(QObject):
     def resume_sessions(self, uuids: list[str]) -> None:
         process = QProcess(self)
 
-        def finished(code: int, _status: QProcess.ExitStatus) -> None:
-            if code == 0:
-                self.notify("Resumed", "They appear in claude.ai/code within a minute.")
-            else:
-                self.notify("Resume failed", _last_line(process, code), True)
-
-        process.finished.connect(finished)
+        watch_process(
+            process,
+            lambda: self.notify("Resumed", "They appear in claude.ai/code within a minute."),
+            lambda reason: self.notify("Resume failed", reason, True),
+        )
         process.start(str(RC_RESUME), uuids)
 
 

@@ -252,6 +252,28 @@ class KeyDialog(QDialog):
         return item.data(0, Qt.ItemDataRole.UserRole) if item else None
 
 
+def last_line(process: QProcess, code: int) -> str:
+    error = bytes(process.readAllStandardError()).decode(errors="replace").strip()
+    return error.splitlines()[-1] if error else f"exit code {code}"
+
+
+def watch_process(process: QProcess, on_success: Callable[[], None],
+                  on_failure: Callable[[str], None]) -> None:
+    """Report how a process ends. A start failure emits no `finished` signal."""
+    def finished(code: int, status: QProcess.ExitStatus) -> None:
+        if status == QProcess.ExitStatus.NormalExit and code == 0:
+            on_success()
+        else:
+            on_failure(last_line(process, code))
+
+    def error_occurred(error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            on_failure(process.errorString())
+
+    process.finished.connect(finished)
+    process.errorOccurred.connect(error_occurred)
+
+
 class SessionsDialog(QDialog):
     """Check lost Claude sessions and resume them through rc-resume.sh."""
 
@@ -266,18 +288,21 @@ class SessionsDialog(QDialog):
         self.on_resume = on_resume
         self.tree = _tree(["Title", "Last"])
         self.tree.itemChanged.connect(self._count)
-        self.note = QLabel("Loading sessions…")
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        self.is_loading = True
+        self.error = ""
         box, self.resume_button = _buttons(self, "Resume")
         footer = QHBoxLayout()
-        footer.addWidget(self.note)
-        footer.addStretch()
+        footer.addWidget(self.note, stretch=1)
         footer.addWidget(box)
         layout = QVBoxLayout(self)
         layout.addWidget(self.tree)
         layout.addLayout(footer)
         self._count()
         self.process = QProcess(self)
-        self.process.finished.connect(self._loaded)
+        self.process.readyReadStandardOutput.connect(self._add_rows)
+        watch_process(self.process, self._loaded, self._failed)
         self.process.start(str(script), ["list"])
 
     def _parse(self, line: str) -> tuple[str, str, str] | None:
@@ -289,9 +314,13 @@ class SessionsDialog(QDialog):
         title = rest.split("  ", 1)[-1].strip()
         return (uuid, state, title) if len(uuid) == self.UUID_LENGTH and title else None
 
-    def _loaded(self) -> None:
-        output = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
-        for uuid, state, title in filter(None, map(self._parse, output.splitlines())):
+    def _add_rows(self) -> None:
+        while self.process.canReadLine():
+            line = bytes(self.process.readLine()).decode(errors="replace").rstrip("\n")
+            row = self._parse(line)
+            if row is None:
+                continue
+            uuid, state, title = row
             item = QTreeWidgetItem([title, state])
             item.setData(0, Qt.ItemDataRole.UserRole, uuid)
             item.setToolTip(0, title)
@@ -303,6 +332,14 @@ class SessionsDialog(QDialog):
             self.tree.addTopLevelItem(item)
         self._count()
 
+    def _loaded(self) -> None:
+        self.is_loading = False
+        self._count()
+
+    def _failed(self, reason: str) -> None:
+        self.error = f"Listing failed: {reason}"
+        self._loaded()
+
     def _checked(self) -> list[str]:
         items = (self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount()))
         return [item.data(0, Qt.ItemDataRole.UserRole) for item in items
@@ -310,15 +347,17 @@ class SessionsDialog(QDialog):
 
     def _count(self) -> None:
         count = len(self._checked())
-        loading = self.tree.topLevelItemCount() == 0
-        self.note.setText("Loading sessions…" if loading and self.process_running()
-                          else "No sessions found" if loading else f"{count} selected")
+        if self.error:
+            text = self.error
+        elif self.is_loading:
+            text = f"{count} selected, loading more…" if count else "Loading sessions…"
+        elif self.tree.topLevelItemCount() == 0:
+            text = "No sessions found"
+        else:
+            text = f"{count} selected"
+        self.note.setText(text)
         self.resume_button.setEnabled(count > 0)
         self.resume_button.setToolTip("" if count else "Select at least one session")
-
-    def process_running(self) -> bool:
-        process = getattr(self, "process", None)
-        return process is None or process.state() != QProcess.ProcessState.NotRunning
 
     def accept(self) -> None:
         self.on_resume(self._checked())
