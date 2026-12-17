@@ -1,0 +1,8 @@
+[Unit]
+Description=Weekly Docker prune
+[Timer]
+OnCalendar=Mon *-*-* 04:00:00
+Persistent=true
+Unit=docker-prune.service
+[Install]
+WantedBy=timers.target

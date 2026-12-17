@@ -1,7 +1,11 @@
 ---
-description: Reader for questions about large files that need understanding but no decisions - how a module handles errors or retries, which call sites pass a given argument, what a function does on each path, how two files relate. Use instead of reading a big file into the main context. Default to this over bulk-reader when unsure.
+description: Reader for questions about large files that need understanding but
+  no decisions - how a module handles errors or retries, which call sites pass a
+  given argument, what a function does on each path, how two files relate. Use
+  instead of reading a big file into the main context. Default to this over
+  bulk-reader when unsure.
+model: opencode-go/muse-ember-1.1#high
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash#high
 permissions:
   - action: edit
     resource: "*"

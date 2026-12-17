@@ -109,7 +109,8 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 
 ## Headless CLI workers (Claude Code, Codex, OpenCode, local Copilot)
 
-- When I allow another runtime's CLI, run it directly with `agent-worker`. No Copilot host child is required. Each running CLI worker counts against its runtime cap
+- Scope: this section is for a coordinator running in another harness (Claude Code, Codex, Copilot) that drives a CLI worker through `agent-worker`. When you run inside OpenCode itself, delegate with native subagents or child sessions instead — do not wrap your own runtime in `agent-worker` to talk to itself. Cross-harness driving stays `agent-worker`
+- When I allow another runtime's CLI, run it directly with `agent-worker` (from another harness; see scope above). No Copilot host child is required. Each running CLI worker counts against its runtime cap
 - Drive it with `~/.config/claude/bin/agent-worker` (`--help` lists the commands): `init NAME --backend claude|codex|opencode|copilot --cwd DIR --model M --effort E [--add-dir DIR] [--allow-paid]`. State for new turns lives in `~/.local/share/ai-sessions/.workers/NAME`. `AGENT_WORKER_HOME` can still select legacy state for inspection or stop
 - Each `send` runs one turn that ends on its own. The next `send` resumes the same session with its context: `claude -p --resume ID`, `codex exec resume ID` or `opencode run --session ID`
 - Use only the OpenCode models I allow; `work.md` lists them. `init` and `send` refuse an unapproved model id. `--allow-paid` records the exception in the worker config; a paid id added later still stops the turn

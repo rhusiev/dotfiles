@@ -1,7 +1,8 @@
 ---
-description: Review an ordinary code change for bugs and regressions. Use complex-code-reviewer for subtle interactions or concurrency
+description: Review an ordinary code change for bugs and regressions. Use
+  complex-code-reviewer for subtle interactions or concurrency
+model: opencode-go/muse-ember-1.1#high
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash#high
 permissions:
   - action: edit
     resource: "*"

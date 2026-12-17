@@ -1,0 +1,6 @@
+[Unit]
+Description=Prune Docker build cache and dangling images weekly
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker builder prune -af
+ExecStart=/usr/bin/docker image prune -f

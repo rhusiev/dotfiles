@@ -23,6 +23,10 @@ gpu_screen_recorder_pause_unpause_recording=Meta+F2,Meta+F2,Pause/unpause record
 gpu_screen_recorder_save_replay=Meta+F3,Meta+F3,Save replay
 gpu_screen_recorder_start_stop_recording=Meta+F1,Meta+F1,Start/stop recording/replay/streaming
 
+[com.discordapp.Discord]
+_k_friendly_name=Discord
+discord-toggle-mute=Ctrl+Alt+\\\\,Ctrl+Alt+\\\\,Toggle Mute
+
 [khotkeys]
 _k_friendly_name=Custom Shortcuts Service
 {04f4759d-09d2-46b2-a1c7-a23109fad070}=Ctrl+Alt+M,none,m
