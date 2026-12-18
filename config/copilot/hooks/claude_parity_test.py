@@ -1481,6 +1481,45 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(checkpoint.read_bytes(), initial)
         self.assertTrue((self.root / ".copilot-recovery" / f"{KEY}.json").is_file())
 
+    def recover_after_damaged_checkpoint(self, damage: str | None) -> None:
+        """Damage the checkpoint during compaction, then expect normal recovery.
+
+        None deletes the file, as the recovery prompt tells agents to do.
+        """
+        plan = self.bind()
+        transcript = self.transcript({
+            "type": "user.message", "data": {"content": "before save"},
+        })
+        self.compaction_event("start", "current")
+        self.hook("preCompact", transcriptPath=str(transcript))
+        checkpoint = plan.parent / "pre-compact-checkpoint.json"
+        if damage is None:
+            checkpoint.unlink()
+        else:
+            checkpoint.write_text(damage)
+        self.transcript({"type": "user.message", "data": {"content": "during"}})
+        self.compaction_event("complete", "current", success=True)
+        output = self.hook("preToolUse", toolName="bash")
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("AFTER COMPACTION", output["permissionDecisionReason"])
+        self.assertIn(
+            {"role": "user", "text": "during"},
+            json.loads(checkpoint.read_text())["entries"],
+        )
+        self.assertFalse((self.root / ".copilot-recovery" / f"{KEY}.json").exists())
+
+    def test_recovery_survives_a_deleted_checkpoint(self) -> None:
+        self.recover_after_damaged_checkpoint(None)
+
+    def test_recovery_survives_an_empty_checkpoint(self) -> None:
+        self.recover_after_damaged_checkpoint("")
+
+    def test_recovery_survives_a_corrupt_checkpoint(self) -> None:
+        self.recover_after_damaged_checkpoint("{")
+
+    def test_recovery_survives_a_checkpoint_with_the_wrong_shape(self) -> None:
+        self.recover_after_damaged_checkpoint('{"entries": 3}')
+
     def test_compaction_recovery_includes_only_conversation_through_completion(self) -> None:
         plan = self.bind()
         transcript = self.transcript({
