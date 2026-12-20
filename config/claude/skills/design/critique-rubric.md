@@ -6,14 +6,14 @@ Notice: modified from Impeccable by Paul Bakaus (https://github.com/pbakaus/impe
 
 ## Heuristic scores
 
-Score each of Nielsen's ten heuristics 0-4. Mark one "n/a" with a one-line reason only when it cannot apply to the surface. The maximum is 4 times the scored count: print "24/32", never "/40" over a partial set. Expect most real interfaces between 20 and 32 of 40
+Score each of Nielsen's ten heuristics 0-4. Mark one "n/a" with a one-line reason only when it cannot apply to the surface. The maximum is 4 times the scored count: print "24/32", never "/40" over a partial set
 
 | # | Heuristic | Check for | 0 | 4 |
 | --- | --- | --- | --- | --- |
 | 1 | Visibility of system status | loading, confirmation of each action, progress, current location, inline validation | no feedback, the user guesses what happened | every action confirms, progress always visible |
 | 2 | Match with the real world | the user's words, logical order, recognizable icons, natural reading flow | pure jargon | speaks the user's language throughout |
 | 3 | User control and freedom | undo, cancel, clear back, clear filters, a way out of every step | trapped, only a restart helps | undo, cancel, back and escape everywhere |
-| 4 | Consistency and standards | one term per concept, same action same result, platform conventions, one look per control | feels like several products | one system, predictable |
+| 4 | Consistency and standards | one term per concept, same action same result, platform conventions, one look per control, the same control in the same place on every screen of its kind | feels like several products | one system, predictable |
 | 5 | Error prevention | confirms for destructive actions, input constraints, safe defaults, drafts kept | errors easy, no guardrails | constraints leave little room for error |
 | 6 | Recognition over recall | visible options, recents, autocomplete, labels on icons, nothing to remember from a past screen | heavy memorization | everything discoverable |
 | 7 | Flexibility and efficiency | shortcuts, recents and favorites, bulk actions, an expert path | one rigid path | several paths, power features |
@@ -25,7 +25,7 @@ Between the anchors: 1 rare or broken, 2 partial with major gaps, 3 good with mi
 
 Bands, as a share of the applicable maximum (24/32 is 75 %, good): 90-100 % excellent, polish only. 70-89 % good, fix the weak areas. 50-69 % acceptable, significant work before users are happy. 30-49 % poor, the core task is broken. Under 30 % critical, redesign. On 40 the bands are 36-40, 28-35, 20-27, 12-19 and 0-11
 
-For each heuristic below 4, name the finding IDs whose fixes earn the next point ("F3, F7 -> 3"), P0 and P1 first
+For each heuristic below 4, name the finding IDs whose fixes earn the next point ("C20261220-F3, -F7 -> 3"), P0 and P1 first. Severities P0-P3 are defined in [Review](SKILL.md#review)
 
 ## Cognitive load
 
@@ -52,11 +52,14 @@ Walk the primary task as 2-3 of these, plus 1-2 personas from the product's own 
 - **Stress tester:** empty, one, a thousand items; very long text; refresh mid-task; odd input. Fails on: silent failures, technical errors, lost work, an empty state with no next step, similar actions that behave differently
 - **One-handed phone user:** interrupted, on a slow link. Fails on: frequent controls at the top, state lost on return, heavy assets, targets under 44 px, typing where a choice would do
 
-Pick by surface: map or transit tool: one-handed, first-timer, stress tester. Dashboard or admin: expert, assistive. Form or wizard: first-timer, assistive, one-handed. Landing page: first-timer, stress tester, one-handed
+- Map or transit tool: one-handed, first-timer, stress tester
+- Dashboard or admin: expert, assistive
+- Form or wizard: first-timer, assistive, one-handed
+- Landing page: first-timer, stress tester, one-handed
 
 ## Report
 
-Line 1 names the method: "Method: two isolated reviewers (A: <id>, B: <id>)", or "DEGRADED: single context (<reason>)". A silent degraded critique is a failed critique
+The first line, before item 1, names the method: "Method: two isolated reviewers (A: <id>, B: <id>)", or "DEGRADED: single context (<date and my words declining separate sessions>)". A silent degraded critique is a failed critique
 
 1. Design health: the ten scores in a table (`# | Heuristic | Score | Key issue`), the total over the applicable maximum and its band
 2. Specificity verdict: could an unrelated product use this unchanged? Then the [generic look](SKILL.md#generic-look) hits and the detector counts, each labeled by source
@@ -66,11 +69,9 @@ Line 1 names the method: "Method: two isolated reviewers (A: <id>, B: <id>)", or
 6. Persona red flags: per persona, the exact elements that fail them
 7. Cognitive load: failures and decision points over 4 options
 8. Minor observations
-9. Questions that could unlock a stronger solution
-10. All findings: `ID | P | Heuristic | Where | What | Fix`, one row each, never bundled or capped
-11. Since last run: each earlier finding ID as fixed, partly fixed, open or unchecked. Scores are not changed by this section
-12. Run notes: skipped or failed steps with reasons and fallbacks
-
-A critique I asked for ends with 2-4 questions grounded in findings, each with 2-3 options and a default. Cover priority, design intent where the tone misfits, scope (top 3, P0-P1 only, all) and what is off limits. Nothing follows the questions. Skip them on a qualification run or with fewer than 3 priority issues, and say "Questions skipped: <reason>"
+9. All findings: `ID | P | Heuristic | Where | What | Fix`, one row each, never bundled or capped
+10. Since last run: each earlier finding ID as fixed, partly fixed, open or unchecked. Scores are not changed by this section
+11. Run notes: skipped or failed steps with reasons and fallbacks
+12. Questions, last: on a critique I asked for, 2-4 questions grounded in findings, each with 2-3 options and a default. Cover priority, design intent where the tone misfits, scope (top 3, P0-P1 only, all) and what is off limits. On a qualification run, write "Questions skipped: qualification run" here instead
 
 Be direct: exact element, user effect, concrete fix. No vague suggestions, no softened criticism

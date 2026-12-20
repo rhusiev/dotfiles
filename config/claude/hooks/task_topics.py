@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
 
 from guide_state import GUIDES_ROOT
 
@@ -17,18 +19,27 @@ TOPICS = frozenset({
 CODE = {"code-style", "verification"}
 COORDINATION = {"delegation", "orchestration"}
 UI_SUFFIXES = {".css", ".scss", ".html", ".jsx", ".tsx", ".vue", ".svelte"}
+# What a person sees without being code: Flutter's translated copy and iOS
+# interface builder files
+UI_COPY_SUFFIXES = {".arb", ".storyboard", ".xib"}
 # Native app sources hold both UI and logic. One counts as UI when its edit or
 # its head imports a UI toolkit: Flutter widgets, Compose UI, Android views,
 # SwiftUI, UIKit or AppKit. Flutter's foundation and services libraries and
-# Compose's runtime are logic, so they do not count
+# Compose's runtime are logic, so they do not count, except `Composable`, the
+# mark of a UI function. A Dart `part of` file has no imports of its own and
+# usually holds widgets, so it counts. Only import lines count: a comment or
+# string naming a toolkit does not. A patch line keeps its leading `+`
 NATIVE_SUFFIXES = {".dart", ".kt", ".swift", ".java"}
 UI_IMPORTS = re.compile(
+    r"^[+]?\ufeff?[ \t]*(?:import|export)[ \t]+[^\n]*?(?:"
     r"package:flutter/(?!(?:foundation|services)\.dart)"
-    r"|androidx\.compose\.(?!runtime\.)"
+    r"|\bandroidx\.compose\.(?!runtime\.(?!Composable\b))"
+    r"|\bandroidx\.wear\.compose\.|\bandroidx\.tv\."
     r"|\bandroid\.(?:widget|view)\."
     r"|\bandroidx\.(?:appcompat|fragment|recyclerview|constraintlayout)\."
-    r"|\bcom\.google\.android\.material\."
-    r"|^\ufeff?[ \t]*(?:@\w+[ \t]+)*import[ \t]+"
+    r"|\bcom\.google\.android\.material\.)"
+    r"|^[+]?\ufeff?[ \t]*part[ \t]+of\b"
+    r"|^[+]?\ufeff?[ \t]*(?:@\w+[ \t]+)*import[ \t]+"
     r"(?:(?:struct|class|enum|protocol|func|var|let|typealias)[ \t]+)?"
     r"(?:SwiftUI|UIKit|AppKit|Cocoa)\b",
     re.M,
@@ -40,10 +51,13 @@ RES_UI_FOLDERS = ("layout", "menu", "drawable", "mipmap", "anim", "animator",
 # Bytes of an existing file searched for UI_IMPORTS: imports sit at the top
 UI_SNIFF_BYTES = 65536
 CODE_SUFFIXES = UI_SUFFIXES | NATIVE_SUFFIXES | set(
-    ".py .rs .c .cc .cpp .h .hpp .go .kts .js .mjs .ts .rb "
+    ".py .rs .c .cc .cpp .h .hpp .go .js .mjs .ts .rb "
     ".sh .bash .zsh .fish .lua .sql .ipynb".split()
 )
 PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.M)
+# Every runtime's names for a patch: Codex and Copilot `apply_patch`, OpenCode
+# `patchText` before its plugin maps it to `patch`
+PATCH_KEYS = ("input", "patch", "patch_text", "patchText", "command")
 GIT_ACTIONS = set(
     "add am apply branch checkout cherry-pick clean clone commit config fetch init "
     "merge mv pull push rebase reset restore revert rm stash switch tag worktree".split()
@@ -62,16 +76,16 @@ def skill_path(name: str) -> Path:
 def edit_paths(args: dict, cwd: str) -> set[Path]:
     """Include both names of a patch move and every file of a multi-file edit."""
     names = [args.get(key) for key in ("file_path", "notebook_path", "path")]
-    for key in ("input", "patch", "patch_text", "command"):
+    for key in PATCH_KEYS:
         if isinstance(args.get(key), str):
-            names.extend(PATCH_PATH.findall(args[key]))
+            names.extend(name.strip() for name in PATCH_PATH.findall(args[key]))
     return {Path(cwd) / Path(name).expanduser() for name in names if isinstance(name, str)}
 
 
 def is_ui_file(path: Path, edit_text: str) -> bool:
     """Web UI by suffix, Android resources by folder, native sources by imports."""
     suffix = path.suffix.lower()
-    if suffix in UI_SUFFIXES:
+    if suffix in UI_SUFFIXES | UI_COPY_SUFFIXES:
         return True
     if suffix == ".xml":
         return path.parent.parent.name == "res" and path.parent.name.split("-")[0] in RES_UI_FOLDERS
@@ -80,21 +94,25 @@ def is_ui_file(path: Path, edit_text: str) -> bool:
     if UI_IMPORTS.search(edit_text):
         return True
     try:
-        # is_file first: a FIFO or device named like a source would block
-        if not path.is_file():
-            return False
-        with path.open("rb") as file:
-            head = file.read(UI_SNIFF_BYTES).decode("utf-8", "replace")
+        # Nonblocking, then checked on the open file itself: a FIFO or device
+        # named like a source, even one swapped in after a check, never blocks
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except (OSError, ValueError):
         # A new or unreadable file: only the edit's own text can show UI
         return False
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        try:
+            head = file.read(UI_SNIFF_BYTES).decode("utf-8", "replace")
+        except OSError:
+            return False
     return bool(UI_IMPORTS.search(head))
 
 
 # Every runtime's names for the text an edit writes: Claude, Codex, Copilot
 # (`create` sends `file_text`) and OpenCode (`newString`)
 EDIT_TEXT_KEYS = ("content", "new_string", "new_str", "newString", "file_text")
-PATCH_KEYS = ("input", "patch", "patch_text", "patchText", "command")
 PATCH_SECTION = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
 
 

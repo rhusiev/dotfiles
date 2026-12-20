@@ -159,6 +159,29 @@ class TopicGateTest(unittest.TestCase):
              code | {"design"}),
             ("Write", {"file_path": str(self.root / "Color.swift"),
                        "content": "\ufeffimport struct SwiftUI.Color\n"}, code | {"design"}),
+            # The mark of a Compose UI function, though it lives in the runtime
+            ("Write", {"file_path": str(self.root / "Screen2.kt"),
+                       "content": "import androidx.compose.runtime.Composable\n"}, code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Watch.kt"),
+                       "content": "import androidx.wear.compose.material.Text\n"}, code | {"design"}),
+            # A Dart part has no imports of its own and usually holds widgets
+            ("Write", {"file_path": str(self.root / "row.dart"),
+                       "content": "part of 'panel.dart';\n"}, code | {"design"}),
+            # A toolkit named outside an import line is not UI
+            ("Write", {"file_path": str(self.root / "e.dart"),
+                       "content": "// unlike package:flutter/material.dart\nint e() => 1;\n"},
+             code),
+            ("Write", {"file_path": str(self.root / "Log.kt"),
+                       "content": "val tag = \"android.view.Window\"\n"}, code),
+            # Copy and interface builder files are seen, not run
+            ("Write", {"file_path": str(self.root / "lib/l10n/app_uk.arb")}, {"design"}),
+            ("Write", {"file_path": str(self.root / "Main.storyboard")}, {"design"}),
+            ("Write", {"file_path": str(self.root / "pom.xml")}, set()),
+            # Android takes no folders below a resource folder
+            ("Write", {"file_path": str(self.root / "app/res/layout/sub/main.xml")}, set()),
+            # OpenCode's write, as its plugin maps it
+            ("Write", {"file_path": str(self.root / "f.dart"), "filePath": str(self.root / "f.dart"),
+                       "content": "import 'package:flutter/material.dart';\n"}, code | {"design"}),
         ]
         for name, args, expected in cases:
             with self.subTest(tool=name, args=args):
@@ -172,20 +195,63 @@ class TopicGateTest(unittest.TestCase):
             "*** Add File: notes.md\n+Uses package:flutter/material.dart\n"
             "*** End Patch\n"
         )
-        for name, args in (("apply_patch", patch), ("apply_patch", {"patchText": patch})):
-            with self.subTest(args=type(args).__name__):
-                event = {**self.session, "cwd": str(self.root), "tool_name": name, "tool_input": args}
-                self.assertNotIn("design", topics.required_topics(event))
         ui = patch.replace("+int scan() => 1;", "+import 'package:flutter/material.dart';")
-        event = {**self.session, "cwd": str(self.root), "tool_name": "apply_patch", "tool_input": ui}
-        self.assertIn("design", topics.required_topics(event))
+        # Codex and Copilot send the patch bare or as `input`; OpenCode sends
+        # `patchText`, which its plugin copies to `patch`
+        shapes = (
+            lambda text: text,
+            lambda text: {"input": text},
+            lambda text: {"patchText": text},
+            lambda text: {"patchText": text, "patch": text},
+        )
+        for i, shape in enumerate(shapes):
+            for text, design in ((patch, False), (ui, True)):
+                with self.subTest(shape=i, design=design):
+                    event = {**self.session, "cwd": str(self.root),
+                             "tool_name": "apply_patch", "tool_input": shape(text)}
+                    found = topics.required_topics(event)
+                    self.assertIn("code-style", found)
+                    self.assertEqual("design" in found, design)
 
-    def test_a_source_that_is_not_a_regular_file_is_not_opened(self) -> None:
+    def test_an_edit_without_imports_is_judged_by_the_file_it_changes(self) -> None:
+        lib = self.root / "lib"
+        lib.mkdir()
+        (lib / "panel.dart").write_text("import 'package:flutter/material.dart';\n")
+        # Invalid UTF-8 before the import still reads
+        (lib / "bytes.dart").write_bytes(b"// \xff\xfe\nimport 'package:flutter/widgets.dart';\n")
+        # Imports sit at the top: one past the sniffed head does not count
+        (lib / "long.dart").write_text(
+            "//\n" * (topics.UI_SNIFF_BYTES // 3 + 1) + "import 'package:flutter/material.dart';\n")
+        code = {"code-style", "verification"}
+        cases = [
+            # Relative to the session's directory, as every runtime may send it
+            ({"file_path": "lib/panel.dart", "new_string": "x"}, code | {"design"}),
+            ({"file_path": str(lib / "bytes.dart"), "new_string": "x"}, code | {"design"}),
+            ({"file_path": str(lib / "long.dart"), "new_string": "x"}, code),
+            ({"input": "*** Begin Patch\n*** Update File: lib/panel.dart \r\n@@\n-a\n+b\n"
+                       "*** End Patch\n"}, code | {"design"}),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                event = {**self.session, "cwd": str(self.root), "tool_name": "Edit",
+                         "tool_input": args}
+                self.assertEqual(topics.required_topics(event), expected)
+
+    def test_a_source_that_cannot_be_read_as_a_file_is_not_ui(self) -> None:
         fifo = self.root / "pipe.dart"
         os.mkfifo(fifo)
-        event = {**self.session, "tool_name": "Edit",
-                 "tool_input": {"file_path": str(fifo), "new_string": "x"}}
-        self.assertEqual(topics.required_topics(event), {"code-style", "verification"})
+        linked = self.root / "linked.dart"
+        linked.symlink_to(fifo)
+        locked = self.root / "locked.dart"
+        locked.write_text("import 'package:flutter/material.dart';\n")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        paths = [fifo, linked] + ([] if os.access(locked, os.R_OK) else [locked])
+        for path in paths:
+            with self.subTest(path=path.name):
+                event = {**self.session, "tool_name": "Edit",
+                         "tool_input": {"file_path": str(path), "new_string": "x"}}
+                self.assertEqual(topics.required_topics(event), {"code-style", "verification"})
 
     def test_every_skill_requires_current_complete_bytes_in_each_context(self) -> None:
         calls = {

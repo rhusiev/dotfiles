@@ -1573,6 +1573,37 @@ class ClaudeParityTest(unittest.TestCase):
             self.assertEqual(output["permissionDecision"], "deny")
             self.assertIn(str(target), output["permissionDecisionReason"])
 
+    def test_native_ui_edits_need_the_design_skill_in_every_copilot_shape(self) -> None:
+        """Copilot's create, edit and patch reach the shared UI gate translated."""
+        design = self.home / ".config/claude/skills/design/SKILL.md"
+        design.parent.mkdir(parents=True)
+        design.write_text("Fixture design\n")
+        self.read_skills("code-style", "verification")
+        lib = self.home / "app" / "lib"
+        lib.mkdir(parents=True)
+        widget = lib / "panel.dart"
+        widget.write_text("import 'package:flutter/material.dart';\n")
+        ui = "import 'package:flutter/material.dart';\n"
+        cases = {
+            "create": {"toolName": "create",
+                       "toolArgs": {"path": str(lib / "new.dart"), "file_text": ui}},
+            "edit": {"toolName": "edit",
+                     "toolArgs": {"path": str(lib / "b.dart"), "old_str": "a", "new_str": ui}},
+            "edit of a widget file": {"toolName": "edit",
+                                      "toolArgs": {"path": str(widget), "old_str": "a", "new_str": "b"}},
+            "apply_patch": {"toolName": "apply_patch", "toolArgs": (
+                f"*** Begin Patch\n*** Update File: {widget}\n@@\n-a\n+b\n*** End Patch\n")},
+        }
+        for label, fields in cases.items():
+            with self.subTest(label):
+                reason = self.hook("preToolUse", **fields)["permissionDecisionReason"]
+                self.assertIn("/design/SKILL.md", reason)
+        logic = {"toolName": "create",
+                 "toolArgs": {"path": str(lib / "scan.dart"), "file_text": "int scan() => 1;\n"}}
+        self.assertEqual(self.hook("preToolUse", **logic), {})
+        self.read_skills("design")
+        self.assertEqual(self.hook("preToolUse", **cases["create"]), {})
+
     def test_missing_escalation_block_retries_once(self) -> None:
         """A reader gets one explicit correction turn, not an endless loop."""
         for expected in ("block", None):
