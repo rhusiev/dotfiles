@@ -25,7 +25,7 @@ Between the anchors: 1 rare or broken, 2 partial with major gaps, 3 good with mi
 
 Bands, as a share of the applicable maximum (24/32 is 75 %, good): 90-100 % excellent, polish only. 70-89 % good, fix the weak areas. 50-69 % acceptable, significant work before users are happy. 30-49 % poor, the core task is broken. Under 30 % critical, redesign. On 40 the bands are 36-40, 28-35, 20-27, 12-19 and 0-11
 
-For each heuristic below 4, name the finding IDs whose fixes earn the next point ("C20261220-F3, -F7 -> 3"), P0 and P1 first. Severities P0-P3 are defined in [Review](SKILL.md#review)
+For each heuristic below 4, name the finding IDs whose fixes earn the next point ("C20261220b-F3, -F7 -> 3"), P0 and P1 first. Severities P0-P3 are defined in [Review](SKILL.md#review)
 
 ## Cognitive load
 

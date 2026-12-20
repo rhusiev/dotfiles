@@ -171,6 +171,15 @@ class TopicGateTest(unittest.TestCase):
                        "content": "part of 'scan.dart';\n"}, code),
             ("Write", {"file_path": str(self.root / "orphan.dart"),
                        "content": "part of 'missing.dart';\n"}, code),
+            ("Write", {"file_path": str(widget.parent / "src" / "tile.dart"),
+                       "content": "part of 'package:app/panel.dart';\n"}, code | {"design"}),
+            # Compose entry points and wildcard runtime imports
+            ("Write", {"file_path": str(self.root / "Main.kt"),
+                       "content": "import androidx.activity.compose.setContent\n"}, code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Nav.kt"),
+                       "content": "import androidx.navigation.compose.NavHost\n"}, code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Any.kt"),
+                       "content": "import androidx.compose.runtime.*\n"}, code | {"design"}),
             # Swift 5.9 access levels and attributes with arguments
             ("Write", {"file_path": str(self.root / "Pub.swift"),
                        "content": "public import SwiftUI\n"}, code | {"design"}),
@@ -267,6 +276,16 @@ class TopicGateTest(unittest.TestCase):
         device = self.root / "device.dart"
         device.symlink_to("/dev/null")
         paths = [fifo, linked, device] + ([] if os.access(locked, os.R_OK) else [locked])
+        real_open = os.open
+
+        def guarded_open(path, *args, **kwargs):
+            # The stat check must keep anything but a regular file unopened
+            self.assertNotIn(Path(path).name, {"pipe.dart", "linked.dart", "device.dart"})
+            return real_open(path, *args, **kwargs)
+
+        patch = mock.patch.object(topics.os, "open", guarded_open)
+        patch.start()
+        self.addCleanup(patch.stop)
         for path in paths:
             with self.subTest(path=path.name):
                 event = {**self.session, "tool_name": "Edit",

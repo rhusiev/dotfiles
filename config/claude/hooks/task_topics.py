@@ -32,7 +32,8 @@ NATIVE_SUFFIXES = {".dart", ".kt", ".swift", ".java"}
 UI_IMPORTS = re.compile(
     r"^[+]?\ufeff?[ \t]*(?:import|export)[ \t]+[^\n]*?(?:"
     r"package:flutter/(?!(?:foundation|services)\.dart)"
-    r"|\bandroidx\.compose\.(?!runtime\.(?!Composable\b))"
+    r"|\bandroidx\.compose\.(?!runtime\.(?!Composable\b|\*))"
+    r"|\bandroidx\.(?:activity|navigation)\.compose\."
     r"|\bandroidx\.wear\.compose\.|\bandroidx\.tv\."
     r"|\bandroid\.(?:widget|view)\."
     r"|\bandroidx\.(?:appcompat|fragment|recyclerview|constraintlayout)\."
@@ -123,7 +124,18 @@ def is_ui_file(path: Path, edit_text: str) -> bool:
     # A part shares its library's imports, so its library decides. One level
     # only: a library is never a part itself
     part = DART_PART.search(edit_text) or DART_PART.search(head)
-    return bool(part) and bool(UI_IMPORTS.search(file_head(path.parent / part.group(1))))
+    return bool(part) and bool(UI_IMPORTS.search(file_head(dart_library(path, part.group(1)))))
+
+
+def dart_library(part: Path, uri: str) -> Path:
+    """The file a `part of` URI names: relative to the part, or a `package:`
+    URI under the nearest `lib/` above it. The library-name form `part of a.b;`
+    names no file and stays unresolved."""
+    if not uri.startswith("package:"):
+        return part.parent / uri
+    lib = next((folder for folder in part.parents if folder.name == "lib"), None)
+    inside = uri.removeprefix("package:").partition("/")[2]
+    return lib / inside if lib and inside else part.parent / "missing"
 
 
 # Every runtime's names for the text an edit writes: Claude, Codex, Copilot
