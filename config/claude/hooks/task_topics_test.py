@@ -139,6 +139,8 @@ class TopicGateTest(unittest.TestCase):
             ("Write", {"file_path": str(self.root / "app/res/layout-land/main.xml")}, {"design"}),
             ("Write", {"file_path": str(self.root / "app/res/values-uk/strings.xml")}, {"design"}),
             ("Write", {"file_path": str(self.root / "app/res/xml/backup_rules.xml")}, set()),
+            ("Write", {"file_path": str(self.root / "app/res/xml/settings.xml"),
+                       "content": "<androidx.preference.PreferenceScreen>\n"}, {"design"}),
             # Copilot's create and OpenCode's edit name the text differently
             ("Write", {"file_path": str(self.root / "a.dart"),
                        "file_text": "import 'package:flutter/material.dart';\n"}, code | {"design"}),
@@ -171,6 +173,9 @@ class TopicGateTest(unittest.TestCase):
                        "content": "part of 'scan.dart';\n"}, code),
             ("Write", {"file_path": str(self.root / "orphan.dart"),
                        "content": "part of 'missing.dart';\n"}, code),
+            # The legacy library-name form names no file to judge by
+            ("Write", {"file_path": str(widget.parent / "legacy.dart"),
+                       "content": "part of app.panel;\n"}, code),
             ("Write", {"file_path": str(widget.parent / "src" / "tile.dart"),
                        "content": "part of 'package:app/panel.dart';\n"}, code | {"design"}),
             # Compose entry points and wildcard runtime imports
@@ -201,6 +206,8 @@ class TopicGateTest(unittest.TestCase):
             # Copy and interface builder files are seen, not run
             ("Write", {"file_path": str(self.root / "lib/l10n/app_uk.arb")}, {"design"}),
             ("Write", {"file_path": str(self.root / "Main.storyboard")}, {"design"}),
+            ("Write", {"file_path": str(self.root / "uk.lproj/Localizable.strings")}, {"design"}),
+            ("Write", {"file_path": str(self.root / "Localizable.xcstrings")}, {"design"}),
             ("Write", {"file_path": str(self.root / "pom.xml")}, set()),
             # Android takes no folders below a resource folder
             ("Write", {"file_path": str(self.root / "app/res/layout/sub/main.xml")}, set()),

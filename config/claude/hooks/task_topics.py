@@ -19,9 +19,9 @@ TOPICS = frozenset({
 CODE = {"code-style", "verification"}
 COORDINATION = {"delegation", "orchestration"}
 UI_SUFFIXES = {".css", ".scss", ".html", ".jsx", ".tsx", ".vue", ".svelte"}
-# What a person sees without being code: Flutter's translated copy and iOS
-# interface builder files
-UI_COPY_SUFFIXES = {".arb", ".storyboard", ".xib"}
+# What a person sees without being code: Flutter and iOS translated copy and
+# iOS interface builder files
+UI_COPY_SUFFIXES = {".arb", ".strings", ".stringsdict", ".xcstrings", ".storyboard", ".xib"}
 # Native app sources hold both UI and logic. One counts as UI when its edit or
 # its head imports a UI toolkit: Flutter widgets, Compose UI, Android views,
 # SwiftUI, UIKit or AppKit. Flutter's foundation and services libraries and
@@ -45,12 +45,16 @@ UI_IMPORTS = re.compile(
     r"(?:SwiftUI|UIKit|AppKit|Cocoa|WatchKit|TVUIKit)\b",
     re.M,
 )
-# A Dart part has no imports of its own: it is judged by the file it is part of
+# A Dart part has no imports of its own: it is judged by the file it is part of.
+# The legacy form `part of a.b;` names a library, not a file, so such a part
+# counts only by its own imports
 DART_PART = re.compile(r"^[+]?\ufeff?[ \t]*part[ \t]+of[ \t]+['\"]([^'\"]+)['\"]", re.M)
 # Android resource folders a person sees: layouts, menus, drawables, colors,
-# strings and themes. `xml/` and `raw/` hold configuration and data
+# strings and themes. `raw/` holds data. `xml/` holds configuration, except a
+# settings screen, which its root element marks
 RES_UI_FOLDERS = ("layout", "menu", "drawable", "mipmap", "anim", "animator",
                   "navigation", "color", "values", "font")
+SETTINGS_SCREEN = re.compile(r"<(?:[\w.]+\.)?PreferenceScreen\b")
 # Bytes of an existing file searched for UI_IMPORTS: imports sit at the top
 UI_SNIFF_BYTES = 65536
 CODE_SUFFIXES = UI_SUFFIXES | NATIVE_SUFFIXES | set(
@@ -117,7 +121,12 @@ def is_ui_file(path: Path, edit_text: str) -> bool:
     if suffix in UI_SUFFIXES | UI_COPY_SUFFIXES:
         return True
     if suffix == ".xml":
-        return path.parent.parent.name == "res" and path.parent.name.split("-")[0] in RES_UI_FOLDERS
+        if path.parent.parent.name != "res":
+            return False
+        folder = path.parent.name.split("-")[0]
+        if folder == "xml":
+            return bool(SETTINGS_SCREEN.search(edit_text) or SETTINGS_SCREEN.search(file_head(path)))
+        return folder in RES_UI_FOLDERS
     if suffix not in NATIVE_SUFFIXES:
         return False
     if UI_IMPORTS.search(edit_text):

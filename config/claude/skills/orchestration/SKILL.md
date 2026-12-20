@@ -58,6 +58,7 @@ Applies when I ask you to run a project as orchestrator: plan the work, dispatch
 ## Review and merge
 
 - Sub-agent output is a lead, not evidence. A green report proves nothing. Before merge, read the diff, verify the claims and the specific lines and command results yourself, run the task's checks and the narrowest integration checks, and compare with the acceptance criteria. Wrong or unproven: send it back with the exact defect and the evidence needed. Record which conclusions came from a sub-agent and whether you verified them
+- A user-visible UI change merges only under the design [merge rule](../design/SKILL.md#critique)
 - Merge only a reviewed branch. Rebase onto the current integration branch, resolve conflicts or send them back, rerun the checks, merge. Then delete the branch and worktree unless I asked to keep them
 - Keep the integration branch releasable: complete the required gate before each merge and run release checks before each alpha tag. An alpha is a semantic-version prerelease from the integration branch; breaking changes are allowed and the version says so
 - A stable release needs my test of the prerelease and my explicit approval. Never push the default branch or publish a release, tag or public statement without it

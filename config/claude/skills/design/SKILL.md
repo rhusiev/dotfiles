@@ -61,13 +61,13 @@ Merge rule:
 - A merge needs a saved critique that covers the merged UI, with no open P0 or P1 and no untested probe or mandatory check. Record each deferred P2 or P3 with an owner
 - A critique covers the UI-affecting inputs and the rendered build it names. A rebase or a commit that changes no UI keeps it, with that reason recorded per Stages step 4
 - A fix limited to a saved critique's findings needs the by-ID retest of Stages step 4, plus Stages step 5 when it closes a P0 or P1. It needs a full critique when it changes a task, state or other review input
-- The retest goes into a dated addendum of the saved report, which then covers the new revision. The file keeps its original name
+- The retest goes into a dated addendum of the saved report, which then covers the new revision for merge and presentation. The file keeps its original name, and its first line lists every revision it covers
 
 1. **Resolve the target**
    - Name the surface, revision or build, entry point, sizes, data or fixture, and locale
    - Name how it renders: browser URL, emulator, device or `flutter run -d`, and the device slot that applies (`work.md`). A screenshot set serves only a static comp: anything with interactions needs a live render. Without one, hold: A cannot start from source
    - Both reviewers read this file in full, the rubric, and the product's design language, decisions, Rejected list and my verbatim feedback
-   - Withhold earlier critique reports and their finding IDs until A is recorded
+   - Withhold the `critiques/` folder, earlier reports and their finding IDs until A is recorded
 2. **Run two isolated reviewers.** Use two fresh child sessions per [orchestration](../orchestration/SKILL.md#roles), neither of them the author. Neither sees the other's output, the author's defense or the coordinator's verdict before submitting. An author never critiques their own change. An author without a way to start reviewers hands the candidate to the coordinator. A coordinator who authored the change and cannot start reviewers holds it
    - **A, experience reviewer**, on rendered screens at real size, before any scan output. Walk every screen, not one per type. Settle the specificity verdict before the other judgments
    - A then judges hierarchy, information architecture, composition, type, color, states, copy and edge cases. A runs the [generic look](#generic-look) list, the cognitive load checklist and the ten heuristic scores
@@ -76,13 +76,13 @@ Merge rule:
    - **B, standards reviewer.** B runs `ui_detect.py` per the [generic look](#generic-look) note, and the external checklist. B measures on the rendered surface: data correctness, tokens, contrast, legibility, target sizes, keyboard and touch, focus, overflow, clipped text, layout shift, state changes and errors
    - B covers every state in the contract. B records checked states, measurements, false positives and untested checks
    - **B probes behavior on every screen.** Tap the empty space and the edges of each row: only the control and its label act. Change each per-item setting: the global default and sibling items stay. After each clear or reset, wait or advance time and reopen: a time still tracks now, a reset matches the default. Compare each summary or label with the selection under it: it names what is chosen. Open every overflow menu: one with a single action fails
-   - B records each probe it could not run as untested. An untested probe holds readiness (Stages step 6)
+   - B records each probe it could not run as untested. An untested probe holds readiness (Stages step 6). A probe with nothing to act on is "n/a" with a one-line reason
    - Native screens without a detector: B measures the same on the live render and says so. With only one window, use an isolated view or take turns
    - A build also gets a same-size comparison with its approved prototype and the built-page checklist. Record and resolve every difference
 3. **Keep A unanchored.** Hold B's report unopened until A's is recorded. If early delivery cannot be isolated, run A first, then B. Synthesize only after both
-4. **Synthesize one critique.** The coordinator merges the reports rather than concatenating them: agreement, what only B caught, B's false positives with reasons. The coordinator assigns finding IDs as `C<YYYYMMDD><run letter>-F<n>`, such as `C20261220b-F3`, unique across runs. Use the [report format](critique-rubric.md#report)
+4. **Synthesize one critique.** The coordinator merges the reports rather than concatenating them: agreement, what only A caught, what only B caught, and each reviewer's false positives with reasons. Every kept finding gets an ID. The coordinator assigns finding IDs as `C<YYYYMMDD><run letter>-F<n>`, such as `C20261220b-F3`, unique across runs. Use the [report format](critique-rubric.md#report). The coordinator maps finding IDs to A's heuristic scores; B's findings do not change the scores
    - Then give each earlier report's findings to the current A or B, by finding type, for the by-ID retest of Stages step 4. Put the results and the score trend in the report's "Since last run"
-   - Then save it as `critique-YYYY-MM-DD<run letter>-<short-rev>.md` in the product's design notes directory. With no design notes, create `docs/design/` and tell me
+   - Then save it as `critique-YYYY-MM-DD<run letter>-<short-rev>.md` in the `critiques/` folder of the product's design notes. With no design notes, create `docs/design/critiques/` and tell me
 5. **Close by run type.** A critique I asked for ends with the report's questions. Fix after my answers. A qualification run asks nothing and fixes by the review contract. Fixes return as a new candidate
 
 A degraded critique runs A and B in one context, by a non-author. A runs and is recorded before B. It counts only when I declined separate sessions in writing. Its first line records that, with the date and my words
