@@ -46,7 +46,7 @@ Optional modules may be absent initially. Removing a loaded module or required e
 
 | Observable action | Required topic |
 | --- | --- |
-| Structured source edits, including both paths of moves | Code style and verification, plus Rust or design for known suffixes |
+| Structured source edits, including both paths of moves | Code style and verification, plus Rust, or design for web UI suffixes, native sources with a UI-toolkit import (Dart parts by their library), Android `res/` UI folders and `.arb`/`.storyboard`/`.xib` |
 | Policy and hook edits, plan and binding edits, plan helper | Agent controls or session |
 | Selected test commands, Cargo checks, `agent_check.py` | Verification, plus Rust or agent evidence where applicable |
 | Structured edit under the local `ai-guides` root | Guide maintenance |

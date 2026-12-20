@@ -6,7 +6,7 @@ Notice: modified from Impeccable by Paul Bakaus (https://github.com/pbakaus/impe
 
 ## Heuristic scores
 
-Score each of Nielsen's ten heuristics 0-4. Mark one "n/a" with a one-line reason only when it cannot apply to the surface. The maximum is 4 times the scored count: print "24/32", never "/40" over a partial set
+Score each of Nielsen's ten heuristics 0-4. Mark a heuristic "n/a" with a one-line reason only when it cannot apply to the surface. The maximum is 4 times the scored count: print "24/32", never "/40" over a partial set
 
 | # | Heuristic | Check for | 0 | 4 |
 | --- | --- | --- | --- | --- |
@@ -44,7 +44,7 @@ Name each decision point with more than 4 visible options and its justification 
 
 ## Personas
 
-Walk the primary task as 2-3 of these, plus 1-2 personas from the product's own docs. Invent no audience details. Name the exact elements and interactions that fail each one, not generic traits
+Walk the primary task as the product's own audiences, plus 2-3 of these where they expose a different risk, labeled as assumed lenses. Invent no audience details. Name the exact elements and interactions that fail each one, not generic traits
 
 - **Expert in a hurry:** knows the product, skips onboarding. Fails on: no shortcut for a frequent task, unskippable steps or animation, one at a time where a batch is natural, confirms for low-risk actions
 - **First-timer:** never used this kind of product, leaves rather than explores. Fails on: no obvious first action within 5 s, icon-only controls, jargon, ambiguous next step, no sign of success
@@ -72,7 +72,7 @@ The first line, before item 1, names the method: "Method: two isolated reviewers
 7. Cognitive load: failures and decision points over 4 options
 8. Minor observations
 9. All findings: `ID | P | Heuristic | Where | What | Fix`, one row each, never bundled or capped
-10. Since last run: each earlier finding ID as fixed, partly fixed, open or unchecked. Scores are not changed by this section
+10. Since last run: each earlier finding ID as fixed, partly fixed, open or unchecked, and the score trend. Retest results do not change this run's scores
 11. Run notes: skipped or failed steps with reasons and fallbacks
 12. Questions, last: on a critique I asked for, 2-4 questions grounded in findings, each with 2-3 options and a default. Cover priority, design intent where the tone misfits, scope (top 3, P0-P1 only, all) and what is off limits. On a qualification run, write "Questions skipped: qualification run" here instead
 

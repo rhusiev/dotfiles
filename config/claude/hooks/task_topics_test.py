@@ -191,6 +191,11 @@ class TopicGateTest(unittest.TestCase):
             ("Write", {"file_path": str(self.root / "e.dart"),
                        "content": "// unlike package:flutter/material.dart\nint e() => 1;\n"},
              code),
+            ("Write", {"file_path": str(self.root / "f2.dart"),
+                       "content": "import 'dart:math'; // vs package:flutter/material.dart\n"},
+             code),
+            ("Write", {"file_path": str(self.root / "Acme.java"),
+                       "content": "import com.acme.android.view.Foo;\n"}, code),
             ("Write", {"file_path": str(self.root / "Log.kt"),
                        "content": "val tag = \"android.view.Window\"\n"}, code),
             # Copy and interface builder files are seen, not run
@@ -223,6 +228,7 @@ class TopicGateTest(unittest.TestCase):
             lambda text: {"input": text},
             lambda text: {"patchText": text},
             lambda text: {"patchText": text, "patch": text},
+            lambda text: {"command": text},
         )
         for i, shape in enumerate(shapes):
             for text, design in ((patch, False), (ui, True)):

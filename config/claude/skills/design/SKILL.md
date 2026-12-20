@@ -58,9 +58,9 @@ The critique is the review instrument: two isolated reviewers and one synthesize
 
 Merge rule:
 
-- A merge needs a saved critique with no open P0 or P1 that covers the merged UI. Record each deferred P2 or P3 with an owner
+- A merge needs a saved critique that covers the merged UI, with no open P0 or P1 and no untested probe or mandatory check. Record each deferred P2 or P3 with an owner
 - A critique covers the UI-affecting inputs and the rendered build it names. A rebase or a commit that changes no UI keeps it, with that reason recorded per Stages step 4
-- A fix limited to a saved critique's findings needs only the by-ID retest of step 4. It needs a full critique when it changes a task, state or other review input
+- A fix limited to a saved critique's findings needs the by-ID retest of Stages step 4, plus Stages step 5 when it closes a P0 or P1. It needs a full critique when it changes a task, state or other review input
 - The retest goes into a dated addendum of the saved report, which then covers the new revision. The file keeps its original name
 
 1. **Resolve the target**
@@ -69,7 +69,7 @@ Merge rule:
    - Both reviewers read this file in full, the rubric, and the product's design language, decisions, Rejected list and my verbatim feedback
    - Withhold earlier critique reports and their finding IDs until A is recorded
 2. **Run two isolated reviewers.** Use two fresh child sessions per [orchestration](../orchestration/SKILL.md#roles), neither of them the author. Neither sees the other's output, the author's defense or the coordinator's verdict before submitting. An author never critiques their own change. An author without a way to start reviewers hands the candidate to the coordinator. A coordinator who authored the change and cannot start reviewers holds it
-   - **A, experience reviewer**, on rendered screens at real size, before any scan output. Walk every screen, not one per type. Give the specificity verdict first
+   - **A, experience reviewer**, on rendered screens at real size, before any scan output. Walk every screen, not one per type. Settle the specificity verdict before the other judgments
    - A then judges hierarchy, information architecture, composition, type, color, states, copy and edge cases. A runs the [generic look](#generic-look) list, the cognitive load checklist and the ten heuristic scores
    - A walks the emotional journey: reassurance at high-stakes moments and how each task ends. A walks every required audience and outcome pair and the personas, handoffs included
    - A records where a user hesitates, recalls, misreads or cannot recover. Every defect is its own finding, never bundled or capped. A names 2-3 strengths to keep
@@ -80,12 +80,12 @@ Merge rule:
    - Native screens without a detector: B measures the same on the live render and says so. With only one window, use an isolated view or take turns
    - A build also gets a same-size comparison with its approved prototype and the built-page checklist. Record and resolve every difference
 3. **Keep A unanchored.** Hold B's report unopened until A's is recorded. If early delivery cannot be isolated, run A first, then B. Synthesize only after both
-4. **Synthesize one critique.** The coordinator merges the reports rather than concatenating them: agreement, what only B caught, B's false positives with reasons. The coordinator assigns finding IDs as `C<yyyymmdd><run letter>-F<n>`, such as `C20261220b-F3`, unique across runs. Use the [report format](critique-rubric.md#report)
-   - Then give each earlier report's findings to the current A or B, by finding type, for the by-ID retest of Stages step 4. Put the results in the report's "Since last run" and record the score trend
+4. **Synthesize one critique.** The coordinator merges the reports rather than concatenating them: agreement, what only B caught, B's false positives with reasons. The coordinator assigns finding IDs as `C<YYYYMMDD><run letter>-F<n>`, such as `C20261220b-F3`, unique across runs. Use the [report format](critique-rubric.md#report)
+   - Then give each earlier report's findings to the current A or B, by finding type, for the by-ID retest of Stages step 4. Put the results and the score trend in the report's "Since last run"
    - Then save it as `critique-YYYY-MM-DD<run letter>-<short-rev>.md` in the product's design notes directory. With no design notes, create `docs/design/` and tell me
-5. **Close by run type.** A critique I asked for ends with the report's questions. Fix after my answers. A qualification run asks nothing: write "Questions skipped: qualification run" and fix by the review contract. Fixes return as a new candidate
+5. **Close by run type.** A critique I asked for ends with the report's questions. Fix after my answers. A qualification run asks nothing and fixes by the review contract. Fixes return as a new candidate
 
-A degraded critique runs A and B in one context, by a non-author. It counts only when I declined separate sessions in writing. Its first line records that, with the date and my words
+A degraded critique runs A and B in one context, by a non-author. A runs and is recorded before B. It counts only when I declined separate sessions in writing. Its first line records that, with the date and my words
 
 ### Stages
 

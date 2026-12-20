@@ -26,18 +26,19 @@ UI_COPY_SUFFIXES = {".arb", ".storyboard", ".xib"}
 # its head imports a UI toolkit: Flutter widgets, Compose UI, Android views,
 # SwiftUI, UIKit or AppKit. Flutter's foundation and services libraries and
 # Compose's runtime are logic, so they do not count, except `Composable`, the
-# mark of a UI function. Only import lines count: a comment or
+# mark of a UI function, and a wildcard import that may bring it. Only import
+# lines whose path starts with the toolkit count: a comment or
 # string naming a toolkit does not. A patch line keeps its leading `+`
 NATIVE_SUFFIXES = {".dart", ".kt", ".swift", ".java"}
 UI_IMPORTS = re.compile(
-    r"^[+]?\ufeff?[ \t]*(?:import|export)[ \t]+[^\n]*?(?:"
+    r"^[+]?\ufeff?[ \t]*(?:import|export)[ \t]+(?:static[ \t]+)?['\"]?(?:"
     r"package:flutter/(?!(?:foundation|services)\.dart)"
-    r"|\bandroidx\.compose\.(?!runtime\.(?!Composable\b|\*))"
-    r"|\bandroidx\.(?:activity|navigation)\.compose\."
-    r"|\bandroidx\.wear\.compose\.|\bandroidx\.tv\."
-    r"|\bandroid\.(?:widget|view)\."
-    r"|\bandroidx\.(?:appcompat|fragment|recyclerview|constraintlayout)\."
-    r"|\bcom\.google\.android\.material\.)"
+    r"|androidx\.compose\.(?!runtime\.(?!Composable\b|\*))"
+    r"|androidx\.(?:activity|navigation)\.compose\."
+    r"|androidx\.wear\.compose\.|androidx\.tv\."
+    r"|android\.(?:widget|view)\."
+    r"|androidx\.(?:appcompat|fragment|recyclerview|constraintlayout)\."
+    r"|com\.google\.android\.material\.)"
     r"|^[+]?\ufeff?[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*"
     r"(?:(?:public|package|internal|fileprivate|private)[ \t]+)?import[ \t]+"
     r"(?:(?:struct|class|enum|protocol|func|var|let|typealias)[ \t]+)?"
@@ -96,7 +97,12 @@ def file_head(path: Path) -> str:
     except (OSError, ValueError):
         # A new or unreadable file: only the edit's own text can show UI
         return ""
-    with os.fdopen(fd, "rb") as file:
+    try:
+        file = os.fdopen(fd, "rb")
+    except (OSError, ValueError):
+        os.close(fd)
+        return ""
+    with file:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return ""
@@ -124,18 +130,19 @@ def is_ui_file(path: Path, edit_text: str) -> bool:
     # A part shares its library's imports, so its library decides. One level
     # only: a library is never a part itself
     part = DART_PART.search(edit_text) or DART_PART.search(head)
-    return bool(part) and bool(UI_IMPORTS.search(file_head(dart_library(path, part.group(1)))))
+    library = dart_library(path, part.group(1)) if part else None
+    return bool(library) and bool(UI_IMPORTS.search(file_head(library)))
 
 
-def dart_library(part: Path, uri: str) -> Path:
+def dart_library(part: Path, uri: str) -> Path | None:
     """The file a `part of` URI names: relative to the part, or a `package:`
-    URI under the nearest `lib/` above it. The library-name form `part of a.b;`
-    names no file and stays unresolved."""
+    URI under the nearest `lib/` above it. None when the URI names no file
+    there, as the library-name form `part of a.b;` does."""
     if not uri.startswith("package:"):
         return part.parent / uri
     lib = next((folder for folder in part.parents if folder.name == "lib"), None)
     inside = uri.removeprefix("package:").partition("/")[2]
-    return lib / inside if lib and inside else part.parent / "missing"
+    return lib / inside if lib and inside else None
 
 
 # Every runtime's names for the text an edit writes: Claude, Codex, Copilot
