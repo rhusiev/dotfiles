@@ -164,9 +164,20 @@ class TopicGateTest(unittest.TestCase):
                        "content": "import androidx.compose.runtime.Composable\n"}, code | {"design"}),
             ("Write", {"file_path": str(self.root / "Watch.kt"),
                        "content": "import androidx.wear.compose.material.Text\n"}, code | {"design"}),
-            # A Dart part has no imports of its own and usually holds widgets
-            ("Write", {"file_path": str(self.root / "row.dart"),
+            # A Dart part is judged by its library: widgets, or bloc events
+            ("Write", {"file_path": str(widget.parent / "row.dart"),
                        "content": "part of 'panel.dart';\n"}, code | {"design"}),
+            ("Write", {"file_path": str(planner.parent / "scan_event.dart"),
+                       "content": "part of 'scan.dart';\n"}, code),
+            ("Write", {"file_path": str(self.root / "orphan.dart"),
+                       "content": "part of 'missing.dart';\n"}, code),
+            # Swift 5.9 access levels and attributes with arguments
+            ("Write", {"file_path": str(self.root / "Pub.swift"),
+                       "content": "public import SwiftUI\n"}, code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Spi.swift"),
+                       "content": "@_spi(Private) import UIKit\n"}, code | {"design"}),
+            # A malformed edit list neither crashes nor counts
+            ("MultiEdit", {"file_path": str(planner), "edits": 5}, code),
             # A toolkit named outside an import line is not UI
             ("Write", {"file_path": str(self.root / "e.dart"),
                        "content": "// unlike package:flutter/material.dart\nint e() => 1;\n"},
@@ -192,7 +203,7 @@ class TopicGateTest(unittest.TestCase):
         patch = (
             "*** Begin Patch\n"
             "*** Add File: lib/scan.dart\n+int scan() => 1;\n"
-            "*** Add File: notes.md\n+Uses package:flutter/material.dart\n"
+            "*** Add File: notes.md\n+import 'package:flutter/material.dart';\n"
             "*** End Patch\n"
         )
         ui = patch.replace("+int scan() => 1;", "+import 'package:flutter/material.dart';")
@@ -212,6 +223,13 @@ class TopicGateTest(unittest.TestCase):
                     found = topics.required_topics(event)
                     self.assertIn("code-style", found)
                     self.assertEqual("design" in found, design)
+
+    def test_a_file_moved_into_a_native_name_is_judged_by_its_moved_text(self) -> None:
+        patch = ("*** Begin Patch\n*** Update File: a.txt\n*** Move to: a.dart\n@@\n-x\n"
+                 "+import 'package:flutter/material.dart';\n*** End Patch\n")
+        event = {**self.session, "cwd": str(self.root), "tool_name": "apply_patch",
+                 "tool_input": patch}
+        self.assertIn("design", topics.required_topics(event))
 
     def test_an_edit_without_imports_is_judged_by_the_file_it_changes(self) -> None:
         lib = self.root / "lib"
@@ -246,7 +264,9 @@ class TopicGateTest(unittest.TestCase):
         locked.write_text("import 'package:flutter/material.dart';\n")
         locked.chmod(0)
         self.addCleanup(locked.chmod, 0o600)
-        paths = [fifo, linked] + ([] if os.access(locked, os.R_OK) else [locked])
+        device = self.root / "device.dart"
+        device.symlink_to("/dev/null")
+        paths = [fifo, linked, device] + ([] if os.access(locked, os.R_OK) else [locked])
         for path in paths:
             with self.subTest(path=path.name):
                 event = {**self.session, "tool_name": "Edit",

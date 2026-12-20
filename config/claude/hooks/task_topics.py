@@ -26,8 +26,7 @@ UI_COPY_SUFFIXES = {".arb", ".storyboard", ".xib"}
 # its head imports a UI toolkit: Flutter widgets, Compose UI, Android views,
 # SwiftUI, UIKit or AppKit. Flutter's foundation and services libraries and
 # Compose's runtime are logic, so they do not count, except `Composable`, the
-# mark of a UI function. A Dart `part of` file has no imports of its own and
-# usually holds widgets, so it counts. Only import lines count: a comment or
+# mark of a UI function. Only import lines count: a comment or
 # string naming a toolkit does not. A patch line keeps its leading `+`
 NATIVE_SUFFIXES = {".dart", ".kt", ".swift", ".java"}
 UI_IMPORTS = re.compile(
@@ -38,12 +37,14 @@ UI_IMPORTS = re.compile(
     r"|\bandroid\.(?:widget|view)\."
     r"|\bandroidx\.(?:appcompat|fragment|recyclerview|constraintlayout)\."
     r"|\bcom\.google\.android\.material\.)"
-    r"|^[+]?\ufeff?[ \t]*part[ \t]+of\b"
-    r"|^[+]?\ufeff?[ \t]*(?:@\w+[ \t]+)*import[ \t]+"
+    r"|^[+]?\ufeff?[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*"
+    r"(?:(?:public|package|internal|fileprivate|private)[ \t]+)?import[ \t]+"
     r"(?:(?:struct|class|enum|protocol|func|var|let|typealias)[ \t]+)?"
-    r"(?:SwiftUI|UIKit|AppKit|Cocoa)\b",
+    r"(?:SwiftUI|UIKit|AppKit|Cocoa|WatchKit|TVUIKit)\b",
     re.M,
 )
+# A Dart part has no imports of its own: it is judged by the file it is part of
+DART_PART = re.compile(r"^[+]?\ufeff?[ \t]*part[ \t]+of[ \t]+['\"]([^'\"]+)['\"]", re.M)
 # Android resource folders a person sees: layouts, menus, drawables, colors,
 # strings and themes. `xml/` and `raw/` hold configuration and data
 RES_UI_FOLDERS = ("layout", "menu", "drawable", "mipmap", "anim", "animator",
@@ -82,6 +83,27 @@ def edit_paths(args: dict, cwd: str) -> set[Path]:
     return {Path(cwd) / Path(name).expanduser() for name in names if isinstance(name, str)}
 
 
+def file_head(path: Path) -> str:
+    """The first UI_SNIFF_BYTES of a regular file, or "" for anything else."""
+    try:
+        # A FIFO or device named like a source is never opened. One swapped in
+        # after the check opens nonblocking, never as a terminal, and fails the
+        # second check on the open file
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return ""
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    except (OSError, ValueError):
+        # A new or unreadable file: only the edit's own text can show UI
+        return ""
+    with os.fdopen(fd, "rb") as file:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ""
+            return file.read(UI_SNIFF_BYTES).decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+
 def is_ui_file(path: Path, edit_text: str) -> bool:
     """Web UI by suffix, Android resources by folder, native sources by imports."""
     suffix = path.suffix.lower()
@@ -93,34 +115,30 @@ def is_ui_file(path: Path, edit_text: str) -> bool:
         return False
     if UI_IMPORTS.search(edit_text):
         return True
-    try:
-        # Nonblocking, then checked on the open file itself: a FIFO or device
-        # named like a source, even one swapped in after a check, never blocks
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except (OSError, ValueError):
-        # A new or unreadable file: only the edit's own text can show UI
+    head = file_head(path)
+    if UI_IMPORTS.search(head):
+        return True
+    if suffix != ".dart":
         return False
-    with os.fdopen(fd, "rb") as file:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
-        try:
-            head = file.read(UI_SNIFF_BYTES).decode("utf-8", "replace")
-        except OSError:
-            return False
-    return bool(UI_IMPORTS.search(head))
+    # A part shares its library's imports, so its library decides. One level
+    # only: a library is never a part itself
+    part = DART_PART.search(edit_text) or DART_PART.search(head)
+    return bool(part) and bool(UI_IMPORTS.search(file_head(path.parent / part.group(1))))
 
 
 # Every runtime's names for the text an edit writes: Claude, Codex, Copilot
 # (`create` sends `file_text`) and OpenCode (`newString`)
 EDIT_TEXT_KEYS = ("content", "new_string", "new_str", "newString", "file_text")
 PATCH_SECTION = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+PATCH_MOVE = re.compile(r"^\*\*\* Move to: (.+)$", re.M)
 
 
 def edit_text(args: dict, path: Path, cwd: str) -> str:
     """The text an edit writes into [path]: its own section of a patch, or the
     edit's text when the tool writes a single file."""
     texts = [args[key] for key in EDIT_TEXT_KEYS if isinstance(args.get(key), str)]
-    for edit in args.get("edits") or []:
+    edits = args.get("edits")
+    for edit in edits if isinstance(edits, list) else []:
         if isinstance(edit, dict):
             texts.extend(edit[key] for key in ("new_string", "newString")
                          if isinstance(edit.get(key), str))
@@ -132,8 +150,11 @@ def edit_text(args: dict, path: Path, cwd: str) -> str:
         if not heads:
             continue
         for head, after in zip(heads, heads[1:] + [None]):
-            if Path(cwd) / Path(head.group(1).strip()).expanduser() == path:
-                texts.append(patch[head.end():after.start() if after else len(patch)])
+            section = patch[head.end():after.start() if after else len(patch)]
+            # A moved file's text lands at its `Move to` name
+            names = [head.group(1), *PATCH_MOVE.findall(section)]
+            if any(Path(cwd) / Path(name.strip()).expanduser() == path for name in names):
+                texts.append(section)
     return "\n".join(texts)
 
 

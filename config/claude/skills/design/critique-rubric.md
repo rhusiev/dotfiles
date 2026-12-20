@@ -52,8 +52,10 @@ Walk the primary task as 2-3 of these, plus 1-2 personas from the product's own 
 - **Stress tester:** empty, one, a thousand items; very long text; refresh mid-task; odd input. Fails on: silent failures, technical errors, lost work, an empty state with no next step, similar actions that behave differently
 - **One-handed phone user:** interrupted, on a slow link. Fails on: frequent controls at the top, state lost on return, heavy assets, targets under 44 px, typing where a choice would do
 
+Default picks by surface:
+
 - Map or transit tool: one-handed, first-timer, stress tester
-- Dashboard or admin: expert, assistive
+- Dashboard or admin: expert in a hurry, assistive
 - Form or wizard: first-timer, assistive, one-handed
 - Landing page: first-timer, stress tester, one-handed
 
@@ -65,7 +67,7 @@ The first line, before item 1, names the method: "Method: two isolated reviewers
 2. Specificity verdict: could an unrelated product use this unchanged? Then the [generic look](SKILL.md#generic-look) hits and the detector counts, each labeled by source
 3. Overall: gut reaction, what fails, the single biggest opportunity
 4. What works: 2-3 strengths to keep, each with why
-5. Priority issues: 3-5, each with ID and severity, what, why it matters, the fix
+5. Priority issues: the 3-5 most severe, or all of them when there are fewer, each with ID and severity, what, why it matters, the fix
 6. Persona red flags: per persona, the exact elements that fail them
 7. Cognitive load: failures and decision points over 4 options
 8. Minor observations
