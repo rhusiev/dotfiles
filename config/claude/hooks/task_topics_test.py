@@ -110,11 +110,42 @@ class TopicGateTest(unittest.TestCase):
             ("apply_patch", "*** Update File: config/claude/hooks/test.py\n*** Move to: lib.rs\n",
              {"agent-controls", "code-style", "rust", "verification"}),
             ("Write", {"file_path": "plan.md"}, {"session"}),
+            ("Write", {"file_path": "config/claude/skills/design/critique-rubric.md"},
+             {"agent-controls"}),
         ]
         for name, args, expected in cases:
             with self.subTest(tool=name, args=args):
                 event = {**self.session, "tool_name": name, "tool_input": args}
                 self.assertEqual(topics.required_topics(event), expected)
+
+    def test_every_toolkit_family_and_ui_file_kind_requires_design(self) -> None:
+        code = {"code-style", "verification"}
+        imports = {
+            "A.kt": ["androidx.viewpager2.widget.ViewPager2", "androidx.cardview.widget.CardView",
+                     "androidx.coordinatorlayout.widget.CoordinatorLayout",
+                     "androidx.swiperefreshlayout.widget.SwipeRefreshLayout",
+                     "androidx.leanback.widget.Presenter", "androidx.appcompat.app.AppCompatActivity",
+                     "androidx.fragment.app.Fragment", "androidx.recyclerview.widget.RecyclerView",
+                     "androidx.constraintlayout.widget.ConstraintLayout",
+                     "com.google.android.material.button.MaterialButton", "androidx.tv.material3.Card"],
+            "A.swift": ["WebKit", "MapKit", "PhotosUI", "AVKit", "SpriteKit", "Charts"],
+        }
+        for name, modules in imports.items():
+            for module in modules:
+                with self.subTest(module=module):
+                    event = {**self.session, "tool_name": "Write", "tool_input": {
+                        "file_path": str(self.root / name), "content": f"import {module}\n"}}
+                    self.assertEqual(topics.required_topics(event), code | {"design"})
+        files = {
+            "e.dart": "export 'package:flutter/widgets.dart';\n",
+            "app/res/transition/fade.xml": "", "app/res/interpolator/ease.xml": "",
+            "uk.lproj/Plurals.stringsdict": "", "Cell.xib": "",
+        }
+        for name, content in files.items():
+            with self.subTest(file=name):
+                event = {**self.session, "tool_name": "Write", "tool_input": {
+                    "file_path": str(self.root / name), "content": content}}
+                self.assertIn("design", topics.required_topics(event))
 
     def test_native_ui_sources_require_design_and_their_logic_does_not(self) -> None:
         widget = self.root / "lib" / "panel.dart"
@@ -175,6 +206,7 @@ class TopicGateTest(unittest.TestCase):
                        "content": "import 'package:flutter/foundation.dart';\n"}, code),
             ("Write", {"file_path": str(self.root / "Model.kt"),
                        "content": "import androidx.compose.runtime.mutableStateOf\n"}, code),
+            # UI imports in other forms
             ("Write", {"file_path": str(self.root / "Holder.java"),
                        "content": "import android.widget.TextView;\n"}, code | {"design"}),
             ("Write", {"file_path": str(self.root / "Test.swift"),

@@ -59,7 +59,7 @@ The critique is the review instrument: two isolated reviewers and one synthesize
 Merge rule:
 
 - A merge needs a saved critique that covers the merged UI, with no open P0 or P1 and no untested probe or mandatory check. Record each deferred P2 or P3 with an owner
-- A critique covers the UI-affecting inputs and the rendered build it names. A rebase or a commit that changes no UI keeps it, with that reason recorded per Stages step 4
+- A critique covers the UI-affecting inputs and the rendered build it names. A rebase or a commit that changes no UI keeps it: add a dated addendum with the reason, and add the revision to the "Covers:" line
 - A fix limited to a saved critique's findings needs the by-ID retest of Stages step 4, plus Stages step 5 when it closes a P0 or P1. It needs a full critique when it changes a task, state or other review input
 - The retest goes into a dated addendum of the saved report, which then covers the new revision for merge and presentation, in place of a new run's "Since last run". The file keeps its original name. Its "Covers:" line lists every revision it covers
 
@@ -123,7 +123,7 @@ See [orchestration.md](../orchestration/SKILL.md#roles) for reviewer dispatch an
 - Act on the thing itself: the name, number or icon is the control. No separate "Open item" or "Refresh" text button. Clickable things look clickable; static facts never look like buttons; actions are never bare link text
 - Every control comes from the design language. No raw native checkbox or select where the language has a switch or menu. Every control works and says what it does
 - One object, one view: each object uses the same component everywhere, extensions included, which add only their own section
-- Nothing sits over the primary content (map, chart, picture) except the controls of its task. No brand or slogan text there
+- Nothing sits over the primary content (map, chart, picture) except its task's controls, data overlays and transient popups, hints and toasts. No brand or slogan text there
 - Nothing moves content: hover, selection, expansion, loading, status text or notices. Popups, hints and toasts float. Rows keep their height in every state
 - Interactive charts and graphs where possible: hover details in the shared popup style, targets easy to hit when sparse or zoomed, a zoom reset, a link from each mark to its detail. Every node stays clickable at every zoom; zoom and focus changes animate smoothly
 - Plot truth: continuous series as lines, not dots. Break a line at missing samples, never interpolate across a gap; a smoothed curve never leaves the samples. When downsampling, show a min-max band or label the aggregation. Failure marks stay visible at every zoom

@@ -285,7 +285,9 @@ def required_topics(event: dict) -> set[str]:
                 topics.add("session")
             if path.name in {"CLAUDE.md", "AGENTS.md", "copilot-instructions.md", "SKILL.md"} or (
                 {"claude", "copilot", "codex", ".claude", ".copilot", ".codex"} & set(path.parts)
-                and ("hooks" in path.parts or path.name in {
+                # A skill's other pages bind like its SKILL.md
+                and ("hooks" in path.parts or ("skills" in path.parts and path.suffix == ".md")
+                     or path.name in {
                     "work.md", "ste.md", "conventions.md", "hooks.json", "settings.json",
                 })
             ):
