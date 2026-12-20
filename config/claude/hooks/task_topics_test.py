@@ -115,6 +115,33 @@ class TopicGateTest(unittest.TestCase):
                 event = {**self.session, "tool_name": name, "tool_input": args}
                 self.assertEqual(topics.required_topics(event), expected)
 
+    def test_native_ui_sources_require_design_and_their_logic_does_not(self) -> None:
+        widget = self.root / "lib" / "panel.dart"
+        planner = self.root / "lib" / "scan.dart"
+        widget.parent.mkdir(parents=True)
+        widget.write_text("import 'package:flutter/material.dart';\nclass Panel {}\n")
+        planner.write_text("import 'dart:math';\nint scan() => 1;\n")
+        code = {"code-style", "verification"}
+        cases = [
+            ("Edit", {"file_path": str(widget), "new_string": "x"}, code | {"design"}),
+            ("Edit", {"file_path": str(planner), "new_string": "x"}, code),
+            ("Write", {"file_path": str(self.root / "new.dart"),
+                       "content": "import 'package:flutter/widgets.dart';\n"}, code | {"design"}),
+            ("MultiEdit", {"file_path": str(self.root / "Screen.kt"),
+                           "edits": [{"new_string": "import androidx.compose.material3.Text"}]},
+             code | {"design"}),
+            ("Write", {"file_path": str(self.root / "View.swift"), "content": "import SwiftUI\n"},
+             code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Model.swift"), "content": "import Foundation\n"},
+             code),
+            ("Write", {"file_path": str(self.root / "app/src/main/res/layout/main.xml")}, {"design"}),
+            ("Write", {"file_path": str(self.root / "app/src/main/res/values/strings.xml")}, set()),
+        ]
+        for name, args, expected in cases:
+            with self.subTest(tool=name, args=args):
+                event = {**self.session, "tool_name": name, "tool_input": args}
+                self.assertEqual(topics.required_topics(event), expected)
+
     def test_every_skill_requires_current_complete_bytes_in_each_context(self) -> None:
         calls = {
             "Edit": {"file_path": "config/claude/hooks/tool.py"},

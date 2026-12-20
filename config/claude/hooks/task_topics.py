@@ -17,8 +17,16 @@ TOPICS = frozenset({
 CODE = {"code-style", "verification"}
 COORDINATION = {"delegation", "orchestration"}
 UI_SUFFIXES = {".css", ".scss", ".html", ".jsx", ".tsx", ".vue", ".svelte"}
-CODE_SUFFIXES = UI_SUFFIXES | set(
-    ".py .rs .c .cc .cpp .h .hpp .go .java .kt .swift .js .mjs .ts .rb "
+# Native app sources hold both UI and logic; one counts as UI when it or the
+# edit imports a UI toolkit. Flutter, Compose, SwiftUI, UIKit, Android views
+NATIVE_SUFFIXES = {".dart", ".kt", ".swift"}
+UI_IMPORTS = re.compile(
+    r"package:flutter/|androidx\.compose\.|android\.widget\.|^import (?:SwiftUI|UIKit)\b", re.M,
+)
+# Bytes of an existing file searched for UI_IMPORTS: imports sit at the top
+UI_SNIFF_BYTES = 65536
+CODE_SUFFIXES = UI_SUFFIXES | NATIVE_SUFFIXES | set(
+    ".py .rs .c .cc .cpp .h .hpp .go .java .kts .js .mjs .ts .rb "
     ".sh .bash .zsh .fish .lua .sql .ipynb".split()
 )
 PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.M)
@@ -44,6 +52,36 @@ def edit_paths(args: dict, cwd: str) -> set[Path]:
         if isinstance(args.get(key), str):
             names.extend(PATCH_PATH.findall(args[key]))
     return {Path(cwd) / Path(name).expanduser() for name in names if isinstance(name, str)}
+
+
+def is_ui_file(path: Path, edit_text: str) -> bool:
+    """Web UI by suffix, Android layouts by folder, native sources by imports."""
+    suffix = path.suffix.lower()
+    if suffix in UI_SUFFIXES:
+        return True
+    if suffix == ".xml":
+        return path.parent.name.startswith("layout") and path.parent.parent.name == "res"
+    if suffix not in NATIVE_SUFFIXES:
+        return False
+    if UI_IMPORTS.search(edit_text):
+        return True
+    try:
+        with path.open("rb") as file:
+            head = file.read(UI_SNIFF_BYTES).decode("utf-8", "replace")
+    except OSError:
+        # A new or unreadable file: only the edit's own text can show UI
+        return False
+    return bool(UI_IMPORTS.search(head))
+
+
+def edit_text(args: dict) -> str:
+    """The text an edit writes, for every edit tool's argument names."""
+    keys = ("content", "new_string", "new_str", "input", "patch", "patch_text", "command")
+    parts = [args[key] for key in keys if isinstance(args.get(key), str)]
+    for edit in args.get("edits") or []:
+        if isinstance(edit, dict) and isinstance(edit.get("new_string"), str):
+            parts.append(edit["new_string"])
+    return "\n".join(parts)
 
 
 def command_topics(words: list[str]) -> set[str]:
@@ -124,6 +162,7 @@ def required_topics(event: dict) -> set[str]:
         args = {"input": args}
     if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "edit", "create"}:
         paths = edit_paths(args, event.get("cwd") or ".")
+        text = edit_text(args)
         topics = set()
         for path in paths:
             suffix = path.suffix.lower()
@@ -133,7 +172,7 @@ def required_topics(event: dict) -> set[str]:
                 topics.update(CODE | {"agent-controls"})
             if suffix == ".rs" or path.name == "Cargo.toml":
                 topics.update(CODE | {"rust"})
-            if suffix in UI_SUFFIXES:
+            if is_ui_file(path, text):
                 topics.add("design")
             if path.resolve().is_relative_to(GUIDES_ROOT.resolve()):
                 topics.add("guides")
