@@ -1,27 +1,29 @@
 # Critique rubric
 
-Scales and lists the [critique](SKILL.md#critique) uses. Adapted from the Impeccable critique method (pbakaus/impeccable, `skill/reference/critique-rubric.md` and `critique.md`, Apache-2.0), which started from Anthropic's frontend-design skill (Apache-2.0). Wording is ours unless quoted
+Scales and lists the [critique](SKILL.md#critique) uses
+
+Notice: modified from Impeccable by Paul Bakaus (https://github.com/pbakaus/impeccable), files `skill/reference/critique.md` and `skill/reference/critique-rubric.md`, licensed under the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Changes: condensed, reworded, merged with this skill's review stages and persona choices. Impeccable started from Anthropic's frontend-design skill (Apache-2.0)
 
 ## Heuristic scores
 
-Score each of Nielsen's ten heuristics 0-4. Mark one "n/a" with a one-line reason only when it cannot apply to the surface. The maximum is 4 times the scored count: print "24/32", never "/40" over a partial set. Most real interfaces land at 20-32 of 40
+Score each of Nielsen's ten heuristics 0-4. Mark one "n/a" with a one-line reason only when it cannot apply to the surface. The maximum is 4 times the scored count: print "24/32", never "/40" over a partial set. Expect most real interfaces between 20 and 32 of 40
 
 | # | Heuristic | Check for | 0 | 4 |
 | --- | --- | --- | --- | --- |
-| 1 | Visibility of system status | loading, confirmation of each action, progress, current location, inline validation | no feedback; the user guesses what happened | every action confirms; progress always visible |
-| 2 | Match with the real world | the rider's words, logical order, recognizable icons, natural reading flow | pure jargon | speaks the user's language throughout |
-| 3 | User control and freedom | undo, cancel, clear back, clear filters, a way out of every step | trapped; only a restart helps | undo, cancel, back and escape everywhere |
-| 4 | Consistency and standards | one term per concept, same action same result, platform conventions, one look per control | different products stitched together | one system, predictable |
-| 5 | Error prevention | confirms for destructive actions, input constraints, safe defaults, drafts kept | errors easy, no guardrails | errors nearly impossible |
+| 1 | Visibility of system status | loading, confirmation of each action, progress, current location, inline validation | no feedback, the user guesses what happened | every action confirms, progress always visible |
+| 2 | Match with the real world | the user's words, logical order, recognizable icons, natural reading flow | pure jargon | speaks the user's language throughout |
+| 3 | User control and freedom | undo, cancel, clear back, clear filters, a way out of every step | trapped, only a restart helps | undo, cancel, back and escape everywhere |
+| 4 | Consistency and standards | one term per concept, same action same result, platform conventions, one look per control | feels like several products | one system, predictable |
+| 5 | Error prevention | confirms for destructive actions, input constraints, safe defaults, drafts kept | errors easy, no guardrails | constraints leave little room for error |
 | 6 | Recognition over recall | visible options, recents, autocomplete, labels on icons, nothing to remember from a past screen | heavy memorization | everything discoverable |
 | 7 | Flexibility and efficiency | shortcuts, recents and favorites, bulk actions, an expert path | one rigid path | several paths, power features |
-| 8 | Aesthetic and minimalist design | only what the step needs, clear hierarchy, color with a job, no decoration | everything competes equally | every element earns its pixel |
+| 8 | Aesthetic and minimalist design | only what the step needs, clear hierarchy, color with a job, no decoration | everything competes equally | nothing on screen without a job |
 | 9 | Error recovery | plain words, the exact problem, a next step, the error by its source, work kept | cryptic codes or nothing | pinpoints, suggests a fix, keeps the work |
 | 10 | Help and documentation | help at the decision point, short, task-shaped, easy to reach | no help anywhere | the right fact at the right moment |
 
 Between the anchors: 1 rare or broken, 2 partial with major gaps, 3 good with minor gaps
 
-Bands of 40, scaled for a partial set: 36-40 excellent, polish only. 28-35 good, fix the weak areas. 20-27 acceptable, significant work before users are happy. 12-19 poor, the core task is broken. 0-11 critical, redesign
+Bands, as a share of the applicable maximum (24/32 is 75 %, good): 90-100 % excellent, polish only. 70-89 % good, fix the weak areas. 50-69 % acceptable, significant work before users are happy. 30-49 % poor, the core task is broken. Under 30 % critical, redesign. On 40 the bands are 36-40, 28-35, 20-27, 12-19 and 0-11
 
 For each heuristic below 4, name the finding IDs whose fixes earn the next point ("F3, F7 -> 3"), P0 and P1 first
 
@@ -30,15 +32,15 @@ For each heuristic below 4, name the finding IDs whose fixes earn the next point
 Pass or fail each. 0-1 failures low, 2-3 moderate, 4 or more high
 
 1. Single focus: the primary task finishes without competing elements
-2. Chunking: groups of at most 4 items
+2. Chunking: a group over 4 items is justified or split
 3. Grouping: related items share proximity or a surface
 4. Hierarchy: the most important thing is obvious
 5. One decision at a time
-6. At most 4 visible options at a decision point; more go in a menu
+6. A decision point with over 4 visible options is justified or simplified
 7. Working memory: nothing must be remembered from another screen
 8. Progressive disclosure: complexity appears only when needed
 
-Name each decision point with more than 4 visible options. Typical violations: a wall of options, a memory bridge between screens, hidden navigation, jargon, a noise floor with no single primary, inconsistent patterns, two tasks at once, a forced context switch
+Name each decision point with more than 4 visible options and its justification or fix. Typical violations: a wall of options, a memory bridge between screens, hidden navigation, jargon, a noise floor with no single primary, inconsistent patterns, two tasks at once, a forced context switch
 
 ## Personas
 
@@ -69,6 +71,6 @@ Line 1 names the method: "Method: two isolated reviewers (A: <id>, B: <id>)", or
 11. Since last run: each earlier finding ID as fixed, partly fixed, open or unchecked. Scores are not changed by this section
 12. Run notes: skipped or failed steps with reasons and fallbacks
 
-Then 2-4 questions grounded in findings, each with 2-3 options and a default: priority, design intent where the tone misfits, scope (top 3, P0-P1 only, all), and what is off limits. Nothing follows the questions. Skip them only with fewer than 3 priority issues or on a delegated run, and say "Questions skipped: <reason>"
+A critique I asked for ends with 2-4 questions grounded in findings, each with 2-3 options and a default. Cover priority, design intent where the tone misfits, scope (top 3, P0-P1 only, all) and what is off limits. Nothing follows the questions. Skip them on a qualification run or with fewer than 3 priority issues, and say "Questions skipped: <reason>"
 
-Be direct: exact element, user effect, concrete fix. Never "consider exploring". Never soften
+Be direct: exact element, user effect, concrete fix. No vague suggestions, no softened criticism

@@ -1,5 +1,6 @@
 """Verify topic selection and read enforcement without touching installed hooks."""
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -135,12 +136,56 @@ class TopicGateTest(unittest.TestCase):
             ("Write", {"file_path": str(self.root / "Model.swift"), "content": "import Foundation\n"},
              code),
             ("Write", {"file_path": str(self.root / "app/src/main/res/layout/main.xml")}, {"design"}),
-            ("Write", {"file_path": str(self.root / "app/src/main/res/values/strings.xml")}, set()),
+            ("Write", {"file_path": str(self.root / "app/res/layout-land/main.xml")}, {"design"}),
+            ("Write", {"file_path": str(self.root / "app/res/values-uk/strings.xml")}, {"design"}),
+            ("Write", {"file_path": str(self.root / "app/res/xml/backup_rules.xml")}, set()),
+            # Copilot's create and OpenCode's edit name the text differently
+            ("Write", {"file_path": str(self.root / "a.dart"),
+                       "file_text": "import 'package:flutter/material.dart';\n"}, code | {"design"}),
+            ("Edit", {"file_path": str(self.root / "b.dart"),
+                      "newString": "import 'package:flutter/widgets.dart';\n"}, code | {"design"}),
+            ("MultiEdit", {"file_path": str(self.root / "c.dart"),
+                           "edits": [{"newString": "import 'package:flutter/material.dart';"}]},
+             code | {"design"}),
+            # Logic that imports only a toolkit's non-UI library
+            ("Write", {"file_path": str(self.root / "d.dart"),
+                       "content": "import 'package:flutter/foundation.dart';\n"}, code),
+            ("Write", {"file_path": str(self.root / "Model.kt"),
+                       "content": "import androidx.compose.runtime.mutableStateOf\n"}, code),
+            ("Write", {"file_path": str(self.root / "Holder.java"),
+                       "content": "import android.widget.TextView;\n"}, code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Test.swift"),
+                       "content": "#if canImport(UIKit)\n  @testable import UIKit\n#endif\n"},
+             code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Color.swift"),
+                       "content": "\ufeffimport struct SwiftUI.Color\n"}, code | {"design"}),
         ]
         for name, args, expected in cases:
             with self.subTest(tool=name, args=args):
                 event = {**self.session, "tool_name": name, "tool_input": args}
                 self.assertEqual(topics.required_topics(event), expected)
+
+    def test_a_patch_judges_each_file_by_its_own_section(self) -> None:
+        patch = (
+            "*** Begin Patch\n"
+            "*** Add File: lib/scan.dart\n+int scan() => 1;\n"
+            "*** Add File: notes.md\n+Uses package:flutter/material.dart\n"
+            "*** End Patch\n"
+        )
+        for name, args in (("apply_patch", patch), ("apply_patch", {"patchText": patch})):
+            with self.subTest(args=type(args).__name__):
+                event = {**self.session, "cwd": str(self.root), "tool_name": name, "tool_input": args}
+                self.assertNotIn("design", topics.required_topics(event))
+        ui = patch.replace("+int scan() => 1;", "+import 'package:flutter/material.dart';")
+        event = {**self.session, "cwd": str(self.root), "tool_name": "apply_patch", "tool_input": ui}
+        self.assertIn("design", topics.required_topics(event))
+
+    def test_a_source_that_is_not_a_regular_file_is_not_opened(self) -> None:
+        fifo = self.root / "pipe.dart"
+        os.mkfifo(fifo)
+        event = {**self.session, "tool_name": "Edit",
+                 "tool_input": {"file_path": str(fifo), "new_string": "x"}}
+        self.assertEqual(topics.required_topics(event), {"code-style", "verification"})
 
     def test_every_skill_requires_current_complete_bytes_in_each_context(self) -> None:
         calls = {

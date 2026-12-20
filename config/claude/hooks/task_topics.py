@@ -17,16 +17,30 @@ TOPICS = frozenset({
 CODE = {"code-style", "verification"}
 COORDINATION = {"delegation", "orchestration"}
 UI_SUFFIXES = {".css", ".scss", ".html", ".jsx", ".tsx", ".vue", ".svelte"}
-# Native app sources hold both UI and logic; one counts as UI when it or the
-# edit imports a UI toolkit. Flutter, Compose, SwiftUI, UIKit, Android views
-NATIVE_SUFFIXES = {".dart", ".kt", ".swift"}
+# Native app sources hold both UI and logic. One counts as UI when its edit or
+# its head imports a UI toolkit: Flutter widgets, Compose UI, Android views,
+# SwiftUI, UIKit or AppKit. Flutter's foundation and services libraries and
+# Compose's runtime are logic, so they do not count
+NATIVE_SUFFIXES = {".dart", ".kt", ".swift", ".java"}
 UI_IMPORTS = re.compile(
-    r"package:flutter/|androidx\.compose\.|android\.widget\.|^import (?:SwiftUI|UIKit)\b", re.M,
+    r"package:flutter/(?!(?:foundation|services)\.dart)"
+    r"|androidx\.compose\.(?!runtime\.)"
+    r"|\bandroid\.(?:widget|view)\."
+    r"|\bandroidx\.(?:appcompat|fragment|recyclerview|constraintlayout)\."
+    r"|\bcom\.google\.android\.material\."
+    r"|^\ufeff?[ \t]*(?:@\w+[ \t]+)*import[ \t]+"
+    r"(?:(?:struct|class|enum|protocol|func|var|let|typealias)[ \t]+)?"
+    r"(?:SwiftUI|UIKit|AppKit|Cocoa)\b",
+    re.M,
 )
+# Android resource folders a person sees: layouts, menus, drawables, colors,
+# strings and themes. `xml/` and `raw/` hold configuration and data
+RES_UI_FOLDERS = ("layout", "menu", "drawable", "mipmap", "anim", "animator",
+                  "navigation", "color", "values", "font")
 # Bytes of an existing file searched for UI_IMPORTS: imports sit at the top
 UI_SNIFF_BYTES = 65536
 CODE_SUFFIXES = UI_SUFFIXES | NATIVE_SUFFIXES | set(
-    ".py .rs .c .cc .cpp .h .hpp .go .java .kts .js .mjs .ts .rb "
+    ".py .rs .c .cc .cpp .h .hpp .go .kts .js .mjs .ts .rb "
     ".sh .bash .zsh .fish .lua .sql .ipynb".split()
 )
 PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.M)
@@ -55,33 +69,54 @@ def edit_paths(args: dict, cwd: str) -> set[Path]:
 
 
 def is_ui_file(path: Path, edit_text: str) -> bool:
-    """Web UI by suffix, Android layouts by folder, native sources by imports."""
+    """Web UI by suffix, Android resources by folder, native sources by imports."""
     suffix = path.suffix.lower()
     if suffix in UI_SUFFIXES:
         return True
     if suffix == ".xml":
-        return path.parent.name.startswith("layout") and path.parent.parent.name == "res"
+        return path.parent.parent.name == "res" and path.parent.name.split("-")[0] in RES_UI_FOLDERS
     if suffix not in NATIVE_SUFFIXES:
         return False
     if UI_IMPORTS.search(edit_text):
         return True
     try:
+        # is_file first: a FIFO or device named like a source would block
+        if not path.is_file():
+            return False
         with path.open("rb") as file:
             head = file.read(UI_SNIFF_BYTES).decode("utf-8", "replace")
-    except OSError:
+    except (OSError, ValueError):
         # A new or unreadable file: only the edit's own text can show UI
         return False
     return bool(UI_IMPORTS.search(head))
 
 
-def edit_text(args: dict) -> str:
-    """The text an edit writes, for every edit tool's argument names."""
-    keys = ("content", "new_string", "new_str", "input", "patch", "patch_text", "command")
-    parts = [args[key] for key in keys if isinstance(args.get(key), str)]
+# Every runtime's names for the text an edit writes: Claude, Codex, Copilot
+# (`create` sends `file_text`) and OpenCode (`newString`)
+EDIT_TEXT_KEYS = ("content", "new_string", "new_str", "newString", "file_text")
+PATCH_KEYS = ("input", "patch", "patch_text", "patchText", "command")
+PATCH_SECTION = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+
+
+def edit_text(args: dict, path: Path, cwd: str) -> str:
+    """The text an edit writes into [path]: its own section of a patch, or the
+    edit's text when the tool writes a single file."""
+    texts = [args[key] for key in EDIT_TEXT_KEYS if isinstance(args.get(key), str)]
     for edit in args.get("edits") or []:
-        if isinstance(edit, dict) and isinstance(edit.get("new_string"), str):
-            parts.append(edit["new_string"])
-    return "\n".join(parts)
+        if isinstance(edit, dict):
+            texts.extend(edit[key] for key in ("new_string", "newString")
+                         if isinstance(edit.get(key), str))
+    for key in PATCH_KEYS:
+        patch = args.get(key)
+        if not isinstance(patch, str):
+            continue
+        heads = list(PATCH_SECTION.finditer(patch))
+        if not heads:
+            continue
+        for head, after in zip(heads, heads[1:] + [None]):
+            if Path(cwd) / Path(head.group(1).strip()).expanduser() == path:
+                texts.append(patch[head.end():after.start() if after else len(patch)])
+    return "\n".join(texts)
 
 
 def command_topics(words: list[str]) -> set[str]:
@@ -161,8 +196,8 @@ def required_topics(event: dict) -> set[str]:
     if isinstance(args, str) and name == "apply_patch":
         args = {"input": args}
     if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "edit", "create"}:
-        paths = edit_paths(args, event.get("cwd") or ".")
-        text = edit_text(args)
+        cwd = event.get("cwd") or "."
+        paths = edit_paths(args, cwd)
         topics = set()
         for path in paths:
             suffix = path.suffix.lower()
@@ -172,7 +207,7 @@ def required_topics(event: dict) -> set[str]:
                 topics.update(CODE | {"agent-controls"})
             if suffix == ".rs" or path.name == "Cargo.toml":
                 topics.update(CODE | {"rust"})
-            if is_ui_file(path, text):
+            if is_ui_file(path, edit_text(args, path, cwd)):
                 topics.add("design")
             if path.resolve().is_relative_to(GUIDES_ROOT.resolve()):
                 topics.add("guides")
