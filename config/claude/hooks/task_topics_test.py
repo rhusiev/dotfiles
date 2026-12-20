@@ -122,6 +122,11 @@ class TopicGateTest(unittest.TestCase):
         widget.parent.mkdir(parents=True)
         widget.write_text("import 'package:flutter/material.dart';\nclass Panel {}\n")
         planner.write_text("import 'dart:math';\nint scan() => 1;\n")
+        part = widget.parent / "cell.dart"
+        part.write_text("part of 'panel.dart';\nclass Cell {}\n")
+        settings = self.root / "app/res/xml/prefs.xml"
+        settings.parent.mkdir(parents=True)
+        settings.write_text("<PreferenceScreen>\n</PreferenceScreen>\n")
         code = {"code-style", "verification"}
         cases = [
             ("Edit", {"file_path": str(widget), "new_string": "x"}, code | {"design"}),
@@ -139,6 +144,22 @@ class TopicGateTest(unittest.TestCase):
             ("Write", {"file_path": str(self.root / "app/res/layout-land/main.xml")}, {"design"}),
             ("Write", {"file_path": str(self.root / "app/res/values-uk/strings.xml")}, {"design"}),
             ("Write", {"file_path": str(self.root / "app/res/xml/backup_rules.xml")}, set()),
+            # Existing files decide by their head when the edit text cannot
+            ("Edit", {"file_path": str(settings), "new_string": "x"}, {"design"}),
+            ("Edit", {"file_path": str(part), "new_string": "x"}, code | {"design"}),
+            # Wider toolkit families
+            ("Write", {"file_path": str(self.root / "Prefs.kt"),
+                       "content": "import androidx.preference.PreferenceFragmentCompat\n"},
+             code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Widget.kt"),
+                       "content": "import androidx.glance.text.Text\n"}, code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Web.java"),
+                       "content": "import android.webkit.WebView;\n"}, code | {"design"}),
+            ("Write", {"file_path": str(self.root / "Home.swift"), "content": "import WidgetKit\n"},
+             code | {"design"}),
+            ("MultiEdit", {"file_path": str(self.root / "g.dart"),
+                           "edits": [{"new_str": "import 'package:flutter/material.dart';"}]},
+             code | {"design"}),
             ("Write", {"file_path": str(self.root / "app/res/xml/settings.xml"),
                        "content": "<androidx.preference.PreferenceScreen>\n"}, {"design"}),
             # Copilot's create and OpenCode's edit name the text differently

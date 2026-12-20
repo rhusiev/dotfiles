@@ -61,7 +61,7 @@ Merge rule:
 - A merge needs a saved critique that covers the merged UI, with no open P0 or P1 and no untested probe or mandatory check. Record each deferred P2 or P3 with an owner
 - A critique covers the UI-affecting inputs and the rendered build it names. A rebase or a commit that changes no UI keeps it, with that reason recorded per Stages step 4
 - A fix limited to a saved critique's findings needs the by-ID retest of Stages step 4, plus Stages step 5 when it closes a P0 or P1. It needs a full critique when it changes a task, state or other review input
-- The retest goes into a dated addendum of the saved report, which then covers the new revision for merge and presentation. The file keeps its original name, and its first line lists every revision it covers
+- The retest goes into a dated addendum of the saved report, which then covers the new revision for merge and presentation, in place of a new run's "Since last run". The file keeps its original name. Its "Covers:" line lists every revision it covers
 
 1. **Resolve the target**
    - Name the surface, revision or build, entry point, sizes, data or fixture, and locale
@@ -73,7 +73,7 @@ Merge rule:
    - A then judges hierarchy, information architecture, composition, type, color, states, copy and edge cases. A runs the [generic look](#generic-look) list, the cognitive load checklist and the ten heuristic scores
    - A walks the emotional journey: reassurance at high-stakes moments and how each task ends. A walks every required audience and outcome pair and the personas, handoffs included
    - A records where a user hesitates, recalls, misreads or cannot recover. Every defect is its own finding, never bundled or capped. A names 2-3 strengths to keep
-   - **B, standards reviewer.** B runs `ui_detect.py` per the [generic look](#generic-look) note, and the external checklist. B measures on the rendered surface: data correctness, tokens, contrast, legibility, target sizes, keyboard and touch, focus, overflow, clipped text, layout shift, state changes and errors
+   - **B, standards reviewer.** B runs `ui_detect.py` per the [generic look](#generic-look) note, and the external checklist (see [Industry baseline](#industry-baseline)). B measures on the rendered surface: data correctness, tokens, contrast, legibility, target sizes, keyboard and touch, focus, overflow, clipped text, layout shift, state changes and errors
    - B covers every state in the contract. B records checked states, measurements, false positives and untested checks
    - **B probes behavior on every screen.** Tap the empty space and the edges of each row: only the control and its label act. Change each per-item setting: the global default and sibling items stay. After each clear or reset, wait or advance time and reopen: a time still tracks now, a reset matches the default. Compare each summary or label with the selection under it: it names what is chosen. Open every overflow menu: one with a single action fails
    - B records each probe it could not run as untested. An untested probe holds readiness (Stages step 6). A probe with nothing to act on is "n/a" with a one-line reason
@@ -85,7 +85,7 @@ Merge rule:
    - Then save it as `critique-YYYY-MM-DD<run letter>-<short-rev>.md` in the `critiques/` folder of the product's design notes. With no design notes, create `docs/design/critiques/` and tell me
 5. **Close by run type.** A critique I asked for ends with the report's questions. Fix after my answers. A qualification run asks nothing and fixes by the review contract. Fixes return as a new candidate
 
-A degraded critique runs A and B in one context, by a non-author. A runs and is recorded before B. It counts only when I declined separate sessions in writing. Its first line records that, with the date and my words
+A degraded critique runs A and B in one context, by a non-author. A runs and is recorded before B. It counts only when I declined separate sessions in writing. Its method line records that, with the date and my words
 
 ### Stages
 

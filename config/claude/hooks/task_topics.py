@@ -37,12 +37,15 @@ UI_IMPORTS = re.compile(
     r"|androidx\.(?:activity|navigation)\.compose\."
     r"|androidx\.wear\.compose\.|androidx\.tv\."
     r"|android\.(?:widget|view)\."
-    r"|androidx\.(?:appcompat|fragment|recyclerview|constraintlayout)\."
+    r"|androidx\.(?:appcompat|fragment|recyclerview|constraintlayout|preference"
+    r"|glance|viewpager2?|cardview|coordinatorlayout|swiperefreshlayout|leanback)\."
+    r"|android\.webkit\."
     r"|com\.google\.android\.material\.)"
     r"|^[+]?\ufeff?[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*"
     r"(?:(?:public|package|internal|fileprivate|private)[ \t]+)?import[ \t]+"
     r"(?:(?:struct|class|enum|protocol|func|var|let|typealias)[ \t]+)?"
-    r"(?:SwiftUI|UIKit|AppKit|Cocoa|WatchKit|TVUIKit)\b",
+    r"(?:SwiftUI|UIKit|AppKit|Cocoa|WatchKit|TVUIKit|WidgetKit|WebKit|MapKit|PhotosUI"
+    r"|AVKit|SpriteKit|Charts)\b",
     re.M,
 )
 # A Dart part has no imports of its own: it is judged by the file it is part of.
@@ -53,7 +56,7 @@ DART_PART = re.compile(r"^[+]?\ufeff?[ \t]*part[ \t]+of[ \t]+['\"]([^'\"]+)['\"]
 # strings and themes. `raw/` holds data. `xml/` holds configuration, except a
 # settings screen, which its root element marks
 RES_UI_FOLDERS = ("layout", "menu", "drawable", "mipmap", "anim", "animator",
-                  "navigation", "color", "values", "font")
+                  "navigation", "color", "values", "font", "transition", "interpolator")
 SETTINGS_SCREEN = re.compile(r"<(?:[\w.]+\.)?PreferenceScreen\b")
 # Bytes of an existing file searched for UI_IMPORTS: imports sit at the top
 UI_SNIFF_BYTES = 65536
@@ -115,7 +118,7 @@ def file_head(path: Path) -> str:
             return ""
 
 
-def is_ui_file(path: Path, edit_text: str) -> bool:
+def is_ui_file(path: Path, text: str) -> bool:
     """Web UI by suffix, Android resources by folder, native sources by imports."""
     suffix = path.suffix.lower()
     if suffix in UI_SUFFIXES | UI_COPY_SUFFIXES:
@@ -125,11 +128,11 @@ def is_ui_file(path: Path, edit_text: str) -> bool:
             return False
         folder = path.parent.name.split("-")[0]
         if folder == "xml":
-            return bool(SETTINGS_SCREEN.search(edit_text) or SETTINGS_SCREEN.search(file_head(path)))
+            return bool(SETTINGS_SCREEN.search(text) or SETTINGS_SCREEN.search(file_head(path)))
         return folder in RES_UI_FOLDERS
     if suffix not in NATIVE_SUFFIXES:
         return False
-    if UI_IMPORTS.search(edit_text):
+    if UI_IMPORTS.search(text):
         return True
     head = file_head(path)
     if UI_IMPORTS.search(head):
@@ -138,7 +141,7 @@ def is_ui_file(path: Path, edit_text: str) -> bool:
         return False
     # A part shares its library's imports, so its library decides. One level
     # only: a library is never a part itself
-    part = DART_PART.search(edit_text) or DART_PART.search(head)
+    part = DART_PART.search(text) or DART_PART.search(head)
     library = dart_library(path, part.group(1)) if part else None
     return bool(library) and bool(UI_IMPORTS.search(file_head(library)))
 
@@ -168,7 +171,7 @@ def edit_text(args: dict, path: Path, cwd: str) -> str:
     edits = args.get("edits")
     for edit in edits if isinstance(edits, list) else []:
         if isinstance(edit, dict):
-            texts.extend(edit[key] for key in ("new_string", "newString")
+            texts.extend(edit[key] for key in ("new_string", "new_str", "newString")
                          if isinstance(edit.get(key), str))
     for key in PATCH_KEYS:
         patch = args.get(key)

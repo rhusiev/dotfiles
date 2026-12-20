@@ -61,7 +61,7 @@ Default picks by surface:
 
 ## Report
 
-The first line, before item 1, names the method: "Method: two isolated reviewers (A: <id>, B: <id>)", or "DEGRADED: single context (<date and my words declining separate sessions>)". A silent degraded critique is a failed critique
+The first line, before item 1, names the method: "Method: two isolated reviewers (A: <id>, B: <id>)", or "DEGRADED: single context (<date and my words declining separate sessions>)". A silent degraded critique is a failed critique. The second line is "Covers: <revision>[, <revision>...]": every revision the report and its addenda cover
 
 1. Design health: the ten scores in a table (`# | Heuristic | Score | Key issue`), the total over the applicable maximum and its band
 2. Specificity verdict: could an unrelated product use this unchanged? Then the [generic look](SKILL.md#generic-look) hits and the detector counts, each labeled by source
