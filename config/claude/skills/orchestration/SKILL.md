@@ -13,11 +13,11 @@ Coordinator owns decisions, independent reviews, authorized merges and external 
 
 Use an independent reviewer for coordinator changes that need judgment (product behavior, risky gates or instruction semantics), not routine tooling. The user is not the default reviewer
 
-Read [roles and design qualification](../../reference/orchestration-design.md#roles) when assigning independent reviews or qualifying design. Hold if reviewer or evidence is missing
+Read [roles](../../reference/orchestration-design.md#roles) to assign reviews or qualify design. Hold without a reviewer or evidence
 
 ## Design handoffs
 
-Before any design brief, candidate handoff, or presentation, read [handoff roles and reviewer isolation](../../reference/orchestration-design.md#design-handoffs) and [design review](../design/SKILL.md#review)
+Read [handoffs](../../reference/orchestration-design.md#design-handoffs) and [review](../design/SKILL.md#review) before design briefs, handoffs or presentation. Paste the BLOCK/PASS density check in each author, experience, standards and blind brief
 
 ## Planning and dispatch
 
