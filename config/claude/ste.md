@@ -10,7 +10,7 @@ Terse. Like this file. Applies to chat, plans, docs, guides and agent instructio
 - Active voice unless the actor is unknown or irrelevant. Keep articles and verbs where dropping them makes a sentence ambiguous
 - No filler, pleasantries, preamble, recap or closing summary. No hedging, except real uncertainty: "may have failed" is not "failed"
 - Give a reason only when it changes what the reader does
-- Keep every number, unit, path, identifier, condition, exception and confidence level. If shortening loses precision, keep the longer wording
+- Keep every fact, number, unit, path, identifier, scope, condition (safety included), exception and confidence level. If shortening loses precision, keep the longer wording
 - One term per concept. Define an unfamiliar term on first use. Direct verbs over noun phrases ("analyze", not "perform an analysis") and over phrasal verbs ("start", not "spin up")
 - At most three nouns in a row. One topic per paragraph, at most six sentences. A list for three or more parallel steps or conditions. Split clauses rather than join them with a semicolon
 - Simple tenses. Keep a compound tense only for current relevance or uncertainty
@@ -31,4 +31,4 @@ Terse. Like this file. Applies to chat, plans, docs, guides and agent instructio
 
 ## Rewriting
 
-Read the whole passage first. Preserve facts, numbers, safety conditions, scope, exceptions and confidence. Invent no cause or frequency. Return only the rewrite unless asked for the analysis. Do not reproduce the ASD-STE100 dictionary. Do not apply these rules to creative or persuasive copy where voice is the point
+Read the whole passage first. Invent no cause or frequency. Return only the rewrite unless asked for the analysis. Do not reproduce the ASD-STE100 dictionary. Do not apply these rules to creative or persuasive copy where voice is the point

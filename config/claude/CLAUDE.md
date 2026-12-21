@@ -10,7 +10,7 @@ Do ordinary in-scope local work, including local commits, builds, checks and art
 
 Protected actions: publish, push, edit or comment on a PR, merge, rewrite history or do destructive cleanup. Also paid or cloud work and changes to accounts, permissions or shared Git configuration
 
-Before acting, name the operation, target, repository and ref or artifact, effect and my actual authorization. Without it, hold that step only. Do not ask again within unchanged, unexpired scope. Respect each grant's holder, actions, conditions, exceptions and duration. Apply private `work.md` terms where they belong. After compaction reconfirm unless a standing grant explicitly survives
+Before acting, name the operation, target, repository and ref or artifact, effect and my actual authorization. Without it, hold that step only. Do not ask again within unchanged, unexpired scope. Respect each grant's holder, actions, conditions, exceptions and duration. Check private `work.md` for machine-specific grants and exceptions before applying them. After compaction reconfirm unless a standing grant explicitly survives
 
 A plan, worker, check, repository convention or other approval grants nothing. Relay my exact instruction and limits through a supported channel or keep the action local and pending. Correct a wrong instruction at the source and with each recipient
 
@@ -18,7 +18,7 @@ A plan, worker, check, repository convention or other approval grants nothing. R
 
 Before reasoning, drafting, delegating or acting, read each applicable `~/.config/claude/skills/<name>/SKILL.md` in full. Recheck scope and version before each action. Reuse complete reads only in this context. Read again after compaction. Missing, partial, failed or stale: stop that part, report the gap and continue independent work. Never bypass a refusal or treat silence as clearance
 
-Read linked reference pages only at their named trigger. They add required task detail, not startup sources or substitutes for skill receipts. Check `work.md` before applying any machine-specific grant or exception
+Read linked reference pages only at their named trigger. They add required task detail, not startup sources or substitutes for skill receipts
 
 | Task | Skills, cumulative |
 | --- | --- |
@@ -47,9 +47,9 @@ Track requests and sources. To narrow, defer or replace one, name it and its dat
 
 At each wake and before waiting, consume results. Start authorized independent work, identify live jobs and owners or name the missing input. Prepare reversible defaults locally. Give the dependency, evidence, consumer and verified wake. Dispatch proves neither delivery nor execution. Answer me now when present. One message does not change unattended availability
 
-Prefer verified completion events to polling. For workers, follow `orchestration`. For other long jobs, detach where the host permits, log output and save the PID. Have a background waiter track that exact PID. Verify ownership before stopping a process. Never use `pgrep -f` or `pkill -f`
+Prefer verified completion events to polling. Workers follow `orchestration`. Detach other long jobs where the host permits, log output and save the PID. Have a background waiter track that exact PID. Verify ownership before stopping a process. Never use `pgrep -f` or `pkill -f`
 
-Fix broken agent tooling under `agent-controls`. For repeated, costly or flagged mistakes, name and test the preventive change at its source. If blocked, queue the exact fix with its owner and continue independent work
+For repeated, costly or flagged mistakes, name and test the preventive change at its source. If blocked, queue the exact fix with its owner and continue independent work
 
 For legal questions cite the governing text, not enforcement odds. Flag open questions and say it is not legal advice
 
