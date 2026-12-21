@@ -280,6 +280,10 @@ class SessionsDialog(QDialog):
     UUID_LENGTH = 36
     STATE_WIDTH = 11
     COLUMN_GAP = 2
+    UNAVAILABLE_STATES = {
+        "resumed": "Already resumed in tmux",
+        "live": "Still connected to claude.ai",
+    }
 
     def __init__(self, script: Path, on_resume: Callable[[list[str]], None]) -> None:
         super().__init__()
@@ -292,6 +296,7 @@ class SessionsDialog(QDialog):
         self.note.setWordWrap(True)
         self.is_loading = True
         self.error = ""
+        self.warnings = ""
         box, self.resume_button = _buttons(self, "Resume")
         footer = QHBoxLayout()
         footer.addWidget(self.note, stretch=1)
@@ -324,9 +329,9 @@ class SessionsDialog(QDialog):
             item = QTreeWidgetItem([title, state])
             item.setData(0, Qt.ItemDataRole.UserRole, uuid)
             item.setToolTip(0, title)
-            if state == "resumed":
+            if state in self.UNAVAILABLE_STATES:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-                item.setToolTip(1, "Already resumed in tmux")
+                item.setToolTip(1, self.UNAVAILABLE_STATES[state])
             else:
                 item.setCheckState(0, Qt.CheckState.Unchecked)
             self.tree.addTopLevelItem(item)
@@ -334,6 +339,8 @@ class SessionsDialog(QDialog):
 
     def _loaded(self) -> None:
         self.is_loading = False
+        # After a failure `last_line` already took stderr into `error`
+        self.warnings = bytes(self.process.readAllStandardError()).decode(errors="replace").strip()
         self._count()
 
     def _failed(self, reason: str) -> None:
@@ -355,6 +362,8 @@ class SessionsDialog(QDialog):
             text = "No sessions found"
         else:
             text = f"{count} selected"
+        if self.warnings:
+            text += f"\n{self.warnings}"
         self.note.setText(text)
         self.resume_button.setEnabled(count > 0)
         self.resume_button.setToolTip("" if count else "Select at least one session")
