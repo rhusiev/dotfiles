@@ -21,7 +21,7 @@ Read [handoffs](../../reference/orchestration-design.md#design-handoffs) and [re
 
 ## Planning and dispatch
 
-Before a new assignment, read the [dispatch checklist](../../reference/orchestration-dispatch.md#planning-and-dispatch). Read plan, project rules and architecture. Record priorities, dependencies, acceptance and child ID/role/model/effort/restrictions. Give a self-contained brief, bounded scope, tier and evidence. Ask for the full report in a durable file; the reply leads with verdict, evidence paths and gaps, sized to content, no fixed line cap, filler or recap
+Before a new assignment, read the [dispatch checklist](../../reference/orchestration-dispatch.md#planning-and-dispatch). Read plan, project rules and architecture. Record priorities, dependencies, acceptance and child ID/role/model/effort/restrictions. Give a self-contained brief, bounded scope, tier and evidence. Report shape: [delegation](../delegation/SKILL.md)
 
 Use child sessions for implementation, review and long investigations. Parent-bound agents only for quick read-only checks, never instead of a blocked child. One task, worktree and branch per worker. No conflicting ownership. Run ready independent work in parallel, critical path first. Check if queued work already landed. Pending user decisions block only dependent work
 
@@ -31,7 +31,7 @@ Read [capacity rules](../../reference/orchestration-dispatch.md#capacity-and-slo
 
 ## Review and merge
 
-Read [review and merge](../../reference/orchestration-gates.md#review-and-merge) before qualifying or landing a handoff. Worker reports are leads. Verify the exact diff, evidence, checks, scope and acceptance independently. Hold unverified work. Rebase, rerun and land only authorized, reviewed, dependency-complete ranges. Keep integration releasable. Stable release, default-branch push, tag/publication need explicit approval under `CLAUDE.md`
+Read [review and merge](../../reference/orchestration-gates.md#review-and-merge) before qualifying or landing a handoff. Worker reports are leads. Verify the exact diff, evidence, checks, scope and acceptance independently. Hold unverified work. Rebase, rerun and land only authorized, reviewed, dependency-complete ranges. Keep integration releasable. Stable release, default-branch push, tag and publication are protected actions
 
 ## Gates, checks and CI
 
@@ -39,11 +39,11 @@ Read [gate rules](../../reference/orchestration-gates.md#gates-checks-and-ci) be
 
 ## Waiting and messages
 
-Before dispatch name assignment, owner, receipt, consumer and proven wake. On handoff, wake and before waiting, reconcile each open assignment against its live job and receipt. Confirm execution apart from delivery; idle alone proves neither receipt nor completion. Never repeat uncertain dispatch. Consume results and start ready authorized independent work, or name the exact blocker and next wake. Read [delivery rules](../../reference/orchestration-delivery.md#waiting-and-messages) when establishing or repairing a waiter, dispatch or handoff
+Before dispatch, name assignment, owner, receipt, consumer and proven wake. On handoff, wake and before waiting, reconcile each open assignment against its live job and receipt. Idle alone proves neither receipt nor completion. Never repeat uncertain dispatch. Then follow the wake rule in `CLAUDE.md`. Read [delivery rules](../../reference/orchestration-delivery.md#waiting-and-messages) when establishing or repairing a waiter, dispatch or handoff
 
 ### Copilot Desktop
 
-Read [Desktop routing and delivery proof](../../reference/orchestration-delivery.md#copilot-desktop) before native child launch, handoff or delivery recovery. Require `notify_on_idle: "always"` and explicit handoff with assignment ID, receipt and fresh owner proof. Check live status at admission and reconciliation
+Read [Desktop routing and delivery proof](../../reference/orchestration-delivery.md#copilot-desktop) before native child launch, handoff or delivery recovery. Require explicit handoff with assignment ID, receipt and fresh owner proof. Check live status at admission and reconciliation
 
 ## Headless CLI workers (Claude Code, Codex, OpenCode, local Copilot)
 

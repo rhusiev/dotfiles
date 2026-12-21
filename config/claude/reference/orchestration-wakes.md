@@ -52,5 +52,4 @@ Recheck priorities for the coordinator and every active workstream:
 - Before ending a work period or handing over, update the plan and report: task states, branches and worktrees, running jobs and slots, open questions, next task order. Clean up owned worktrees, branches, processes and leases no longer needed
 
 - A coordinated child's transcript grows with every turn. At about 5 MB, hand follow-up work to a new child and archive the finished one once its result is saved. A child that holds uncommitted work or a live process stays until that work is safe
-- Use `delivery_mode: "immediate"` where supported. Otherwise expect queuing. Never substitute `interrupt: true`: it aborts work and drops queued messages
-- Session automations stop with the runtime. On resume, record the gap since the last wake and reconcile owned work. Prefer long context for long coordination when model and budget permit
+- Copilot delivery mode and session automations: `~/.copilot/copilot-instructions.md`
