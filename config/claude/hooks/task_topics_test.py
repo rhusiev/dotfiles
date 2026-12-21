@@ -464,6 +464,9 @@ class TopicGateTest(unittest.TestCase):
             ("create_session", {"coordinate_with_creator": False, "kickoff": {"prompt": "draft"}}, set()),
             ("Agent", {"subagent_type": "code-review"}, {topics.JUDGMENT_PAGE}),
             ("task", {"agent_type": "code-review"}, {runtime, topics.JUDGMENT_PAGE}),
+            ("Agent", {"subagent_type": "design-specialist"}, topics.DESIGN_PAGES),
+            ("Edit", {"file_path": "page.tsx"}, topics.DESIGN_PAGES),
+            ("Edit", {"file_path": "tool.py"}, set()),
         )
         for tool, args, expected in (
             *native,
@@ -528,6 +531,33 @@ class TopicGateTest(unittest.TestCase):
         self.assertIn(str(publication), refusal(pr))
         self.read_source(publication, self.session)
         self.assertIsNone(state.before_tool(pr, "claude"))
+
+    def test_design_stages_and_rubric_bind_like_the_design_skill(self) -> None:
+        edit = {**self.session, "tool_name": "Edit", "tool_input": {"file_path": "page.tsx"}}
+        design = topics.skill_path("design")
+        design.parent.mkdir()
+        design.write_text("design core policy\n")
+        stages = topics.reference_path("stages.md")
+        rubric = topics.reference_path("critique-rubric.md")
+        self.assertEqual({stages.parent, rubric.parent}, {design.parent})
+        stages.write_text("design stages\n")
+        rubric.write_text("critique rubric\n")
+        for path in (self.topic, design):
+            self.read_source(path, self.session)
+
+        def refusal() -> str:
+            result = state.before_tool(edit, "claude")
+            self.assertEqual(result["permissionDecision"], "deny")
+            return result["permissionDecisionReason"]
+
+        self.assertIn(str(stages), refusal())
+        self.assertIn(str(rubric), refusal())
+        self.read_source(stages, self.session)
+        self.assertNotIn(str(stages), refusal())
+        self.read_source(rubric, self.session)
+        self.assertIsNone(state.before_tool(edit, "claude"))
+        stages.write_text("changed design stages\n")
+        self.assertIn(str(stages), refusal())
 
     def test_every_skill_requires_current_complete_bytes_in_each_context(self) -> None:
         calls = {

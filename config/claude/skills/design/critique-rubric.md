@@ -1,4 +1,4 @@
-# Critique procedure and rubric
+# Critique rubric
 
 Procedure, scales and lists the [critique](SKILL.md#critique) uses
 
@@ -15,7 +15,7 @@ Notice: modified from Impeccable by Paul Bakaus (https://github.com/pbakaus/impe
    - B records each probe it could not run as untested. An untested probe holds readiness ([stages](stages.md) step 6). A probe with nothing to act on is "n/a" with a one-line reason. Native screens without a detector: B measures the same on the live render and says so. With only one window, use an isolated view or take turns
    - A build also gets a same-size comparison with its approved prototype and the built-page checklist. Record and resolve every difference
 3. **Keep A unanchored.** Hold B's report unopened until A's is recorded. If early delivery cannot be isolated, run A first, then B. Synthesize only after both
-4. **Synthesize one critique.** The coordinator merges the reports, not concatenates them: agreement, what only A caught, what only B caught, and each reviewer's false positives with reasons. Every kept finding gets an ID `C<YYYYMMDD><run letter>-F<n>`, such as `C20261220b-F3`, unique across runs. Use the [report format](#report). The coordinator maps finding IDs to A's heuristic scores; B's findings do not change the scores
+4. **Synthesize one critique.** The coordinator merges the reports, not concatenates them: agreement, what only A caught, what only B caught, and each reviewer's false positives with reasons. Every kept finding gets an ID `C<YYYYMMDD><run letter>-F<n>`, such as `C20261220b-F3`, unique across runs. Use the [report format](#report). The coordinator maps finding IDs to A's heuristic scores. B's findings do not change the scores
    - Then give each earlier report's findings to the current A or B, by finding type, for the by-ID retest of [stages](stages.md) step 4. Put the results and the score trend in "Since last run"
    - Then save it as `critique-YYYY-MM-DD<run letter>-<short-rev>.md` in the `critiques/` folder of the product's design notes. With no design notes, create `docs/design/critiques/` and tell me
 5. **Close by run type.** A critique I asked for ends with the report's questions. Fix after my answers. A qualification run asks nothing and fixes by the review contract. Fixes return as a new candidate

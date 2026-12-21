@@ -13,7 +13,7 @@ For a role defined in `work.md`, read its named local guides when I invoke it. R
 
 ## Tools and coordinating sessions
 
-- Before delegation or role selection, read `~/.config/claude/reference/delegation-runtime.md#copilot` for model and effort defaults, reader tools and escalated reads
+- Before delegation or role selection, read `~/.config/claude/reference/delegation-runtime.md#copilot` for exact model and effort defaults, reader tools and escalated reads
 - Use `~/.copilot/bin/agent-lock`, not Claude's: same locks, plus Copilot process ownership
 - Use `delivery_mode: "immediate"` where supported. Otherwise expect queuing. Never substitute `interrupt: true`: it aborts work and drops queued messages
 - Autopilot declines `ask_user`. If I am present, ask in the conversation. Otherwise record the question, context and default in the plan and continue independent work

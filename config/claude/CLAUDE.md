@@ -23,13 +23,13 @@ Before reasoning, drafting, delegating or acting, read each applicable `~/.confi
 | Code, comments or tests: write, change, review | `code-style`, `verification`, `rust` for Rust |
 | Failures, checks, results | `verification` |
 | Artifact qualification, measurement comparison, exact bytes | `agent-evidence` |
-| Change review; commit, issue, PR, thread or release text | `reviews` |
+| Change review, or commit, issue, PR, thread or release text | `reviews` |
 | Interface, brand or icon: design, prototype, build, review | `design` |
 | Delegate or admit a worker | `delegation` |
 | Coordinate, pause or resume workers | `orchestration`, `delegation` |
 | Named resource, shared target, device, bench, port | `locks` |
 | Guides: maintain, attach | `guides` |
-| Rules, hooks, approvals: change, install, debug | `agent-controls` |
+| Repair agent tooling. Rules, hooks, approvals: change, install, debug | `agent-controls` |
 
 ## Work with me
 

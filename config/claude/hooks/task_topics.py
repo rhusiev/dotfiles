@@ -19,9 +19,12 @@ GIT_PAGE = "git-edge-cases.md"
 RUNTIME_PAGE = "delegation-runtime.md"
 DELIVERY_PAGE = "orchestration-delivery.md"
 DISPATCH_PAGE = "orchestration-dispatch.md"
+# Supplemental pages that live beside their skill, not in reference/
+SKILL_PAGES = {"stages.md": "design", "critique-rubric.md": "design"}
+DESIGN_PAGES = frozenset(name for name, skill in SKILL_PAGES.items() if skill == "design")
 REFERENCE_PAGES = frozenset({
     WAKE_PAGE, COMMENTS_PAGE, PUBLICATION_PAGE, JUDGMENT_PAGE,
-    GIT_PAGE, RUNTIME_PAGE, DELIVERY_PAGE, DISPATCH_PAGE,
+    GIT_PAGE, RUNTIME_PAGE, DELIVERY_PAGE, DISPATCH_PAGE, *SKILL_PAGES,
 })
 TOPICS = frozenset({
     "agent-controls", "agent-evidence", "code-style", "delegation", "design",
@@ -100,6 +103,8 @@ def skill_path(name: str) -> Path:
 
 def reference_path(name: str) -> Path:
     """Use the installed supplemental page for receipts."""
+    if name in SKILL_PAGES:
+        return SKILLS / SKILL_PAGES[name] / name
     return SKILLS.parent / "reference" / name
 
 
@@ -337,6 +342,15 @@ def required_topics(event: dict, pages: set[str] | None = None) -> set[str]:
     """Return required skills and collect any triggered supplemental pages."""
     if pages is None:
         pages = set()
+    topics = _event_topics(event, pages)
+    # The design stages and critique procedure bind like the design skill itself
+    if "design" in topics:
+        pages.update(DESIGN_PAGES)
+    return topics
+
+
+def _event_topics(event: dict, pages: set[str]) -> set[str]:
+    """Map one tool event to skills and collect its own supplemental pages."""
     name = event.get("tool_name", "").removeprefix("functions.")
     args = event.get("tool_input") or {}
     if isinstance(args, str) and name == "apply_patch":

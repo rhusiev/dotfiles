@@ -67,13 +67,14 @@ Each artifact must match an output of a successful producer receipt for the same
 ### Receipt lifecycle
 
 - A receipt moves atomically from `running` to `success`, `failed`, `interrupted`, `refused` or `invalidated`. An accepted failed run replaces earlier success. A receipt left `running` by SIGKILL or a host crash never verifies as success
-- One run owns a receipt through a stable POSIX lock file. A competing run refuses before launch. Never delete the shared lock inode
+- One run owns a receipt through a stable POSIX lock file. A competing run refuses before launch and keeps the owner's evidence. Never delete the shared lock inode
+- Preflight rejection of an unsafe receipt destination writes nothing. An invalid specification can refuse before a safe destination exists. A refusal before launch can leave an earlier `success` untouched: a stale success is not evidence of the latest attempt. Check the run's exit status, not only the receipt
 - The helper cleans its own process group on exit and catchable interruption, not a daemon that escapes the group. On macOS it accepts a final-signal EPERM only for an absent or zombie-only group
 - Resource locks and project cleanup stay the caller's job. Failed outputs are never removed automatically: inspect and remove only declared outputs before retrying a producer
 
 ## Comparative measurements
 
-Compare like with like: freeze both revisions, commands, inputs, features, selection, target and cache state. Give both totals and one counting method. Separate cold from incremental work, upper bounds from samples, execution from queue time. Label figures measured, derived or chosen. Date reused figures; mark those older than a reporting period stale and request fresh ones
+Compare like with like: freeze both revisions, commands, inputs, features, selection, target and cache state. Give both totals and one counting method. Separate cold from incremental work, upper bounds from samples, execution from queue time. Label figures measured, derived or chosen. Date reused figures. Mark those older than a reporting period stale and request fresh ones
 
 For process CPU, record cache state and external compiler or cache daemons: child-process CPU can omit daemon work. Never diagnose from one outlier, such as a compiler-cache or artifact-reuse failure from one anomalous run
 

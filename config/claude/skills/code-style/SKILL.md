@@ -43,9 +43,9 @@ Errors: bugs, corruption, required intervention. Warnings: expected degradation.
 
 Start a nontrivial module with its problem, components, state owners and invariants, short explanation first. Document public meaning and guarantees before details. Keep implementation reasons at the decision. Explain surprising order, intentional omissions, non-obvious branches, fixed tie breaks and likely mistakes. Short step labels may orient a reader. Keep a relevant human joke next to a literal explanation
 
-An explanation stands alone and matches local summary verbs and field style. Check actor, ownership and direction. No invented terms, compressed slogans, repeated transitions, prompt text or promises nobody made. Keep private helper docs proportionate. After a rename, fix all comments, messages and examples
+An explanation stands alone and matches local summary verbs and field style. Check actor, ownership and direction. No invented terms, compressed slogans, repeated transitions, prompt text or promises nobody made. Keep private helper docs proportionate. After a rename, reread all comments, messages and examples. Fix stale text
 
-Before handoff, read the diff as a caller. Fix each place where you jumped, decoded a position, reconstructed a cause or duplicated a block to avoid a helper. Explain a surprising exception at its site when needed
+Before handoff, read the diff as a caller. Fix each place where you jumped, decoded a position, reconstructed a cause or duplicated a block to avoid a helper. Check every surprising exception and explain it at its site when needed
 
 ## Size and compatibility
 
@@ -67,7 +67,10 @@ Before handoff, read the diff as a caller. Fix each place where you jumped, deco
 - No redundant type mirrors across layers. Distinct types only for different invariants, trust boundaries, dependencies, ownership or versioning. Derive or test the conversions
 - Split a module that owns more than one of orchestration, storage mechanics, process supervision and presentation
 - Slight line overflow is fine for URLs or very readable strings
-- No excess blank lines inside `if`/`for`/`try` blocks
+
+### Avoid
+
+- Excess blank lines inside `if`/`for`/`try` blocks
 
 ## Python
 
@@ -80,7 +83,7 @@ Repository tooling (formatter, linter, type checker) wins over these rules
 - Annotate all arguments and returns, especially public APIs
 - Google-style docstrings on public modules, classes and functions, matching behavior
 - Follow the repository's package and module layout. No mutable global state
-- Raise specific exceptions. Never swallow one silently
+- Raise specific exceptions with actionable context. Never swallow one silently
 
 ### Should
 
