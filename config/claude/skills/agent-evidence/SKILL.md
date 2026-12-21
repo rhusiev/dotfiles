@@ -59,27 +59,27 @@ Each artifact must match an output of a successful producer receipt for the same
 
 ### Limits
 
-- Receipts are local evidence, not signed attestations. Trust a source-to-output claim only when producer, recipe and complete declared inputs are trustworthy; review them before expensive qualification
+- Receipts are local evidence, not signed attestations. Trust a source-to-output claim only when producer, recipe and complete declared inputs are trustworthy. Review them before expensive qualification
 - The helper does not prove a command compiles the source or that a build is isolated from undeclared inputs. A no-op command cannot establish provenance for an old binary
-- Source, inputs and artifacts are rechecked after execution, so persistent changes invalidate the run; a change made and reversed between checks goes undetected
+- Source, inputs and artifacts are rechecked after execution, so persistent changes invalidate the run. A change made and reversed between checks goes undetected
 - Context labels are assertions, not detection of nested compilers, remote targets or feature flags. Declare relevant compilers, config and external assets as inputs: ignored files, environment values, submodule config and undeclared assets are not a complete source snapshot
 
 ### Receipt lifecycle
 
-- A receipt moves atomically from `running` to `success`, `failed`, `interrupted`, `refused` or `invalidated`; an accepted failed run replaces earlier success. A receipt left `running` by SIGKILL or a host crash never verifies as success
-- One run owns a receipt through a stable POSIX lock file; a competing run refuses before launch. Never delete the shared lock inode
+- A receipt moves atomically from `running` to `success`, `failed`, `interrupted`, `refused` or `invalidated`. An accepted failed run replaces earlier success. A receipt left `running` by SIGKILL or a host crash never verifies as success
+- One run owns a receipt through a stable POSIX lock file. A competing run refuses before launch. Never delete the shared lock inode
 - The helper cleans its own process group on exit and catchable interruption, not a daemon that escapes the group. On macOS it accepts a final-signal EPERM only for an absent or zombie-only group
 - Resource locks and project cleanup stay the caller's job. Failed outputs are never removed automatically: inspect and remove only declared outputs before retrying a producer
 
 ## Comparative measurements
 
-Compare like with like: freeze both revisions, commands, inputs, features, selection, target and cache state. Give both totals and one counting method. Separate cold from incremental work, upper bounds from samples, execution from queue time. Label figures measured, derived or chosen. Date reused figures; mark ones older than a reporting period stale and request fresh ones
+Compare like with like: freeze both revisions, commands, inputs, features, selection, target and cache state. Give both totals and one counting method. Separate cold from incremental work, upper bounds from samples, execution from queue time. Label figures measured, derived or chosen. Date reused figures; mark those older than a reporting period stale and request fresh ones
 
 For process CPU, record cache state and external compiler or cache daemons: child-process CPU can omit daemon work. Never diagnose from one outlier, such as a compiler-cache or artifact-reuse failure from one anomalous run
 
 ## Isolated configuration
 
-Linked worktrees share one stash (see `action_boundary_rules`). For an isolated test, set `HOME` and the needed XDG directories per subprocess and pass assets explicitly. Keep unrelated environment variables unless the test shows they affect the result; never clear the whole environment as unexplained isolation
+Linked worktrees share one stash (see `action_boundary_rules`). For an isolated test, set `HOME` and the needed XDG directories per subprocess and pass assets explicitly. Keep unrelated environment variables unless the test shows they affect the result. Never clear the whole environment as unexplained isolation
 
 ## Reading and citations
 
