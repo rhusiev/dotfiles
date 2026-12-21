@@ -604,11 +604,26 @@ def tool_refusal(event: dict) -> str | None:
     if name in {"Bash", "bash", "exec_command", "functions.exec_command"}:
         command = args.get("command") or args.get("cmd") or ""
         previous_separator = ""
+        slot_redirect = False
+        slot_chain = False
         for segment, separator in shell_segments(command):
+            is_slot_command = False
+            dropped_fd = False
             try:
                 words = shlex.split(segment, comments=True)
             except ValueError:
                 words = []
+            if (
+                words
+                and re.fullmatch(r"[0-9]+", words[-1])
+                and "#" not in segment
+                and re.search(r"(?<!\\)\s[0-9]+$", segment)
+                and re.match(r"[<>]", separator)
+            ):
+                words = words[:-1]
+                dropped_fd = True
+            if words and slot_redirect and re.match(r"[<>]", previous_separator) and len(words) > 1:
+                return "Agent tools may inspect slots only without extra arguments after a redirection."
             if words:
                 if ">" in previous_separator and protected_path(words[0], cwd):
                     return "Only the user may edit protected agent control files."
@@ -658,6 +673,11 @@ def tool_refusal(event: dict) -> str | None:
                 if any(protected_path(path, cwd) for path in targets):
                     return "Only the user may edit protected agent control files."
             previous_separator = separator
+            redirected = bool(re.match(r"[<>]", separator))
+            slot_redirect = redirected and (
+                (dropped_fd and (is_slot_command or slot_chain)) or slot_redirect
+            )
+            slot_chain = redirected and (is_slot_command or slot_chain)
     if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "functions.apply_patch"}:
         patch = args.get("input") or args.get("patch") or args.get("patch_text") or args.get("command") or ""
         paths = PATCH_TARGET.findall(patch)

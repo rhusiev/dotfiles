@@ -401,6 +401,20 @@ class NativeAdmissionTest(unittest.TestCase):
             for command in (
                 "agent-slots init --confirm-drained",
                 "agent-slots recover old",
+                "agent-slots status 2 > out",
+                "agent-slots status 2>&1 3",
+                "agent-slots status 2>/dev/null 3",
+                "agent-slots status 2>&1 extra",
+                "agent-slots recover old --confirm-stopped 2>/dev/null extra",
+                "agent-slots recover old --confirm-stopped 2>/dev/null 3",
+                "agent-slots status >/dev/null 2>&1 3",
+                "agent-slots status ２>&1",
+                "agent-slots recover old --confirm-stopped ٢>&1",
+                "agent-slots status 2\\ 3>out",
+                "agent-slots recover old --confirm-stopped 3\\ 4>out",
+                "agent-slots status 2 # 2>out",
+                "agent-slots recover old --confirm-stopped 3 # 2>out",
+                "agent-slots recover old --confirm-stopped 3 > out",
                 "agent-slots release copilot owner",
             ):
                 with self.subTest(backend=backend, command=command):
@@ -408,7 +422,17 @@ class NativeAdmissionTest(unittest.TestCase):
                     self.assertEqual(decision.get("permissionDecision"), "deny")
             for command in (
                 "agent-slots status",
-                "agent-slots recover old --confirm-stopped",
+                "agent-slots status 2>&1",
+                'agent-slots "status" 2>&1',
+                "agent-slots 'status' 2>/dev/null",
+                'agent-slots recover old "--confirm-stopped" 2>&1',
+                "agent-slots status 2>/dev/null",
+                "agent-slots recover old --confirm-stopped 2>&1",
+                "echo >&2 warning; agent-slots status",
+                "agent-slots >/dev/null status",
+                "agent-slots >/dev/null recover old --confirm-stopped",
+                "agent-slots status && printf >&2 done",
+                "agent-slots status >/dev/null 2>&1",
                 (
                     "env python3.15 ~/.config/claude/bin/agent-slots "
                     "recover old --confirm-stopped"
