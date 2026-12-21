@@ -31,7 +31,7 @@ Read [capacity rules](../../reference/orchestration-dispatch.md#capacity-and-slo
 
 ## Review and merge
 
-Read [review and merge](../../reference/orchestration-gates.md#review-and-merge) before qualifying or landing a handoff. Worker reports are leads. Verify the exact diff, evidence, checks, scope and acceptance independently. Hold unverified work. A user-visible UI change merges only under the design [merge rule](../design/SKILL.md#critique). Rebase, rerun and land only authorized, reviewed, dependency-complete ranges. Keep integration releasable. Stable release, default-branch push, tag/publication need explicit approval under `CLAUDE.md`
+Read [review and merge](../../reference/orchestration-gates.md#review-and-merge) before qualifying or landing a handoff. Worker reports are leads. Verify the exact diff, evidence, checks, scope and acceptance independently. Hold unverified work. Rebase, rerun and land only authorized, reviewed, dependency-complete ranges. Keep integration releasable. Stable release, default-branch push, tag/publication need explicit approval under `CLAUDE.md`
 
 ## Gates, checks and CI
 
