@@ -206,6 +206,19 @@ If Copilot Desktop times out before it receives a hook decision, normal permissi
 - Once the plan fits, a fresh full-read gate applies. Read the compacted version from disk before other work. Elapsed time and refusals during oversized recovery do not spend the full-read allowance
 - Claude, Codex and Copilot share this gate. OpenCode's separate port still clears on a path mention and does not enforce this limit
 
+## agent-lock internals
+
+Read before changing or debugging `agent-lock`. Caller rules are in [locks](../skills/locks/SKILL.md)
+
+- Queue pruning uses uncached process identities and states, so a reused pid cannot keep an old ticket or lose a new one to cached zombie state
+- Each command reads `NAME.limit` on admission and counts held mutex and numbered slots together. Before admission, orphan cleanup covers the mutex, configured slots and slots beyond the current limit; failed cleanup blocks the whole group. Callers queued before an upgrade keep their cached limit until exit. Raising the limit keeps existing mutex leases and their `run`, `release`, `extend`, `alarm`, `status` and `break`
+- `break NAME --slot N` on a recordless slot never signals a bystander
+- Every command scans all resources for expired runs with dead runners. Cleanup takes a nonblocking resource lock, rechecks the deadline, and a background worker stops the recorded group without delaying the command. Busy resources are skipped. Failures stay recorded. The worker closes caller pipes
+- Identity checks: reaping checks a runner's uncached start time before signaling its pid, and rechecks the recorded group identity before each group signal, SIGKILL escalation included. The runner checks it too for probes, forwarded signals, deadline kills and final cleanup after the direct child exits
+- A command executes only after its run record is published. A runner that dies first closes the launch pipe, so the command never runs. Failed publication closes the pipe before waiting for the child
+- New commands inherit `AGENT_LOCK_RUN`, derived from recorded process identities without changing the record schema. Cleanup also stops detached token holders, rechecking token and start time before each TERM, KILL or probe. Only a whole environment entry from Darwin `KERN_PROCARGS2` authorizes a signal; flattened `ps` output is only a prefilter. When the child and group exit, detached holders stop at once. The resource stays held through cleanup, and failed cleanup keeps the record. Old commands without the token keep process-group cleanup
+- A CLI that inherits `AGENT_LOCK_RUN` restarts without it before taking locks, because Darwin exposes the original environment even after `unsetenv`. Cleanup workers clear the token, and identity helpers never inherit it. Cleanup never signals its own pid or process group
+
 ## UI detector
 
 `ui_detect.py --hook` runs after Claude `Edit`, `Write` and `MultiEdit`, also in sub-agents. The OpenCode plugin calls it after `edit`, `write`, `multiedit` and `patch` and appends the report to the tool result. Codex and Copilot have no registration. It only adds context and never blocks. It skips other suffixes, generated directories, HTML under `target`, `out` or `coverage`, pages whose leading `generator` meta tag names a known documentation or report tool such as Doxygen or Sphinx, and minified, test and declaration scripts. Plain `.js`, `.ts`, `.mjs` and `.cjs` get the style rules only. A file over 1 MB gets a note instead of a check. Rules live in `ui_source_checks.py` and `ui_page_checks.js`. It reports a finding once per session and file, and again when it occurs in more places or came back after going away. State: `$XDG_STATE_HOME/ui-detect/<session>.json`
