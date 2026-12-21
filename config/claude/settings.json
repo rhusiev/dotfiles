@@ -10,7 +10,6 @@
   "permissions": {
     "deny": [
       "Bash(agent-slots init *)",
-      "Bash(agent-slots recover *)",
       "Edit(~/.local/state/pt-agent-slots.json)",
       "Edit(~/.local/state/pt-agent-slots.lock)",
       "Edit(~/.local/share/ai-sessions/.workers/**)",
