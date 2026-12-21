@@ -5,7 +5,7 @@ description: Use shared devices, targets, ports and named resources
 
 # Using a shared resource (`lock_rules`)
 
-`~/.config/claude/bin/agent-lock` shares a named resource (device, bench, port) between agents on this machine. Which resources exist and what each covers is machine-specific: see `~/.config/claude/work.md`. `agent-lock --help` lists commands and limits
+`~/.config/claude/bin/agent-lock` shares a named resource (device, bench, port) between agents on this machine. In Copilot, use `~/.copilot/bin/agent-lock`: same locks, plus Copilot process ownership. Which resources exist and what each covers is machine-specific: see `~/.config/claude/work.md`. `agent-lock --help` lists commands and limits
 
 ## Must
 
@@ -28,7 +28,7 @@ description: Use shared devices, targets, ports and named resources
 ## How it works
 
 - A kernel `flock` on `agent-locks/<name>.lock` under `~/.local/state`: a crashed holder cannot leave it locked
-- Unconfigured: one holder at a time. A hand-written `agent-locks/<name>.limit` with an integer 1-64 makes it a counting semaphore with that many independent slots when above 1
+- Default: one holder at a time. A hand-written `agent-locks/<name>.limit` holding an integer 1-64 allows that many independent slots (a counting semaphore)
 - A lease ends on `release`, when the agent process that took it exits, or after 15 min without a `run`. A session-keyed lease belongs to its session, not the shared agent process
 - Waiters: highest `--priority` first, then first come, first served. Queue pruning uses uncached process identities and states, so a reused pid cannot keep an old ticket or lose a new one to cached zombie state
 - Limits: each command reads `NAME.limit` on admission and counts held mutex and numbered slots together. Before admission, orphan cleanup covers the mutex, configured slots and slots beyond the current limit; failed cleanup blocks the whole group. Callers queued before an upgrade keep their cached limit until exit. Raising the limit keeps existing mutex leases and their `run`, `release`, `extend`, `alarm`, `status` and `break`. More slots than physical resources only oversubscribes them
@@ -41,5 +41,3 @@ description: Use shared devices, targets, ports and named resources
 - New commands inherit `AGENT_LOCK_RUN`, derived from recorded process identities without changing the record schema. Cleanup also stops detached token holders, rechecking token and start time before each TERM, KILL or probe. Only a whole environment entry from Darwin `KERN_PROCARGS2` authorizes a signal; flattened `ps` output is only a prefilter. When the child and group exit, detached holders stop at once. The resource stays held through cleanup, and failed cleanup keeps the record. Old commands without the token keep process-group cleanup. Processes that clear their environment (`env -i`, `sudo`) still escape
 - A CLI that inherits `AGENT_LOCK_RUN` restarts without it before taking locks, because Darwin exposes the original environment even after `unsetenv`. Cleanup workers clear the token, and identity helpers never inherit it. Cleanup never signals its own pid or process group
 - Every `run` appends one record to `holds.jsonl` in the state directory: resource, holder, label, enqueue, start and end time, slot, lease, exit status. A run that gave up waiting has no start time. `agent-lock report [NAME] [--since 1h]` prints queue wait and hold time per holder, with the longest hold. Leases are logged through their runs
-
-- Use `~/.copilot/bin/agent-lock` instead of Claude's. Same locks, plus Copilot process ownership
