@@ -86,7 +86,9 @@ Each artifact must match an output of a successful producer receipt for the same
 
 ## Comparative measurements
 
-Separate cold from incremental work. Record cache state and external compiler or cache daemons when accounting for process CPU: child-process CPU can omit daemon work. One anomalous run does not establish a compiler-cache or artifact-reuse diagnosis
+Compare like with like: freeze both revisions, commands, inputs, features, selection, target and cache state. Give both totals and one counting method. Separate cold from incremental work. Distinguish upper bounds from samples, execution from queue time. Label figures measured, derived or chosen. Date reused figures, mark ones older than a reporting period stale and request fresh ones
+
+When accounting for process CPU, record cache state and external compiler or cache daemons: child-process CPU can omit daemon work. Never diagnose from one outlier, such as a compiler-cache or artifact-reuse failure from one anomalous run
 
 ## Isolated configuration
 
@@ -98,5 +100,4 @@ Follow the current question through the code. Treat unrelated types as opaque un
 
 For byte-exact log citations, read original bytes and split records on `b"\n"`. Python text reads can normalize CR and CRLF, and `splitlines()` also splits on CR, changing both cited bytes and line numbers
 
-- Before a rig, device, VM, container or remote run, check mode, cabling, binary architecture (helpers included) and loaded config. Prefer read-only probes. Name unchecked assumptions. Reuse a test point only if qualified on this setup. For costly qualification, establish source and binary identity, fix ancestry, and review producer and recipe. Keep specs, receipts and outputs outside the worktree, secrets out of arguments and labels
-- Compare like with like: freeze both revisions, commands, inputs, features, selection, target and cache state. Give both totals and one counting method. Distinguish upper bounds from samples, execution from queue time. Label figures measured, derived or chosen. Date reused figures, mark ones older than a reporting period stale and request fresh ones. Never diagnose from one outlier
+Before a rig, device, VM, container or remote run, check mode, cabling, binary architecture (helpers included) and loaded config. Prefer read-only probes. Name unchecked assumptions. Reuse a test point only if qualified on this setup. For costly qualification, establish source and binary identity, fix ancestry, and review producer and recipe. Keep specs, receipts and outputs outside the worktree, secrets out of arguments and labels
