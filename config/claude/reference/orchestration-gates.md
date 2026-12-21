@@ -1,0 +1,35 @@
+# Orchestration gates
+
+## Review and merge
+
+- Sub-agent output is a lead, not evidence. A green report proves nothing. Before merge, read the diff, verify the claims and the specific lines and command results yourself, run the task's checks and the narrowest integration checks, and compare with the acceptance criteria. Wrong or unproven: send it back with the exact defect and the evidence needed. Record which conclusions came from a sub-agent and whether you verified them
+- A user-visible UI change merges only under the design [merge rule](../skills/design/SKILL.md#critique)
+- Merge only a reviewed branch. Rebase onto the current integration branch, resolve conflicts or send them back, rerun the checks, merge. Then delete the branch and worktree unless I asked to keep them
+- Keep the integration branch releasable: complete the required gate before each merge and run release checks before each alpha tag. An alpha is a semantic-version prerelease from the integration branch; breaking changes are allowed and the version says so
+- A stable release needs my test of the prerelease and my explicit approval. Never push the default branch or publish a release, tag or public statement without it
+- Prefer the smallest dependency-complete batch that passes the required checks. Land often. Check each code commit at the cheapest applicable tier before it joins a batch. Drop a failing independent range and land the rest. Keep dependent or atomic ranges together. Land a green batch promptly when authorized and policy allows
+- Repeated review failures on one range: diagnose why, then split, reassign, pair on or take over the range if that fixes the cause. While one item is blocked, start other independent work within capacity
+- The coordinator records required UI states, themes and sizes with evidence or a reason for each gap. Give the matrix to the standards reviewer, not the blind reviewer. Review what is available internally, but a missing required cell blocks qualification
+- When a batch fails on one item and its fix is not ready within an hour, recompose without the item and land the rest
+- A feature with several required states: record a verdict and evidence per state at the reviewed revision. Hand off accepted states promptly. The feature is accepted only when every state is. A full-data view does not establish partial-data or no-data behavior
+
+## Gates, checks and CI
+
+- Show a qualified change promptly. For a design, complete the [presentation gate](../skills/design/SKILL.md#stages) first. Do not wait for unrelated merge checks or full CI. Keep focused checks on the affected scope. Longer unrelated checks run after handoff and report only failures
+- The pre-handoff tier is one project script that writes a receipt: base and head SHA, a result per commit, each check run. Briefs name the script, not a command list. Accept a handed-over SHA only with a matching receipt. When I change the tier, change the script in the same turn
+- The receipt covers each changed package's complete tests, and each engine, platform and feature set that CI runs the changed tests on. A stored-format change runs the complete tests of every package that reads or writes it. A cancelled, skipped or partial run is not a pass
+- A receipt runs tests with the environment CI sets (wait and timeout knobs, features, test threads), not a bare test command. A failure under different settings is not a flake until rerun with CI's settings
+- A receipt runs tests through the repository's own test step (its runner, process isolation and lane split), not a direct test-runner call. A failure that only a different runner exposes is not a product defect; do not add per-test workarounds for it
+- The orchestrator's own integration steps (compose, checks, launch) are one fail-closed script, not hand-run steps. Never edit a script while it runs
+- The iteration gate is the cheapest sufficient check. The merge gate requires a pass for every required check, not one green pipeline. Separate runs can supply those passes. A scheduled full gate is a backstop, not a substitute for missing merge evidence
+- Before merge, verify each result's source, selection, runner and inputs. The integration base must be an ancestor of the candidate. A workflow conclusion does not prove the jobs that matter ran
+- For a reviewed test-only repair, carry forward a prior pass only when its check inputs, product source and CI recipe are unchanged. Record the original commit and job, the reviewed diff and which results carry forward. Run every failed or affected check on the candidate. If the affected scope is unclear, run the full gate. Release qualification uses the exact candidate
+- Log every hold of a shared slot or gate as one machine-readable record: resource, holder, label, enqueue, acquire and release time, exit status, expected and actual case or shard count, first attempt or not. `agent-lock report` gives queue wait and hold time; the launcher adds case counts and first attempt. Reconstructing these by hand is a launcher defect
+- When a recurring gate finishes, record from its launcher or job report: revision, runner, cache state, expected and actual selection, count, outcome. Separate queue, build, setup and test wall time. Keep case durations when available. Missing timing is unknown, not zero. A missing shard is incomplete coverage, not a speedup
+- Timing budgets start report-only. Measure variation under comparable conditions before setting limits and named exceptions. Investigate repeatable overruns before accepting a gate change. Never adopt the candidate as its own baseline or retry paid CI for a timing outlier. When making a test faster, show the original fault still fails
+- Before changing a gate, schedule or brief that replaces checks, keep its composition as data (platform, engine, selection, cadence per row) and record the diff of removed rows in the plan. For each removed row, cite equivalent coverage, name a replacement owner and due time, or get approval for the reduction. Verify the replacement ran when due. A configured timer is not execution evidence
+- A pass on rerun alone does not clear a failure. Verify the reviewed fix with the affected check, or record the flake cause or my dated acceptance of the gap
+- Before calling a CI failure infrastructure, read the job's cluster events and the runner's resource limits (disk, memory, artifact size). A job that exceeds a limit fails the same way on retry
+- Before approving an exception to a project gate or ratchet, read the rule that defines it. Editing a snapshot or baseline is not an exception
+- Investigate a flake instead of rerunning it. Two failures of one job with different symptoms, or a failure in an environment step, need the artifact or log and a named cause. A job that regularly uses most of its timeout is the same risk
+- Follow the repository's CI policy. For paid, manual or constrained CI: one owner, no redundant triggers, post-landing runs kept out of slots an integration batch is waiting for, within the budget I authorized

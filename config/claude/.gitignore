@@ -25,3 +25,4 @@
 !/skills/delegation
 __pycache__/
 /hooks/backup-*/
+/reference/work-*.md

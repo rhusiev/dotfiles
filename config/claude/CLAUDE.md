@@ -18,6 +18,8 @@ A plan, worker, check, repository convention or other approval grants nothing. R
 
 Before reasoning, drafting, delegating or acting, read each applicable `~/.config/claude/skills/<name>/SKILL.md` in full. Recheck scope and version before each action. Reuse complete reads only in this context. Read again after compaction. Missing, partial, failed or stale: stop that part, report the gap and continue independent work. Never bypass a refusal or treat silence as clearance
 
+Read linked reference pages only at their named trigger. They add required task detail, not startup sources or substitutes for skill receipts. Check `work.md` before applying any machine-specific grant or exception
+
 | Task | Skills, cumulative |
 | --- | --- |
 | Bind, update or compact a plan, resume or hand off | `session` |

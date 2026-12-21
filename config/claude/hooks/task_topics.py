@@ -11,6 +11,18 @@ import stat
 from guide_state import GUIDES_ROOT
 
 SKILLS = Path.home() / ".config" / "claude" / "skills"
+WAKE_PAGE = "coordinator-wake.md"
+COMMENTS_PAGE = "reviews-comments.md"
+PUBLICATION_PAGE = "reviews-publication.md"
+JUDGMENT_PAGE = "reviews-judgment.md"
+GIT_PAGE = "git-edge-cases.md"
+RUNTIME_PAGE = "delegation-runtime.md"
+DELIVERY_PAGE = "orchestration-delivery.md"
+DISPATCH_PAGE = "orchestration-dispatch.md"
+REFERENCE_PAGES = frozenset({
+    WAKE_PAGE, COMMENTS_PAGE, PUBLICATION_PAGE, JUDGMENT_PAGE,
+    GIT_PAGE, RUNTIME_PAGE, DELIVERY_PAGE, DISPATCH_PAGE,
+})
 TOPICS = frozenset({
     "agent-controls", "agent-evidence", "code-style", "delegation", "design",
     "git", "guides", "locks", "orchestration", "reviews", "rust", "session",
@@ -72,15 +84,23 @@ GIT_ACTIONS = set(
     "add am apply branch checkout cherry-pick clean clone commit config fetch init "
     "merge mv pull push rebase reset restore revert rm stash switch tag worktree".split()
 )
-REVIEW_TOOLS = {
+COMMENT_TOOLS = {
     "add_pr_review_comment", "edit_pr_review_comment", "reply_to_review_thread",
-    "reply_and_resolve_review_thread", "update_pull_request", "create_pull_request",
+    "reply_and_resolve_review_thread",
 }
+PULL_REQUEST_TOOLS = {"create_pull_request", "update_pull_request"}
+FORGE_COMMENT_ACTIONS = {"comment", "note", "review", "approve"}
+FORGE_DRAFT_ACTIONS = {"create", "edit", "update"}
 
 
 def skill_path(name: str) -> Path:
-    """Use the same installed path for receipts, refusals and context resets."""
+    """Use the installed core skill for receipts."""
     return SKILLS / name / "SKILL.md"
+
+
+def reference_path(name: str) -> Path:
+    """Use the installed supplemental page for receipts."""
+    return SKILLS.parent / "reference" / name
 
 
 def edit_paths(args: dict, cwd: str) -> set[Path]:
@@ -189,7 +209,33 @@ def edit_text(args: dict, path: Path, cwd: str) -> str:
     return "\n".join(texts)
 
 
-def command_topics(words: list[str]) -> set[str]:
+
+
+def git_branch_or_config_action(action: str, args: list[str]) -> bool:
+    """Match explicit branch, worktree, merge or config operations covered by Git detail."""
+    if "--" in args:
+        args = args[:args.index("--")]
+    flags = {arg.partition("=")[0] for arg in args if arg.startswith("-")}
+    if action == "branch":
+        if flags & {"-l", "--list"}:
+            return False
+        return bool(args and not args[0].startswith("-")) or bool(flags & {
+            "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy",
+        })
+    if action == "worktree":
+        return bool(args and args[0] in {"add", "remove", "move", "prune"})
+    if action in {"switch", "checkout"}:
+        create = {"-c", "-C", "--create", "--force-create"} if action == "switch" else {"-b", "-B"}
+        return bool(flags & (create | {"--orphan"}))
+    if action == "config":
+        return bool(flags & {
+            "--add", "--replace-all", "--unset", "--unset-all", "--rename-section",
+            "--remove-section",
+        }) or bool(args and args[0] in {"set", "unset", "rename-section", "remove-section"})
+    return action == "merge"
+
+
+def command_topics(words: list[str], pages: set[str]) -> set[str]:
     """Recognize literal command invocations without expanding or executing them."""
     while words and re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
         words = words[1:]
@@ -197,7 +243,7 @@ def command_topics(words: list[str]) -> set[str]:
         return set()
     command, args = Path(words[0]).name, words[1:]
     if command in {"env", "command"}:
-        return command_topics(args)
+        return command_topics(args, pages)
     if command.startswith("python") and args and Path(args[0]).name in {
         "plan_gate.py", "plan_decisions.py",
     }:
@@ -205,10 +251,23 @@ def command_topics(words: list[str]) -> set[str]:
     if command == "agent-lock" and args:
         topics = {"locks"} if args[0] in {"acquire", "run", "break", "extend", "alarm"} else set()
         if args[0] == "run" and "--" in args:
-            topics.update(command_topics(args[args.index("--") + 1:]))
+            topics.update(command_topics(args[args.index("--") + 1:], pages))
         return topics
-    if command in {"agent-worker", "agent-slots"}:
+    if command == "agent-worker":
+        if args and args[0] in {"init", "run", "send", "wait", "last"}:
+            pages.add(DELIVERY_PAGE)
+        if args and args[0] in {"init", "run", "send"}:
+            pages.add(RUNTIME_PAGE)
         return COORDINATION
+    if command == "agent-slots":
+        if args[:1] == ["recover"]:
+            pages.add(RUNTIME_PAGE)
+        return COORDINATION
+    if command == "coordinator_wake.py" or (
+        command.startswith("python") and args and Path(args[0]).name == "coordinator_wake.py"
+    ):
+        pages.add(WAKE_PAGE)
+        return COORDINATION | {"session"}
     if command in {"agent_check.py", "agent-check"} or (
         command.startswith("python") and args and Path(args[0]).name == "agent_check.py"
     ):
@@ -229,16 +288,31 @@ def command_topics(words: list[str]) -> set[str]:
                 or args[:2] in (["config", "--get"], ["config", "--get-all"])):
             return set()
         if args and args[0] in GIT_ACTIONS:
-            return {"git", "reviews"} if args[0] == "commit" else {"git"}
+            if args[0] == "commit":
+                pages.add(PUBLICATION_PAGE)
+                return {"git", "reviews"}
+            if git_branch_or_config_action(args[0], args[1:]):
+                pages.add(GIT_PAGE)
+            return {"git"}
     if command in {"gh", "glab"} and len(args) >= 2 and args[0] in {"mr", "pr", "issue", "release"}:
-        if args[1] in {"create", "merge"}:
+        kind, action = args[:2]
+        if action in FORGE_DRAFT_ACTIONS:
+            if kind == "release":
+                pages.add(GIT_PAGE)
+            else:
+                pages.add(PUBLICATION_PAGE)
+                if kind in {"mr", "pr"}:
+                    pages.add(COMMENTS_PAGE)
+        elif action in FORGE_COMMENT_ACTIONS and kind != "release":
+            pages.add(COMMENTS_PAGE)
+        if action in {"create", "merge"}:
             return {"git", "reviews"}
-        if args[1] in {"comment", "note", "review", "edit", "update", "approve"}:
-            return {"reviews", "git"} if args[0] == "release" else {"reviews"}
+        if action in FORGE_COMMENT_ACTIONS | FORGE_DRAFT_ACTIONS:
+            return {"reviews", "git"} if kind == "release" else {"reviews"}
     return set()
 
 
-def shell_topics(command: str) -> set[str]:
+def shell_topics(command: str, pages: set[str]) -> set[str]:
     """Handle literal shell commands and common lists/pipelines, not scripts."""
     topics: set[str] = set()
     for line in command.splitlines():
@@ -248,19 +322,21 @@ def shell_topics(command: str) -> set[str]:
         try:
             for word in lexer:
                 if word in {";", "&&", "||", "|", "&"}:
-                    topics.update(command_topics(words))
+                    topics.update(command_topics(words, pages))
                     words = []
                 else:
                     words.append(word)
         except ValueError:
             # A multiline quotation is outside this recognizer.
             continue
-        topics.update(command_topics(words))
+        topics.update(command_topics(words, pages))
     return topics
 
 
-def required_topics(event: dict) -> set[str]:
-    """Return only the topics required for this tool call."""
+def required_topics(event: dict, pages: set[str] | None = None) -> set[str]:
+    """Return required skills and collect any triggered supplemental pages."""
+    if pages is None:
+        pages = set()
     name = event.get("tool_name", "").removeprefix("functions.")
     args = event.get("tool_input") or {}
     if isinstance(args, str) and name == "apply_patch":
@@ -273,7 +349,10 @@ def required_topics(event: dict) -> set[str]:
             suffix = path.suffix.lower()
             if suffix in CODE_SUFFIXES:
                 topics.update(CODE)
-            if path.parent.name == "bin" and path.name in {"agent-worker", "agent_worker_test.py"}:
+            if path.parent.name == "bin" and path.name in {
+                "agent-worker", "agent_worker_test.py",
+                "coordinator_wake.py", "coordinator_wake_test.py",
+            }:
                 topics.update(CODE | {"agent-controls"})
             if suffix == ".rs" or path.name == "Cargo.toml":
                 topics.update(CODE | {"rust"})
@@ -283,7 +362,13 @@ def required_topics(event: dict) -> set[str]:
                 topics.add("guides")
             if path.name == "plan.md" or ".by-session" in path.parts:
                 topics.add("session")
-            if path.name in {"CLAUDE.md", "AGENTS.md", "copilot-instructions.md", "SKILL.md"} or (
+            shared_reference = (
+                path.parent.name == "reference"
+                and path.parent.parent.name in {"claude", ".claude"}
+            )
+            if shared_reference or path.name in {
+                "CLAUDE.md", "AGENTS.md", "copilot-instructions.md", "SKILL.md",
+            } or (
                 {"claude", "copilot", "codex", ".claude", ".copilot", ".codex"} & set(path.parts)
                 # A skill's other pages bind like its SKILL.md
                 and ("hooks" in path.parts or ("skills" in path.parts and path.suffix == ".md")
@@ -294,17 +379,34 @@ def required_topics(event: dict) -> set[str]:
                 topics.add("agent-controls")
         return topics
     if name in {"Bash", "bash", "exec_command"}:
-        return shell_topics(args.get("command", args.get("cmd", "")))
-    if name in REVIEW_TOOLS:
+        return shell_topics(args.get("command", args.get("cmd", "")), pages)
+    if name in COMMENT_TOOLS:
+        pages.add(COMMENTS_PAGE)
+        return {"reviews"}
+    if name in PULL_REQUEST_TOOLS:
+        pages.update({COMMENTS_PAGE, PUBLICATION_PAGE})
         return {"reviews", "git"} if name == "create_pull_request" else {"reviews"}
+    if name == "create_issue":
+        pages.add(PUBLICATION_PAGE)
+        return {"reviews"}
     if name == "rename_branch":
+        pages.add(GIT_PAGE)
         return {"git"}
-    if name in {"create_session", "run_dynamic_workflow", "respond_to_session_plan_v2",
+    if name in {"create_session", "open_pr_session", "open_issue_session"}:
+        coordinated = args.get("coordinate_with_creator") is not False and not args.get("detached")
+        if args.get("kickoff") and coordinated:
+            pages.update({RUNTIME_PAGE, DELIVERY_PAGE, DISPATCH_PAGE})
+            return COORDINATION
+        return COORDINATION if name == "create_session" else set()
+    if name in {"run_dynamic_workflow", "respond_to_session_plan_v2",
                 "send_session_message", "write_agent", "stop_agent"}:
         return COORDINATION
     if name in {"Agent", "Task", "task", "spawn_agent"}:
         role = args.get("agent_type", args.get("subagent_type", ""))
+        if name == "task":
+            pages.add(RUNTIME_PAGE)
         if role in {"code-review", "standard-code-reviewer", "complex-code-reviewer"}:
+            pages.add(JUDGMENT_PAGE)
             return CODE | {"delegation", "reviews"}
         if role == "design-specialist":
             return {"delegation", "design"}

@@ -42,18 +42,30 @@ Optional modules may be absent initially. Removing a loaded module or required e
 
 ### On-demand topic reads
 
-`task_topics.py` selects skills for each main-agent operation. `instruction_state.py` checks current bytes at that call. `TASK INSTRUCTIONS UNREAD` names every missing skill. Recovery reads and unrelated work remain available. An exact workspace copy must retain `<name>/SKILL.md`. Discovery, invocation by name, a summary or partial output is not a receipt
+`task_topics.py` selects skills and specific supplemental pages for each recognized main-agent operation. `instruction_state.py` checks current bytes at that call. `TASK INSTRUCTIONS UNREAD` names every required unread source. Recovery reads and unrelated work remain available. An exact workspace copy must retain `<name>/SKILL.md` or the supplemental page's filename. Discovery, invocation by name, a summary or partial output is not a receipt
 
-| Observable action | Required topic |
+| Observable action | Required topic and supplemental page |
 | --- | --- |
 | Structured source edits, including both paths of moves | Code style and verification, plus Rust for Rust files, and design for web UI suffixes, native sources with a UI-toolkit import (Dart parts by their library file; a legacy `part of a.b;` only by its own imports), Android `res/` UI folders and `xml/` settings screens, and `.arb`/`.strings`/`.stringsdict`/`.xcstrings`/`.storyboard`/`.xib`. Dart, Kotlin, Swift and Java edits also need code style and verification |
 | Policy and hook edits, plan and binding edits, plan helper | Agent controls or session |
 | Selected test commands, Cargo checks, `agent_check.py` | Verification, plus Rust or agent evidence where applicable |
 | Structured edit under the local `ai-guides` root | Guide maintenance |
-| Recognized Git subcommand, e.g. `add`, `merge`, `commit` | Git; `commit` also reviews |
-| PR/thread authoring tools or literal `gh`/`glab` review commands | Reviews; PR creation and CLI merge also Git |
+| Recognized Git subcommand | Git. `commit` also needs reviews and `reviews-publication.md` |
+| Explicit Git branch creation, rename or removal, worktree maintenance, config mutations with explicit verbs or flags, local merge, `rename_branch` | Git and `git-edge-cases.md` |
+| Review comments, thread replies and literal forge comment, note, review or approval commands | Reviews and `reviews-comments.md` |
+| Native or literal `gh`/`glab` PR/MR and issue creation or editing | Reviews and `reviews-publication.md`. PR/MR descriptions also need `reviews-comments.md`. Existing Git requirements still apply |
+| Literal forge release creation or editing | Git, reviews and `git-edge-cases.md` |
 | `agent-lock acquire`, `run`, `extend`, `alarm` or `break` | Locks and recognized wrapped commands. Keep release and status available |
 | Task launch, child messages, workflows and worker commands | Delegation, plus recognized role skills or orchestration |
+| Recognized code-review role launch | Also `reviews-judgment.md` |
+| Native Copilot `task`, headless worker init or turn launch, `agent-slots recover` | Also `delegation-runtime.md` |
+| Headless worker init, run, send, wait or last | Also `orchestration-delivery.md` |
+| Coordinated Desktop child launch with kickoff | Also `orchestration-dispatch.md`, `orchestration-delivery.md` and `delegation-runtime.md` |
+| Literal `coordinator_wake.py` probe or record | Orchestration, delegation and session, plus `coordinator-wake.md` |
+
+Receipts cover core `skills/<name>/SKILL.md` files and the mapped pages in `reference/`. A change to the required page's bytes or a compact callback invalidates its receipt. A missing page blocks the matching operation. Supplemental pages are not startup sources or substitutes for core bytes. Legacy reference symlinks to `SKILL.md` still resolve to the core. Structured edits to shared `reference/` pages require agent controls. Normal global and plan gates still apply
+
+Only mapped actions require supplemental receipts. The checker cannot infer a prose draft in chat or a generic edit, the scope of a private grant, a project exception or an unstated role decision. It does not detect unread or changed `work-*.md` pages from general Git, CI or shell actions. Before relying on such a rule, read its current page. Hold the action if the applicable page is missing, stale or unread. Private work pages are Git-ignored and not recoverable from the tracked config
 
 A startup or resume clears skill receipts and unfinished reads. A compact callback also requires fresh global reads. Neither elapsed time nor repeated denials authorizes an action
 
@@ -118,7 +130,7 @@ Rules for all:
 | `git push` alone or joined only by `&&` | Not a target |
 
 - Claude Bash is synchronous without `run_in_background: true`. Copilot bash is synchronous when `mode` is absent or `"sync"`. The adapter keeps these arguments and tags native bash with `_copilot_native_bash`
-- For attached waits and background jobs, follow [Waiting and messages](orchestration.md#waiting-and-messages) within the limits above. The guard does not verify that completion wakes the coordinator
+- For attached waits and background jobs, follow [Waiting and messages](orchestration-delivery.md#waiting-and-messages) within the limits above. The guard does not verify that completion wakes the coordinator
 - The guard limits long blocking waits and chained pushes. Child sessions are separate Copilot sessions, so the guard applies to them. Quoted text is blanked before the push check, so a `;` in a commit message does not trigger it
 - Pattern check, not a shell parser: literal numeric sleeps at command boundaries and simple loop bodies. Quoted text can match. Aliases, variables, wrappers, scripts and complex syntax can escape. No denial-count or age escape. Other gates and host permissions still apply
 

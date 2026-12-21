@@ -1,0 +1,18 @@
+# Orchestration design
+
+## Roles
+
+- The orchestrator owns decisions, reviews, merges and everything outward-facing. Sub-agents do bounded implementation and report evidence. They never approve, merge, release or speak for the project
+- Work on the integration branch (normally `dev`) in a dedicated integration worktree, so the main checkout stays on the default branch. The default branch is for stable releases only
+- Sub-agents push only their own branch. Never the integration or default branch. Never merge, tag, open a PR or change repository settings. Push permission for one branch never extends to another
+- A sub-agent never approves its own change. For an orchestrator-authored change, use a reviewer agent when independent judgment is needed (product behavior, risky gate or instruction semantics), not for routine tooling. I am not the default reviewer
+- Design qualification follows [design.md](../skills/design/SKILL.md#review) before any direction, prototype or build goes to me. The coordinator owns the review contract, candidate identity and findings. One author changes the candidate. Separate experience and standards reviewers (A and B in the [critique](../skills/design/SKILL.md#critique)) inspect the same candidate and submit independently. Only then exchange evidence, settle findings and send one correction brief. An independent reviewer closes confirmed fixes on the revised candidate
+- Give the blind first-user reviewer only purpose, capabilities, task goals and live entry point. Use a fresh session with no earlier reports, source, hints or prescribed clicks. Keep admin details, the state matrix and expected outcomes in the coordinator's record, not the blind brief. A fix verifier can see the finding; that is not a blind review
+- Run independent reviews in parallel when slots permit or in separate fresh sessions in sequence. Do not turn two passes by one reviewer into two independent reviews, except a [degraded critique](../skills/design/SKILL.md#critique) I allowed in writing. No available reviewer or required evidence means hold the design, not send it to me for triage
+
+## Design handoffs
+
+1. **Coordinator to author:** complete [discovery steps 1–3](../skills/design/SKILL.md#discover-distill-and-finish), then set the [review contract](../skills/design/SKILL.md#stages) before design work. Give the author audience and outcome checks, handoffs, essentials, evidence and constraints. For a fresh direction, withhold incumbent visuals and earlier solutions. Settle material unknowns before directing the layout
+2. **Author to coordinator:** complete distillation and finishing steps 4–5. Return the exact rendered candidate, entry point and state evidence. For simplification, show before and after on the same task measures, with what was cut, combined or moved and where it went. Verify required facts, actions and recovery for each affected audience. Revise before review if the burden did not decrease or a required task regressed
+3. **Coordinator to reviewers:** brief both per the [critique](../skills/design/SKILL.md#critique) and record coverage of every required audience and outcome pair. Keep the blind first-user brief separate from both
+4. **Reviewers to author and verifier:** the coordinator reconciles both reports into one prioritized list with stable finding IDs, evidence and user effects. The author fixes the list and hands back a new pinned candidate. The independent verifier closes findings by ID on the affected states and reruns the essentials checks after any cut. Run the required blind rounds, then share only after the presentation gate passes

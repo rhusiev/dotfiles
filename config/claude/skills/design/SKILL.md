@@ -99,7 +99,7 @@ A degraded critique runs A and B in one context, by a non-author. A runs and is 
 
 For data reports, start from the questions the reader must answer. Give plots and results the space, not prose, legends or links that duplicate them. Cut plots that do not help a decision. Prefer a shared readable scale over inset zoom when it preserves the comparison. Align visual marks, labels and reading order. Show capture duration, workload, units and measurement boundaries where they affect interpretation. Distinguish missing measurements from zero. Keep secondary methods and raw evidence available separately. Never fit a trend through unlike workloads. Before and after a simplification, check both the reading effort and the facts the reader can still recover
 
-See [orchestration.md](../orchestration/SKILL.md#roles) for reviewer dispatch and isolation
+See [orchestration roles](../../reference/orchestration-design.md#roles) for reviewer dispatch and isolation
 
 ## My style
 
