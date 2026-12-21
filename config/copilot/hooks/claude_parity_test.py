@@ -1617,6 +1617,9 @@ class ClaudeParityTest(unittest.TestCase):
         design = self.home / ".config/claude/skills/design/SKILL.md"
         design.parent.mkdir(parents=True)
         design.write_text("Fixture design\n")
+        pages = [design.parent / name for name in ("stages.md", "critique-rubric.md")]
+        for page in pages:
+            page.write_text(f"Fixture {page.stem}\n")
         self.read_skills("code-style", "verification")
         lib = self.home / "app" / "lib"
         lib.mkdir(parents=True)
@@ -1641,6 +1644,10 @@ class ClaudeParityTest(unittest.TestCase):
                  "toolArgs": {"path": str(lib / "scan.dart"), "file_text": "int scan() => 1;\n"}}
         self.assertEqual(self.hook("preToolUse", **logic), {})
         self.read_skills("design")
+        reason = self.hook("preToolUse", **cases["create"])["permissionDecisionReason"]
+        for page in pages:
+            self.assertIn(str(page), reason)
+            self.view_file(page, SESSION)
         self.assertEqual(self.hook("preToolUse", **cases["create"]), {})
 
     def test_missing_escalation_block_retries_once(self) -> None:
