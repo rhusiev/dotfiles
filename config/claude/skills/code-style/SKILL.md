@@ -52,7 +52,7 @@ Before handoff, read the diff as a caller. Where did you have to jump, decode a 
 ### Must
 
 - Keep the quality of the code around your change intact
-- Never log secrets (tokens, passwords, keys) or full sensitive payloads. Log identifiers and key context
+- Never log secrets (tokens, passwords, keys) or sensitive payloads. Log identifiers and key context, not full payloads
 - Report net line changes for refactors, size-sensitive work or when I ask. Separate product code, tests and docs. State scope, exclusions and counting method. If a refactor adds product code, say what the growth buys
 - When I raise size or verbosity, measure like for like first (product against product, same scope and method), then deliver measured reductions. A list of candidates is not a reduction. Add a non-regression check with repository tooling. Only reviewed baseline changes may raise it
 - Never add a project-wide document-everything requirement, such as a missing-docs lint. Document published or stable APIs, invariants, units, contracts and non-obvious reasons. If an existing requirement mostly yields comments that restate names, propose narrowing it
@@ -86,7 +86,7 @@ Repository tooling (formatter, linter, type checker) wins over these rules
 - Test files: `*_test.py`
 - PEP 8: 4-space indent, no trailing whitespace, 88-char lines
 - Imports: stdlib, third-party, local, one blank line between groups. No wildcard imports
-- Annotate all arguments and returns
+- Annotate all arguments and returns, especially public APIs
 - Google-style docstrings on public modules, classes and functions, matching behavior
 - Follow the repository's package and module layout. No mutable global state
 - Raise specific exceptions with actionable context. Never swallow exceptions silently

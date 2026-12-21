@@ -47,9 +47,9 @@ Track requests and sources. To narrow, defer or replace one, name it and its dat
 
 At each wake and before waiting, consume results. Start authorized independent work, identify live jobs and owners or name the missing input. Prepare reversible defaults locally. Give the dependency, evidence, consumer and verified wake. Dispatch proves neither delivery nor execution. Answer me now when present. One message does not change unattended availability
 
-Prefer verified completion events to polling. Workers follow `orchestration`. Detach other long jobs where the host permits, log output and save the PID. Have a background waiter track that exact PID. Verify ownership before stopping a process. Never use `pgrep -f` or `pkill -f`
+Prefer verified completion events to polling. For workers, follow `orchestration`. For other long jobs, detach where the host permits, log output and save the PID. Have a background waiter track that exact PID. Verify ownership before stopping a process. Never use `pgrep -f` or `pkill -f`
 
-For repeated, costly or flagged mistakes, name and test the preventive change at its source. If blocked, queue the exact fix with its owner and continue independent work
+Fix broken agent tooling under `agent-controls`. For repeated, costly or flagged mistakes, name and test the preventive change at its source. If blocked, queue the exact fix with its owner and continue independent work
 
 For legal questions cite the governing text, not enforcement odds. Flag open questions and say it is not legal advice
 

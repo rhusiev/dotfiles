@@ -28,7 +28,7 @@ description: Use shared devices, targets, ports and named resources
 ## How it works
 
 - A kernel `flock` on `agent-locks/<name>.lock` under `~/.local/state`: a crashed holder cannot leave it locked
-- Default: one holder at a time. A hand-written `agent-locks/<name>.limit` holding an integer 1-64 allows that many independent slots (a counting semaphore)
+- Unconfigured: one holder at a time. A hand-written `agent-locks/<name>.limit` with an integer 1-64 makes it a counting semaphore with that many independent slots when above 1
 - A lease ends on `release`, when the agent process that took it exits, or after 15 min without a `run`. A session-keyed lease belongs to its session, not the shared agent process
 - Waiters: highest `--priority` first, then first come, first served. Queue pruning uses uncached process identities and states, so a reused pid cannot keep an old ticket or lose a new one to cached zombie state
 - Limits: each command reads `NAME.limit` on admission and counts held mutex and numbered slots together. Before admission, orphan cleanup covers the mutex, configured slots and slots beyond the current limit; failed cleanup blocks the whole group. Callers queued before an upgrade keep their cached limit until exit. Raising the limit keeps existing mutex leases and their `run`, `release`, `extend`, `alarm`, `status` and `break`. More slots than physical resources only oversubscribes them
