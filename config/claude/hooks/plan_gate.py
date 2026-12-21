@@ -31,7 +31,7 @@ from plan_decisions import compare as compare_decisions
 from task_topics import skill_path
 
 COPILOT_CHUNK_BYTES = 15_000
-PLAN_MAX_BYTES = 56_000
+PLAN_MAX_BYTES = 30_000
 PLAN_INPUT_END = "END_COMPACTED_PLAN"
 
 

@@ -198,8 +198,8 @@ If Copilot Desktop times out before it receives a hook decision, normal permissi
 
 ### Plan recovery
 
-- At 56,000 bytes or less, only verified, gap-free reads of the current plan version clear the gate. An edit restarts coverage. A path mention or partial read never clears it. Refusals give the plan size and unread line ranges. The existing four-batch and one-hour fail-open limits apply
-- Above 56,000 bytes, the header and gate ask for plan compaction first, not another context compaction. The gate refuses whole-plan reads and unrelated tools. It allows line ranges of at most 15,000 plan bytes per call or the exact `head -c 15000` command shown for the prefix. Preview reads do not count as coverage
+- At 30,000 bytes or less, only verified, gap-free reads of the current plan version clear the gate. An edit restarts coverage. A path mention or partial read never clears it. Refusals give the plan size and unread line ranges. The existing four-batch and one-hour fail-open limits apply
+- Above 30,000 bytes, the header and gate ask for plan compaction first, not another context compaction. The gate refuses whole-plan reads and unrelated tools. It allows line ranges of at most 15,000 plan bytes per call or the exact `head -c 15000` command shown for the prefix. Preview reads do not count as coverage
 - Replace only the bound plan. Use `Write` or the atomic shell helper shown in the refusal. The quoted here-document keeps the text literal and out of process arguments. The helper resolves the armed session binding. Neither path accepts an empty or oversized replacement
 - Supported reads of global sources and the session skill stay available during oversized plan recovery. Other checks and host permissions still apply
 - Preserve live decisions, dependencies and evidence references. Do not load the oversized plan in full. If recovery tools are unavailable, ask the plan owner to compact it from outside the gated session

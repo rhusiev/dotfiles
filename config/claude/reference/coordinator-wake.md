@@ -6,7 +6,7 @@ Timer prompt: "Read `~/.config/claude/reference/coordinator-wake.md` in full, th
 
 Replace legacy prompts at the next authorized timer update. Until then, ignore embedded assignments, grants, branch names and cached plans. Read this page on a legacy wake too. The current plan governs assignments, not state or the timer
 
-The sole coordinator writes `wake-state.json` beside the bound `plan.md`. It is private operational state: do not track, publish or delegate its write. It records observations and evidence pointers, not authority. Never skip a hook refusal, startup or compaction recovery, required audit, changed applicable skill, or fresh grant check because a hash matches. The 56,000-byte plan gate is unchanged
+The sole coordinator writes `wake-state.json` beside the bound `plan.md`. It is private operational state: do not track, publish or delegate its write. It records observations and evidence pointers, not authority. Never skip a hook refusal, startup or compaction recovery, required audit, changed applicable skill, or fresh grant check because a hash matches. The 30,000-byte plan gate is unchanged
 
 ## Timer checklist
 

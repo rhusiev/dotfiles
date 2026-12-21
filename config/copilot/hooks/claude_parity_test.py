@@ -1269,7 +1269,7 @@ class ClaudeParityTest(unittest.TestCase):
         original = "x\n" * 30_000
         plan.write_text(original)
         header = self.hook("sessionStart", source="startup")["additionalContext"]
-        self.assertIn("60,000 bytes, over the 56,000-byte limit", header)
+        self.assertIn("60,000 bytes, over the 30,000-byte limit", header)
         self.assertNotIn(f"cat {plan}", header)
         full = self.hook("preToolUse", toolName="view", toolArgs={"path": str(plan)})
         self.assertIn(f"Compact {plan} first", full["permissionDecisionReason"])
@@ -1334,7 +1334,7 @@ class ClaudeParityTest(unittest.TestCase):
         for name, key, text in (
             ("empty", KEY, b""),
             ("invalid", KEY, b"\xff"),
-            ("oversized", KEY, b"x" * 56_001),
+            ("oversized", KEY, b"x" * 30_001),
             ("wrong binding", "copilot-wrong-session", b"valid\n"),
         ):
             with self.subTest(name=name):
