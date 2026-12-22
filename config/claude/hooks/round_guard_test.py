@@ -121,7 +121,8 @@ class RoundTest(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 message = self.check(cmd)
-                self.assertIn("elapsed 34s, remaining 866s", message)
+                self.assertIn("elapsed 34s", message)
+                self.assertIn("baseline 900s", message)
                 self.assertIn("Instead:", message)
 
     def test_narrow_or_unrelated_work_needs_no_clock(self) -> None:
@@ -241,24 +242,28 @@ class RoundTest(unittest.TestCase):
         subdir = self.root / "src"
         subdir.mkdir()
         self.now = (1010, 212, "boot")
-        self.assertIn("remaining 1488s", self.check(WIDE, "next", subdir))
+        self.assertIn("elapsed 12s", self.check(WIDE, "next", subdir))
         self.now = (1020, 2, "new-boot")
-        self.assertIn("remaining 1478s", self.check("cd work && pytest", cwd=self.home))
+        self.assertIn("elapsed 22s", self.check("cd work && pytest", cwd=self.home))
         state = self.directory / "f/clock.json"
         state.write_text("{")
         self.assertIn("repair ID", self.check(WIDE))
         self.assertEqual(self.check("pytest case.py"), "")
         with self.assertRaises(ValueError):
             clock.start(self.root, "feature", "f", previous="f")
-        self.assertIn("remaining 1478s", clock.inspect_round(self.root, repair="f"))
+        self.assertIn("elapsed 22s", clock.inspect_round(self.root, repair="f"))
         self.now = (800, 4, "new-boot")
         self.assertIn("rollback", self.check(WIDE))
         self.assertIn("No clock", self.check(WIDE, cwd=self.home))
 
-    def test_project_limits_are_required_validated_and_pinned_at_dispatch(self) -> None:
+    def test_missing_baseline_is_unknown_not_a_gate(self) -> None:
         self.policy.unlink()
-        with self.assertRaisesRegex(ValueError, "Agree project limits"):
-            clock.start(self.root, "fix", "new")
+        self.freeze(WIDE)
+        self.assertIn("baseline unknown", clock.inspect_round(self.root))
+        self.assertEqual(self.check(WIDE), "")
+        self.assertIn("already admitted", self.check(WIDE))
+
+    def test_expectations_are_validated_and_pinned_at_dispatch(self) -> None:
         self.policy.write_text('{"fix":1,' + json.dumps(LIMITS)[1:])
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             clock.start(self.root, "fix", "new")
@@ -267,12 +272,12 @@ class RoundTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clock.start(self.root, "fix", "new")
         plan = self.home / "plan.md"
-        plan.write_text("round-limits: " + json.dumps(dict(LIMITS, fix=424)))
-        clock.start(self.root, "fix", "new", limits=plan)
+        plan.write_text("round-expectations: " + json.dumps(dict(LIMITS, fix=424)))
+        clock.start(self.root, "fix", "new", policy=plan)
         plan.write_text("round-limits: " + json.dumps(LIMITS))
-        self.assertIn("remaining 424s", self.check(WIDE))
+        self.assertIn("baseline 424s", self.check(WIDE))
 
-    def test_frozen_owner_command_expiry_and_consumption(self) -> None:
+    def test_frozen_owner_command_and_consumption_outlive_expectation(self) -> None:
         clock.start(self.root, "fix", "f")
         self.freeze(WIDE, "pytest", "npm test", after="f")
         self.assertIn("owner", self.check(WIDE, "other"))
@@ -289,7 +294,8 @@ class RoundTest(unittest.TestCase):
         clock.inspect_round(self.root, repair="q")
         self.assertIn("already admitted", self.check(WIDE))
         self.now = (2200, 1400, "boot")
-        self.assertIn("remaining 0s", self.check("npm test"))
+        self.assertEqual(self.check("npm test"), "")
+        self.assertIn("already admitted", self.check("npm test"))
         with self.assertRaisesRegex(ValueError, "already frozen"):
             clock.start(
                 self.root, "qualification", "q2", candidate=SHA, owner="worker",
@@ -315,25 +321,116 @@ class RoundTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             clock.inspect_round(self.root, retry=receipt)
 
-    def test_transfer_preserves_deadline_and_prior_claims(self) -> None:
+    def test_transfer_preserves_elapsed_and_prior_claims(self) -> None:
         browser = "npx playwright test"
         self.freeze(WIDE, browser)
         self.assertEqual(self.check(WIDE), "")
-        self.now = (1100, 300, "boot")
+        self.now = (4600, 3800, "boot")
         clock.inspect_round(self.root, transfer="q", owner="successor")
         self.assertIn("owner", self.check(browser))
         message = self.check(WIDE, owner="successor")
-        self.assertIn("remaining 1100s", message)
+        self.assertIn("3x baseline 1200s", message)
         self.assertIn("already admitted", message)
         self.assertEqual(self.check(browser, owner="successor"), "")
 
-    def test_candidate_check_cannot_run_past_the_deadline(self) -> None:
+    def test_elapsed_time_never_refuses_a_fresh_claim_or_grants_a_repeat(self) -> None:
         self.freeze(WIDE)
-        with patch.object(clock, "_reading", side_effect=[
-            (2199, 1399, "boot"), (2200, 1400, "boot"),
-        ]):
-            self.assertIn("Expired during candidate check", self.check(WIDE))
-        self.assertFalse(list(self.directory.glob("spent-*")))
+        self.now = (4600, 3800, "boot")
+        event = {"cwd": str(self.root), "agent_id": "worker"}
+        notes = []
+        self.assertIsNone(guard.refusal(event, WIDE, notices=notes))
+        self.assertIn("ANOMALY qualification", notes[0])
+        self.assertIn("3x baseline", notes[0])
+        self.assertIn("already admitted", self.check(WIDE))
+        self.assertEqual(len(list(self.directory.glob("spent-*"))), 1)
+
+    def test_bad_timing_cannot_bypass_or_block_source_and_repeat_checks(self) -> None:
+        self.freeze(WIDE, "npm test")
+        (self.directory / "q/clock.json").write_text("{")
+        self.assertIn("owner", self.check(WIDE, owner="other"))
+        self.assertEqual(self.check(WIDE), "")
+        self.assertIn("already admitted", self.check(WIDE))
+        clock.inspect_round(self.root, repair="q")
+        self.now = (700, 225, "boot")
+        self.assertEqual(self.check("npm test"), "")
+        self.assertIn("rollback", self.check("npm test"))
+
+    def test_telemetry_failure_neither_charges_early_nor_blocks_close(self) -> None:
+        self.freeze(WIDE)
+        with patch.object(clock, "_advance", side_effect=RuntimeError("bad timer")):
+            self.assertIn("owner", self.check(WIDE, "other"))
+            self.assertEqual(self.check("pytest case.py"), "")
+            self.assertEqual(self.check(WIDE), "")
+            self.assertIn("already admitted", self.check(WIDE))
+            closed = clock.inspect_round(self.root, close="q")
+            self.assertIn("timing unavailable", closed)
+        receipt = json.loads((self.directory / "q/closed.json").read_text())
+        self.assertIsNone(receipt["elapsed"])
+
+    def test_breakdown_is_reported_not_inferred_and_never_double_counts(self) -> None:
+        self.policy.write_text(json.dumps({
+            "expectations_s": {"fix": 100, "focused": 25, "review": 10},
+        }))
+        clock.start(self.root, "fix", "f")
+        self.now = (1300, 500, "boot")
+        self.assertIn("phase times unknown", self.check(WIDE))
+        snapshot = clock.inspect_round(
+            self.root, record="f", seconds=["queue=120", "rebuild=105", "focused=30"],
+        )
+        for text in ("3x baseline 100s", "queue 40%", "rebuild 35%",
+                     "unattributed 25%", "ANOMALY fix, focused"):
+            self.assertIn(text, snapshot)
+        self.assertEqual(clock.snapshot(self.root), snapshot)
+        for invalid in (["edits=76"], ["queue=119"], ["tests=-1"], ["builds=x"],
+                        ["made_up=3"], ["tests=1", "tests=2"]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                clock.inspect_round(self.root, record="f", seconds=invalid)
+        self.assertEqual(clock.snapshot(self.root), snapshot)
+        clock.inspect_round(
+            self.root, record="f",
+            seconds=["edits=15", "builds=15", "tests=15", "review=15", "reruns=15"],
+        )
+        notes = []
+        self.assertIsNone(guard.refusal({"cwd": str(self.root)}, "pytest x.py",
+                                        notices=notes))
+        self.assertIn("ANOMALY fix, focused, review", notes[0])
+        self.assertIn("Iteration permits focused", self.check(WIDE))
+        closed = clock.inspect_round(self.root, close="f")
+        self.assertIn("review 5%", closed)
+        self.assertNotIn("unattributed", closed)
+
+    def test_legacy_frozen_state_keeps_its_claim_but_not_its_expiry(self) -> None:
+        self.freeze(WIDE)
+        folder = self.directory / "q"
+        for path in (
+            folder / "frozen.json", folder / "dispatch.json",
+            self.directory / "active.json", folder / "clock.json",
+            folder / "checkpoint.json",
+        ):
+            data = json.loads(path.read_text())
+            data["limits"] = data.pop("expectations_s")
+            data["deadline"] = data["start"] + data["limits"]["qualification"]
+            if "frozen" in data:
+                data["frozen"] = clock.digest((folder / "frozen.json").read_text())
+            path.write_text(json.dumps(data))
+        self.now = (4600, 3800, "boot")
+        self.assertEqual(self.check(WIDE), "")
+        self.assertIn("3x baseline", self.check(WIDE))
+        self.assertIn("already admitted", self.check(WIDE))
+
+    def test_advisory_only_even_when_reviewed_retry_is_late(self) -> None:
+        self.freeze(WIDE)
+        self.assertEqual(self.check(WIDE), "")
+        receipt = self.home / "failed.json"
+        receipt.write_text(json.dumps({
+            "round": "q", "candidate": SHA, "stage": "tests",
+            "owner": "worker", "command": clock.digest(WIDE), "outcome": "failed",
+            "cause": "lost cache", "correction": "cache restored",
+        }))
+        self.now = (4600, 3800, "boot")
+        self.assertIn("ANOMALY", clock.inspect_round(self.root, retry=receipt))
+        self.assertEqual(self.check(WIDE), "")
+        self.assertIn("already admitted", self.check(WIDE))
 
     def test_changed_frozen_marker_is_not_a_grant(self) -> None:
         self.freeze(WIDE)
@@ -424,7 +521,8 @@ class RoundTest(unittest.TestCase):
                 cwd=self.root, env=env, input=json.dumps(event), text=True,
             )
 
-        self.assertIn("remaining 900s", run("round_clock.py", "start", "fix", "fx"))
+        self.assertIn("baseline 900s", run("round_clock.py", "start", "fix", "fx"))
+        self.assertIn("elapsed", run("round_clock.py", "record", "fx", "tests=0"))
         event = {
             "tool_name": "Bash", "tool_input": {"command": WIDE},
             "agent_id": "replacement", "cwd": str(self.root),
@@ -450,7 +548,10 @@ class RoundTest(unittest.TestCase):
         dirty.write_text("pending change")
         self.assertIn("Dirty candidate", run("pre-tool-use.py", event=event))
         dirty.unlink()
-        self.assertEqual(run("pre-tool-use.py", event=event), "")
+        output = json.loads(run("pre-tool-use.py", event=event))
+        permitted = output["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", permitted)
+        self.assertIn("qualification q: elapsed", permitted["additionalContext"])
         self.assertIn("already admitted", run("pre-tool-use.py", event=event))
 
 

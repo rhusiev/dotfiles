@@ -7,13 +7,13 @@ description: Coordinate project workers, schedules, reviews and handoffs
 
 Use when I ask you to orchestrate. Project instructions own branches, releases and product rules. Read the linked reference at its trigger, not on every wake or recovery
 
-## Round budgets
+## Round timing
 
-Use the project's fix, feature, focused check, fix review and qualification limits. No global defaults. Follow project instructions, plan or user order. Agree missing limits with the user. If unavailable, record provisional limits in the plan for confirmation. Keep rounds bounded. For admission use `.agent-rounds.json` or `--limits PATH`. Implementation runs from assignment to first stable diff, queues, edits and focused checks included. Time review separately
+Treat project times for fixes, features, focused checks, reviews and qualification as expectations, never caps. No global defaults. Use comparable boundaries. Record assignment, first stable diff, review and handoff. Count parallel time once
 
-After clearance, run one separate qualification round per frozen candidate. Name its owner and due point, and apply the project's gate limit. A checkpoint or timeout never qualifies a change
+After clearance, run one qualification per frozen candidate. Name its owner and next check. A checkpoint or timeout never qualifies a change
 
-Never reset a clock on retry, restart, reassignment or compaction. At expiry stop starting new broad work on that round, report elapsed time, cause, gaps and next action, and either cut a safe partial handoff or record an explicit continuation. At twice the limit escalate unresolved work to a stronger authorized agent or hand it back to the user. Respect caps and holds
+Never reset time on retry, restart, reassignment or compaction. Never stop or refuse work for elapsed time alone. On a slowdown, compare with the project baseline or history. Break down queue, edits, builds, tests, review and reruns. Fix the cause and measure again. For a large anomaly, record whether a stronger authorized agent would help and why. No automatic escalation. Respect holds and resource controls
 
 ## Roles
 

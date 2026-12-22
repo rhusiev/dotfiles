@@ -17,7 +17,8 @@ Hourly review is a backstop, not a primary wake. Do not poll or sleep until the 
 3. Reconcile every open assignment and visible round change against the plan, receipts and fresh host state. Reread the plan on ownership conflicts
    - Run `agent-worker unread` and `agent-worker status NAME` for each owned headless worker. On Desktop use fresh `get_sessions_status` and exact `get_session` as needed. Match worker, session and turn
    - Consume unread or newly terminal results. Check their durable receipts. Read new or changed handoffs, requests, decisions and findings in full. Read all at a full audit
-   - Compare actual starts, selections, receipts, owner and deadline. Check missing steers, duplicate gates, unfiltered tests, stale builds, reinstalls, queue delays and hidden failures. Record the first miss, cause, measured remedy, owner and next check in the plan. Never rerun tests for status
+   - Compare starts, selections, receipts and owners. Check missing steers, duplicate gates, unfiltered tests, stale builds, reinstalls, queue delays and hidden failures. Never rerun tests for status
+   - Probe each active clock. Compare elapsed time with the project expectation or comparable history. Report anomalies and the queue, edits, builds, tests, review and rerun breakdown. Record unknowns, cause, owner, remedy, measured result and next check. Apply [round timing](../skills/orchestration/SKILL.md#round-timing), not a cutoff
    - A missing row, reused ID, unread error or failed status is a gap, never completion. The six observation keys have no closed-round watermark. Record unknown coverage in `gaps`
 4. For each authorized worktree, check its current HEAD against the prior wake's HEAD. If it changed, verify that the old HEAD is an ancestor, then read the range since it. Example: `git -C "$tree" merge-base --is-ancestor "$old" "$head"`, then `git -C "$tree" log --oneline "$old..$head"`. Use verified object IDs. For a rebase, missing ref, replaced repo or no prior HEAD, reconcile the branch and exact diff; do not assume continuity. Same HEAD does not account for uncommitted changes, new evidence or a live gate
 5. Recheck ready work and priorities. Run any project-required unjustified-stop audit: inspect the previous coordinator stop and intervening queue, authorizations and dependencies. Did it stop with ready authorized work? Record the evidence, missed action and owner, then start the highest-priority ready step immediately. Mark missing proof pending. Do not copy forward a prior verdict
@@ -31,6 +32,8 @@ Run the helper from the installed config only after review and deployment. Use i
 ```sh
 python3 ~/.config/claude/bin/coordinator_wake.py --plan "$PLAN" --owner "$OWNER" probe
 ```
+
+Add `--round-root WORKTREE` after `probe`, plus `--round-scope NAME` for a named clock. `round_summary` reports observed elapsed time and [reported phase seconds](agent-controls-internals.md#round-admission). It never starts, stops or extends a job. Missing timing is a gap. Keep the six observation keys unchanged
 
 `previous` holds the last validated observation. `elapsed_s` measures time since recording, not time spent running a task. `full_audit_at_ns` is Unix time in nanoseconds, or `null` if unknown. `requires_full_plan` covers missing or unusable state, a backward clock or different plan bytes. The helper hashes the plan without outputting its text and reports free bytes on the plan filesystem. It does not collect host-specific worker, Git, authorization or job evidence
 

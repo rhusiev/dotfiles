@@ -391,6 +391,8 @@ def pre_tool(event: dict) -> dict:
                 plan_help + "\n\n" + output["permissionDecisionReason"]
             )
         return output
+    if event["tool_name"] == "Bash":
+        return with_recovery(freshness, output.get("additionalContext", ""))
     if event["tool_name"] == "Read":
         module = load_hook("large-read-gate.py")
         module.EXEMPT_ROOTS += (CONFIG,)

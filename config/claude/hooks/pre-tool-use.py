@@ -207,7 +207,7 @@ def denial_reason(gate: dict) -> str:
     return " ".join(lines)
 
 
-def pre_tool_refusal(event: dict) -> str | None:
+def pre_tool_refusal(event: dict, notices: list[str] | None = None) -> str | None:
     """Keep wait and push refusals ahead of one-shot qualification claims."""
     if has_unchecked_push(event):
         return unchecked_push_reason()
@@ -223,10 +223,10 @@ def pre_tool_refusal(event: dict) -> str | None:
         else:
             if reason:
                 return reason
-    return round_refusal(event)
+    return round_refusal(event, notices)
 
 
-def round_refusal(event: dict) -> str | None:
+def round_refusal(event: dict, notices: list[str] | None = None) -> str | None:
     """Keep launch errors outside the plan's fail-open exception boundary."""
     command = shell_text(event)
     if not command:
@@ -234,7 +234,7 @@ def round_refusal(event: dict) -> str | None:
     try:
         from round_guard import refusal
 
-        return refusal(event, command, original=(
+        return refusal(event, command, notices=notices, original=(
             event["tool_input"].get("command") or event["tool_input"].get("cmd")
         ))
     except Exception as error:
@@ -301,16 +301,21 @@ def plan_refusal(event: dict) -> str | None:
 def main() -> None:
     """Allow or deny one tool call based on the shared gates."""
     event = json.load(sys.stdin)
+    notices = []
     try:
-        refusal = pre_tool_refusal(event)
+        refusal = pre_tool_refusal(event, notices)
     except Exception as error:
         print(f"PRE-TOOL UNGUARDED: {type(error).__name__}", file=sys.stderr)
         args = event.get("tool_input") if isinstance(event, dict) else None
         if not isinstance(args, dict):
             return
-        refusal = round_refusal(event)
+        refusal = round_refusal(event, notices)
     if refusal:
         deny(refusal)
+    elif notices:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "additionalContext": notices[0],
+        }}))
 
 
 if __name__ == "__main__":

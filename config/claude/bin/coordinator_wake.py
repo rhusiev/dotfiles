@@ -219,7 +219,9 @@ def main() -> int:
     parser.add_argument("--plan", type=Path, required=True, help="bound plan.md path")
     parser.add_argument("--owner", required=True, help="full coordinator session ID")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("probe")
+    inspect = commands.add_parser("probe")
+    inspect.add_argument("--round-root", type=Path)
+    inspect.add_argument("--round-scope", default="")
     store = commands.add_parser("record")
     store.add_argument("--plan-sha256", required=True)
     store.add_argument("--state-revision", required=True)
@@ -235,7 +237,12 @@ def main() -> int:
         if not plan.is_file() or plan != plan_for(args.owner):
             raise ValueError(f"{plan} is not the plan bound to {args.owner}")
         if args.command == "probe":
-            print(json.dumps(probe(plan, args.owner), separators=(",", ":")))
+            result = probe(plan, args.owner)
+            if args.round_root is not None:
+                from round_clock import snapshot
+
+                result["round_summary"] = snapshot(args.round_root, args.round_scope)
+            print(json.dumps(result, separators=(",", ":")))
         else:
             data = sys.stdin.buffer.read(MAX_STATE_BYTES + 1)
             if len(data) > MAX_STATE_BYTES:

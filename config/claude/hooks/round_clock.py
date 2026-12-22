@@ -1,4 +1,4 @@
-"""Project clocks and single-use admission for reviewed qualification commands.
+"""Advisory project timing and single-use qualification claims.
 
 The coordinator starts a round from its worktree root. A stable project lock
 serializes dispatch, time accounting and stage claims across sessions. A claim
@@ -11,7 +11,6 @@ import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 import ctypes
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -25,7 +24,8 @@ import time
 from plan_state import write_atomically
 
 KINDS = ("fix", "feature", "qualification")
-LIMIT_KEYS = {*KINDS, "focused", "review"}
+EXPECTATIONS = {*KINDS, "focused", "review"}
+PHASES = ("queue", "edits", "builds", "rebuild", "tests", "review", "reruns")
 STAGES = {"tests", "browser", "image", "provision"}
 ROUND = re.compile(r"[a-zA-Z0-9_-]{1,80}")
 STORE = Path.home() / ".local/state/ai-rounds"
@@ -48,22 +48,20 @@ def project(cwd: Path) -> Path:
 def _policy(path: Path) -> tuple[dict[str, int], dict]:
     """Read explicit project seconds and optional literal command rules."""
     if not path.is_file():
-        raise ValueError(
-            f"Missing {path}. Agree project limits and supply --limits PATH"
-        )
+        raise ValueError(f"Missing project policy: {path}")
     if path.stat().st_size > 256_000:
-        raise ValueError("Use a project limit file under 256 KB")
+        raise ValueError("Use a project policy under 256 KB")
     text = path.read_text()
     if path.suffix.lower() == ".md":
-        lines = re.findall(r"^round-limits:[ \t]*(.+)$", text, re.MULTILINE)
+        lines = re.findall(r"^round-(?:expectations|limits):[ \t]*(.+)$", text, re.M)
         if len(lines) != 1:
-            raise ValueError("Expected one round-limits: JSON line in project policy")
+            raise ValueError("Expected one round-expectations: JSON line")
         text = lines[0]
 
     def distinct(pairs: list[tuple[str, object]]) -> dict:
         values = dict(pairs)
         if len(values) != len(pairs):
-            raise ValueError("Duplicate project limit")
+            raise ValueError("Duplicate project policy key")
         return values
 
     values = json.loads(text, object_pairs_hook=distinct)
@@ -71,10 +69,14 @@ def _policy(path: Path) -> tuple[dict[str, int], dict]:
         raise ValueError("Expected a project policy object")
     rules = values.pop("commands", [])
     wrappers = values.pop("wrappers", [])
-    if set(values) != LIMIT_KEYS or any(
-        type(v) is not int or v <= 0 for v in values.values()
-    ):
-        raise ValueError(f"Supply positive integer seconds for {sorted(LIMIT_KEYS)}")
+    # Previously the five expectations were flat keys called limits.
+    if "expectations_s" in values:
+        if len(values) != 1:
+            raise ValueError("Do not mix flat and nested project expectations")
+        values = values["expectations_s"]
+    if (not isinstance(values, dict) or not set(values) <= EXPECTATIONS
+            or any(type(v) is not int or v <= 0 for v in values.values())):
+        raise ValueError(f"Use positive integer seconds for {sorted(EXPECTATIONS)}")
     if not isinstance(rules, list) or not isinstance(wrappers, list) or not all(
         isinstance(w, str) and w for w in wrappers
     ):
@@ -129,6 +131,14 @@ def _reading() -> tuple[int, int, str]:
     return int(time.time()), int(time.monotonic()), boot.strip()
 
 
+def _sample() -> tuple[int, int, str]:
+    """A missing boot ID degrades timing, not candidate admission."""
+    try:
+        return _reading()
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        return int(time.time()), int(time.monotonic()), ""
+
+
 def _clean_head(root: Path) -> str:
     def git(*args: str) -> str:
         return subprocess.check_output(
@@ -166,14 +176,14 @@ def locked(root: Path) -> Iterator[Path]:
 def start(
     root: Path, kind: str, name: str, *, candidate: str = "", owner: str = "",
     commands: tuple[str, ...] = (), inputs: str = "", previous: str = "",
-    limits: Path | None = None, scope: str = "",
+    policy: Path | None = None, scope: str = "",
 ) -> str:
     """Start a new assignment, never overwrite an earlier clock or its claims."""
     if kind not in KINDS or not ROUND.fullmatch(name):
         raise ValueError("Invalid kind or round ID")
-    source = (limits or root / ".agent-rounds.json").resolve()
-    budgets, rules = _policy(source)
-    now, ticks, boot = _reading()
+    source = (policy or root / ".agent-rounds.json").resolve()
+    expectations, rules = _policy(source) if policy or source.exists() else ({}, {})
+    now, ticks, boot = _sample()
     if kind == "qualification":
         if not owner or not commands or not all(c.strip() for c in commands):
             raise ValueError("Supply --owner and --allow for each reviewed command")
@@ -196,9 +206,9 @@ def start(
         folder.mkdir(mode=0o700)
         record = {
             "root": str(root), "kind": kind, "id": name, "start": now,
-            "limits": budgets, "source": str(source),
+            "expectations_s": expectations, "source": str(source),
             "rules": rules, "scope": scope,
-            "deadline": now + budgets[kind], "boot": boot, "ticks": ticks,
+            "boot": boot, "ticks": ticks,
         }
         if kind == "qualification":
             frozen = {
@@ -218,33 +228,103 @@ def start(
 
 
 def _summary(state: dict) -> str:
-    remaining = max(0, state["limits"][state["kind"]] - state["elapsed"])
-    deadline = datetime.fromtimestamp(state["deadline"], timezone.utc).isoformat()
-    return (
-        f'{state["kind"]} {state["id"]}: elapsed {state["elapsed"]}s, '
-        f'remaining {remaining}s, deadline {deadline}'
-    )
+    """Compare with the project's pinned expectations, never a global cutoff."""
+    elapsed = state["elapsed"]
+    kind = state["kind"]
+    expected = state.get("expectations_s", state.get("limits", {}))
+    reported = state.get("reported", {})
+    lines = [f'{kind} {state["id"]}: elapsed {elapsed}s']
+    anomalies = []
+    for key, seconds in ((kind, elapsed), ("focused", reported.get("focused")),
+                         ("review", reported.get("review"))):
+        if seconds is None:
+            continue
+        label = "" if key == kind else f"{key} {seconds}s, "
+        baseline = expected.get(key)
+        if baseline:
+            lines.append(f"{label}{seconds / baseline:.4g}x baseline {baseline}s")
+            if seconds > baseline:
+                anomalies.append(key)
+        else:
+            lines.append(label + "baseline unknown")
+    if state.get("gap"):
+        lines.append(state["gap"])
+    parts = [(key, reported[key]) for key in PHASES if key in reported]
+    if parts:
+        unknown = elapsed - sum(seconds for _, seconds in parts)
+        if unknown > 0:
+            parts.append(("unattributed", unknown))
+        lines.append("reported: " + ", ".join(
+            f"{key} {seconds / elapsed:.0%} ({seconds}s)" if elapsed else f"{key} 0s"
+            for key, seconds in parts
+        ))
+    else:
+        lines.append("phase times unknown")
+    if anomalies:
+        lines.append("ANOMALY " + ", ".join(anomalies)
+                     + ": verify the breakdown and fix the cause (timing only)")
+    return "; ".join(lines)
 
 
-def _advance(folder: Path, dispatch: dict, *, repair: bool) -> dict:
-    """Checkpoint before publishing. A crash holds launches until reconciliation."""
+def _advance(folder: Path, dispatch: dict, *, repair: bool = False) -> dict:
+    """Read a consistent timing snapshot without changing a claim or dispatch."""
     state = json.loads((folder / "checkpoint.json").read_text())
     if not repair and state != json.loads((folder / "clock.json").read_text()):
         raise ValueError("Clock differs from checkpoint")
     if (any(state[k] != v for k, v in dispatch.items())
-            or type(state["elapsed"]) is not int or state["elapsed"] < 0
-            or state["deadline"] != state["start"] + state["limits"][state["kind"]]):
+            or type(state["elapsed"]) is not int or state["elapsed"] < 0):
         raise ValueError("Invalid dispatch or checkpoint")
-    now, ticks, boot = _reading()
+    now, ticks, boot = _sample()
     wall = now - state["last"]
-    delta = ticks - state["last_ticks"] if boot == state["last_boot"] else max(0, wall)
-    if delta < 0 or delta - wall > 120 or now < state["last"] - 120:
-        raise ValueError("Clock rollback: correct the host time first")
-    elapsed = max(state["elapsed"] + delta, now - state["start"])
+    delta = ticks - state["last_ticks"] if boot and boot == state["last_boot"] else wall
+    if not boot:
+        state["gap"] = "boot unknown; using wall time"
+    elif delta < 0 or delta - wall > 120:
+        state["gap"] = "clock rollback; elapsed uncertain"
+    elapsed = max(state["elapsed"] + max(0, delta), now - state["start"])
     state.update(last=now, last_ticks=ticks, last_boot=boot, elapsed=elapsed)
-    _save(folder / "checkpoint.json", state)
-    _save(folder / "clock.json", state)
     return state
+
+
+def _record(state: dict, values: list[str]) -> None:
+    """Merge cumulative disjoint seconds. The longest focused check may overlap."""
+    reported = state.setdefault("reported", {})
+    seen = set()
+    for item in values:
+        key, _, raw = item.partition("=")
+        if (key not in (*PHASES, "focused") or key in seen or not raw.isdecimal()
+                or not reported.get(key, 0) <= int(raw) <= state["elapsed"]):
+            raise ValueError(f"Invalid or decreasing phase seconds: {key}")
+        seen.add(key)
+        reported[key] = int(raw)
+    if sum(reported.get(k, 0) for k in PHASES) > state["elapsed"]:
+        raise ValueError("Phase totals exceed elapsed time; remove overlap")
+
+
+def _dispatch(root: Path, directory: Path, scope: str) -> tuple[Path, dict]:
+    """Verify authority records separately from advisory timing."""
+    dispatch = json.loads(_active(directory, scope).read_text())
+    if (dispatch["root"] != str(root) or dispatch["scope"] != scope
+            or not ROUND.fullmatch(dispatch["id"])):
+        raise ValueError("Invalid active round")
+    folder = directory / dispatch["id"]
+    if dispatch != json.loads((folder / "dispatch.json").read_text()):
+        raise ValueError("Active record differs from original dispatch")
+    return folder, dispatch
+
+
+def snapshot(root: Path, scope: str = "") -> str:
+    """Read-only wake snapshot. Report a race or missing record as a gap."""
+    root = root.resolve()
+    directory = STORE / digest(str(root))
+    try:
+        folder, dispatch = _dispatch(root, directory, scope)
+        summary = _summary(_advance(folder, dispatch))
+        if _dispatch(root, directory, scope)[1] != dispatch:
+            return "Round changed during probe; reconcile"
+        return summary
+    except Exception:  # A broken timing source must not block a wake or focused check.
+        return "Round timing unavailable; check root, scope and status"
 
 
 def _frozen(folder: Path, state: dict) -> dict:
@@ -273,12 +353,6 @@ def _claim(
     candidate = frozen["candidate"]
     if candidate != _clean_head(Path(state["root"])):
         raise ValueError("HEAD changed: review and freeze the new candidate")
-    # Git may have used the last seconds of the assignment.
-    fresh = _advance(
-        folder, json.loads((folder / "dispatch.json").read_text()), repair=False,
-    )
-    if fresh["elapsed"] >= fresh["limits"]["qualification"]:
-        raise ValueError(f"Expired during candidate check: {_summary(fresh)}")
     key = candidate
     if stage == "provision":
         key = frozen["inputs"]
@@ -329,58 +403,60 @@ def _retry(folder: Path, state: dict, receipt: Path) -> None:
 def inspect_round(
     root: Path, stage: str = "", command: str = "", owner: str = "",
     *, repair: str = "", retry: Path | None = None, transfer: str = "",
-    close: str = "", scope: str = "",
+    close: str = "", scope: str = "", record: str = "",
+    seconds: list[str] | None = None,
 ) -> str:
     """Return clock status or atomically reserve one qualification stage."""
     directory = STORE / digest(str(root))
     if not _active(directory, scope).exists():
         raise ValueError(
-            "No clock. Coordinator: at the project root run "
+            "No clock or active assignment. Coordinator: at the project root run "
             "python3 ~/.config/claude/hooks/round_clock.py start KIND ID"
         )
     with locked(root) as directory:
         try:
-            active = _active(directory, scope)
-            dispatch = json.loads(active.read_text())
-            if (dispatch["root"] != str(root) or dispatch["scope"] != scope
-                    or not ROUND.fullmatch(dispatch["id"])):
-                raise ValueError("Invalid active round")
-            folder = directory / dispatch["id"]
-            if dispatch != json.loads((folder / "dispatch.json").read_text()):
-                raise ValueError("Active record differs from original dispatch")
-            if repair and dispatch["id"] != repair:
-                raise ValueError("Wrong repair ID")
-            state = _advance(folder, dispatch, repair=bool(repair))
+            folder, dispatch = _dispatch(root, directory, scope)
         except (OSError, ValueError, TypeError, KeyError) as error:
             raise ValueError(
-                f"{directory}: {error}. Coordinator: verify dispatch, checkpoint "
-                "and claims, then run round_clock.py repair ID. Restore damaged "
-                "evidence from backup, never reset the clock"
+                f"{directory}: restore the original dispatch and claims from backup"
             ) from error
-        summary = _summary(state)
+        if any(name and name != dispatch["id"] for name in (repair, record, close)):
+            raise ValueError("Wrong active round ID")
+        try:
+            state = _advance(folder, dispatch, repair=bool(repair))
+            if record:
+                _record(state, seconds or [])
+            summary = _summary(state)
+            _save(folder / "checkpoint.json", state)
+            _save(folder / "clock.json", state)
+        except Exception as error:
+            # Only telemetry failed. Admission still needs the verified dispatch,
+            # frozen marker, owner, clean candidate and unspent claim below.
+            if not (stage or retry or transfer or close):
+                raise ValueError(f"Check timing and repair ID: {error}") from error
+            state = dict(dispatch, elapsed=None, gap="timing unavailable")
+            summary = f'{dispatch["id"]}: timing unavailable'
+            if not close:
+                summary += "; verify and repair ID"
         if close:
-            if close != dispatch["id"]:
-                raise ValueError("Wrong round to close")
             _save(folder / "closed.json", state)
-            active.unlink()
+            _active(directory, scope).unlink()
             return f"Closed {summary}. No qualification result implied"
         if stage or retry or transfer:
-            if state["kind"] != "qualification":
+            if dispatch["kind"] != "qualification":
                 raise ValueError(f"{summary}. Iteration permits focused checks only")
-            if state["elapsed"] >= state["limits"]["qualification"]:
-                raise ValueError(f"{summary}. Expired: report missing coverage")
             try:
                 if transfer:
                     if dispatch["id"] != transfer or not owner:
                         raise ValueError("Wrong assignment or missing new owner")
-                    prior = _frozen(folder, state)["owner"]
+                    prior = _frozen(folder, dispatch)["owner"]
                     _save(folder / "owner.json", {
-                        "frozen": state["frozen"], "from": prior, "owner": owner,
+                        "frozen": dispatch["frozen"], "from": prior, "owner": owner,
                     })
                 elif retry:
-                    _retry(folder, state, retry)
+                    _retry(folder, dispatch, retry)
                 else:
-                    _claim(folder, state, stage, command, owner)
+                    _claim(folder, dispatch, stage, command, owner)
             except (ValueError, OSError, KeyError, TypeError) as error:
                 raise ValueError(f"{summary}. {error}") from error
         return summary
@@ -394,11 +470,14 @@ def main() -> None:
     begin = action.add_parser("start")
     begin.add_argument("kind", choices=KINDS)
     begin.add_argument("name")
-    begin.add_argument("--limits", type=Path)
+    begin.add_argument("--policy", "--limits", type=Path)
     for field in ("candidate", "owner", "inputs", "after"):
         begin.add_argument("--" + field, default="")
     begin.add_argument("--allow", action="append", default=[])
     action.add_parser("status")
+    report = action.add_parser("record")
+    report.add_argument("name")
+    report.add_argument("seconds", nargs="+", metavar="PHASE=SECONDS")
     action.add_parser("repair").add_argument("name")
     action.add_parser("close").add_argument("name")
     action.add_parser("retry").add_argument("receipt", type=Path)
@@ -414,7 +493,11 @@ def main() -> None:
             print(start(
                 root, args.kind, args.name, candidate=args.candidate,
                 owner=args.owner, commands=tuple(args.allow), inputs=args.inputs,
-                previous=args.after, limits=args.limits, scope=args.scope,
+                previous=args.after, policy=args.policy, scope=args.scope,
+            ))
+        elif args.action == "record":
+            print(inspect_round(
+                root, scope=args.scope, record=args.name, seconds=args.seconds,
             ))
         elif args.action == "reassign":
             print(inspect_round(

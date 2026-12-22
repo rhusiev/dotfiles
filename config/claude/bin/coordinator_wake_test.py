@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HELPER = Path(__file__).with_name("coordinator_wake.py")
 
@@ -68,6 +69,37 @@ class CoordinatorWakeTest(unittest.TestCase):
             "--state-revision", probe["state_revision"], *flags,
             data=json.dumps(self.observations),
         )
+
+    def test_round_probe_reports_attributed_anomaly_without_writing_state(self) -> None:
+        hooks = HELPER.resolve().parents[1] / "hooks"
+        with patch.object(sys, "path", [str(hooks), *sys.path]):
+            import round_clock
+
+        project = self.home / "project"
+        project.mkdir()
+        (project / ".agent-rounds.json").write_text('{"expectations_s":{"fix":100}}')
+        store = self.home / ".local/state/ai-rounds"
+        now, ticks, boot = round_clock._reading()
+        with patch.object(round_clock, "STORE", store):
+            with patch.object(round_clock, "_reading",
+                              return_value=(now - 300, ticks - 300, boot)):
+                round_clock.start(project, "fix", "r1", scope="demo")
+            round_clock.inspect_round(
+                project, scope="demo", record="r1",
+                seconds=["queue=120", "rebuild=105"],
+            )
+        path = store / round_clock.digest(str(project)) / "r1/clock.json"
+        original = path.read_bytes()
+        result = self.command("probe", "--round-root", str(project),
+                              "--round-scope", "demo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)["round_summary"]
+        self.assertIn("ANOMALY fix", summary)
+        self.assertIn("queue", summary)
+        self.assertIn("rebuild", summary)
+        self.assertFalse(self.snapshot.exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertNotIn("round_summary", self.probe())
 
     def test_following_wake_reads_only_status_when_plan_bytes_match(self) -> None:
         first = self.probe()

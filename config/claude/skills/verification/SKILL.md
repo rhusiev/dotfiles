@@ -5,7 +5,7 @@ description: Design tests, diagnose failures and check acceptance
 
 # Verification
 
-Run only the smallest targeted check (specific case, module or boundary test, never an unfiltered package, whole suite or full matrix) that reproduces the failure and exercises the changed boundary. When multiple engines or platforms exist, start with one relevant target. Focused feedback stays within the project's focused-check limit, setup and queue included. Stop on failure
+Run the smallest case, module or boundary test that reproduces the failure and exercises the change. Never default to an unfiltered package, suite or full matrix. Start with one relevant target. Include queue and setup in focused feedback. Compare elapsed time with project expectations. Investigate outliers. Stop on failure, not for elapsed time alone
 
 Map the diff to callers, shared fixtures, generated inputs, wire consumers and affected modes. Name exact cases and expected counts before launch. Compare actual identities and outcomes. Unknown impact, empty results or unexpected skips need investigation, not a pass or an automatic full run
 
@@ -13,7 +13,7 @@ Default all tests, fixtures and helpers to Sans-I/O. Feed the real core bytes, e
 
 Allow real filesystem, clock, sleep, network, process, device or browser I/O only in an isolated witness proven to exercise an unavoidable interface a fake cannot reproduce. Name that interface in the test. Move all permutations into Sans-I/O tests. Audit isolation before batching. Compare runner and test-body clocks before rewriting slow code
 
-Configure the project gate, not a global edit scanner. Lint resolved APIs and dependencies, including test helpers. Where supported, run an import-free core on a target without host capabilities. Verify each unavoidable interface, exact case and exception against independently reviewed source revisions. Reject missing or stale evidence. Set timing limits per project
+Configure the project gate, not a global edit scanner. Lint resolved APIs and dependencies, including test helpers. Where supported, run an import-free core on a target without host capabilities. Verify each unavoidable interface, exact case and exception against independently reviewed source revisions. Reject missing or stale evidence. Report timing anomalies separately from correctness
 
 When building containers or provisioned test environments, place pinned dependencies, tools and browsers in layers before volatile source so edits never rebuild them; reuse compatible caches and mount changed test files read-only where supported. Rebuild changed embedded assets and their consumers before testing them. Measure queue, compiler units, cache misses, process starts, waits and execution separately
 

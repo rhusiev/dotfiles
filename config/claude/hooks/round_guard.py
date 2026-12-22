@@ -15,7 +15,7 @@ import shlex
 import stat
 
 from agent_caps import shell_segments, unwrapped
-from round_clock import command_rules, inspect_round, project
+from round_clock import command_rules, inspect_round, project, snapshot
 
 RUST = "cargo nextest run -p PKG -E 'test(=CASE)'"
 PYTHON = "pytest path/test_file.py::test_case"
@@ -396,7 +396,7 @@ def _commands(command: str) -> Iterator[list[str]]:
 
 def _checks(
     command: str, cwd: Path, depth: int = 0, *, container: bool = False,
-    scope: str = "",
+    scope: str = "", notices: list[str] | None = None,
 ) -> Iterator[Check]:
     """Inspect literal wrappers without executing commands or expanding variables."""
     if depth > 8:
@@ -406,6 +406,7 @@ def _checks(
             if token["script"]:
                 yield from _checks(
                     token["script"], cwd, depth + 1, container=container, scope=scope,
+                    notices=notices,
                 )
     cache = {}
     for words in _commands(command):
@@ -442,6 +443,7 @@ def _checks(
             elif tool == "eval":
                 yield from _checks(
                     " ".join(args), cwd, depth + 1, container=inside, scope=selected,
+                    notices=notices,
                 )
                 break
             elif tool in SHELLS:
@@ -449,7 +451,7 @@ def _checks(
                     if re.fullmatch("-[a-zA-Z]*c[a-zA-Z]*", arg):
                         yield from _checks(
                             args[i + 1], cwd, depth + 1,
-                            container=inside, scope=selected,
+                            container=inside, scope=selected, notices=notices,
                         )
                         break
                 else:
@@ -460,7 +462,9 @@ def _checks(
             elif tool.startswith("python"):
                 words = _python_entry(args)
                 if words and Path(words[0]).name in {"round_clock", "round_clock.py"}:
-                    changes = {"start", "repair", "retry", "reassign", "close"}
+                    changes = {
+                        "start", "repair", "retry", "reassign", "close", "record",
+                    }
                     if set(words[1:]) & changes:
                         yield Check("dispatch", "ask the coordinator to set the clock")
                     break
@@ -473,14 +477,21 @@ def _checks(
                     check = _project_check(rules, tool, args, env)
                 if check:
                     yield replace(check, cwd=cwd, scope=selected)
+                elif notices is not None and not notices and tool in RUNNERS | custom:
+                    timing = snapshot(project(cwd), selected)
+                    if "ANOMALY" in timing:
+                        notices.append(timing)
                 break
 
 
-def refusal(event: dict, command: str, *, original: str | None = None) -> str | None:
+def refusal(
+    event: dict, command: str, *, original: str | None = None,
+    notices: list[str] | None = None,
+) -> str | None:
     """Deny a recognized broad launch unless its exact stage can be claimed."""
     args = event.get("tool_input") or {}
     cwd = (Path(event.get("cwd") or ".") / (args.get("workdir") or ".")).resolve()
-    checks = list(_checks(command, cwd))
+    checks = list(_checks(command, cwd, notices=notices))
     if not checks:
         return None
     check = checks[0]
@@ -507,9 +518,11 @@ def refusal(event: dict, command: str, *, original: str | None = None) -> str | 
         if reason:
             reason += ". " + inspect_round(root, scope=check.scope)
         else:
-            inspect_round(
+            summary = inspect_round(
                 root, check.stage, original or command, owner, scope=check.scope,
             )
+            if notices is not None:
+                notices[:] = [summary]
             return None
     except ValueError as error:
         reason = f"{reason}. {error}" if reason else str(error)

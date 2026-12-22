@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ADAPTER = Path(__file__).with_name("claude-parity.py")
 SHARED_HOOKS = Path(os.environ.get(
@@ -113,6 +114,30 @@ class CopilotBlockingWaitTest(unittest.TestCase):
         )
         self.assertEqual(decision("read_bash", shellId="1", delay=600), "deny")
         self.assertIsNone(decision("read_bash", shellId="1", delay=30))
+
+    def test_timing_notice_does_not_refuse_main_or_nested_work(self) -> None:
+        with patch.object(sys, "path", [str(SHARED_HOOKS), *sys.path]):
+            import round_clock
+
+        (self.home / ".agent-rounds.json").write_text('{"expectations_s":{"fix":10}}')
+        now, ticks, boot = round_clock._reading()
+        with (
+            patch.object(round_clock, "STORE", self.home / ".local/state/ai-rounds"),
+            patch.object(round_clock, "_reading",
+                         return_value=(now - 100, ticks - 100, boot)),
+        ):
+            round_clock.start(self.home, "fix", "work")
+        for fields in ({}, {"agentId": "worker"}):
+            output = self.hook(
+                toolName="bash", toolArgs={"command": "cargo build"}, **fields,
+            )
+            self.assertNotIn("permissionDecision", output)
+            self.assertIn("ANOMALY fix", output["additionalContext"])
+            denial = self.hook(
+                toolName="bash", toolArgs={"command": "docker build ."}, **fields,
+            )
+            self.assertEqual(denial["permissionDecision"], "deny")
+            self.assertIn("ANOMALY fix", denial["permissionDecisionReason"])
 
     def test_round_checks_cover_native_and_nested_shell(self) -> None:
         """Async changes waiting, not the cost of an unfiltered launch."""

@@ -15,6 +15,7 @@ For a role defined in `work.md`, read its named local guides when I invoke it. R
 
 - Before delegation or role selection, read `~/.config/claude/reference/delegation-runtime.md#copilot` for exact model and effort defaults, reader tools and escalated reads
 - Use `~/.copilot/bin/agent-lock`, not Claude's: same locks, plus Copilot process ownership
+- Round times are expectations, not cutoffs. Follow `orchestration` on anomalies
 - Use `delivery_mode: "immediate"` where supported. Otherwise expect queuing. Never substitute `interrupt: true`: it aborts work and drops queued messages
 - Autopilot declines `ask_user`. If I am present, ask in the conversation. Otherwise record the question, context and default in the plan and continue independent work
 - Session automations stop with the runtime. On resume, record the gap since the last wake and reconcile owned work. Prefer long context for long coordination when model and budget permit
