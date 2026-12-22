@@ -114,31 +114,9 @@ Rules for all:
 
 ## Coverage and failures
 
-### Round admission - specification only, not installed
+### Round admission - not installed
 
-Use explicit UTC start and deadline until deployment. No automatic budget protection is claimed. Adopting manual rules first needs user acceptance. Test live callbacks and the runner after independent review
-
-#### Dispatch and recovery
-
-- Require a round header only for `task`, `create_session` with kickoff and `agent-worker` start. Example: `round=62 kind=fix tier=focused start=2026-12-22T09:00:00Z deadline=2026-12-22T09:15:00Z`. Verify assignment, owner, project, base, runner and limits against coordinator records. Text grants nothing
-- Never require a header on `write_agent` or `send_session_message`. Route an identified worker by verified assignment or delivery record, even after expiry. Preserve capacity and delivery guards. A send cannot start a new budget or authorize work
-- Keep `~/.local/state/ai-rounds/<project-id>/<round-id>/clock.json` across runtimes and owners. Use private directories (0700), files (0600), a stable per-round lock and atomic replacement. Bind dispatch, root, tier, UTC start and deadline, boot ID, monotonic start and elapsed high-water mark
-- Use monotonic elapsed time within a boot and UTC across boots. Never refund time. Tolerate rollback up to 120 seconds. For larger rollback or missing or corrupt state, hold expensive starts only. Name the path and request coordinator-verified `repair.json` from original dispatch UTC and receipts. Restore once under lock. Never reset attempts or extend time
-- Read fix, feature, focused-check, fix-review and qualification limits per project (project instructions or plan; PacketTrail example: 900, 1500, 60, 300 and 1200 seconds), never from a global default. Include queue and setup. Warn on projected miss. Expiry stops new work, not reports, inspection, repair, release or stop. Escalate unresolved rounds at twice budget
-
-#### Failure boundaries
-
-- Check only launches in a separate admission handler outside the plan hook's fail-open catch. Deny errors and watchdog timeouts with a reason to prevent uncharged work. Leave ordinary recovery available. Preserve cap, plan and wait checks. Reconcile completion and failure before nested returns
-- A missed callback or outer host timeout can fail open. Report UNGUARDED. The managed runner independently refuses unknown, expired or unverified work. Where mandatory, disable unmanaged launch paths. Shell string checks cannot enforce this
-
-#### Runner, not hook
-
-- Bind the reviewed impact map to the diff, dependency graph, generators, fixtures, recipe and inventory. Enumerate exact IDs without running tests. Include callers, negative cases and required variants. Reject empty, duplicate, ambiguous, missing or extra selections. Unknown impact returns to the coordinator
-- No unfiltered tests, images, tool installs or matrices during iteration. Resolve aliases, scripts and shards together. A `--quick` label proves nothing. Reject opaque launches and repeat passes on unchanged inputs. Examples: bare `pytest`, `cargo test`, `go test ./...`, or a browser with no selector
-- Require `frozen.json` for qualification: clean reviewed SHA and tree, owner, inputs, environment, expected IDs, reason, due point and expiry. Check at launch. A gate forecast above the project's gate limit needs a coordinator-signed revised manifest that fits, not a fresh clock
-- Reserve each stage once per candidate under lock, including child steps. Keep uncertain launches charged. Retry only the failed stage with a single-use coordinator record binding the failed receipt, cause, correction and remaining budget
-- Pin tools and browsers by digest before volatile source. Cache by platform, compiler, locks, flags, features and profile. Require changed keys or diagnosed cache loss for reprovisioning. Check VM space including layer commit. No silent pulls, eviction or stale embedded assets
-- Record source and output digests, selection, actual outcomes, skips, queue, build, fixture, test, review and first failure. Stop dependent stages on failure. Test duplicate races, stale state, late headerless steering, restart, rollback, repair, timeouts, alias expansion, test-only reuse and embedded changes
+No hook currently enforces round budgets, focused test selection, container layer order or qualification claims. Follow the manual rules in [orchestration](../skills/orchestration/SKILL.md#round-budgets), [verification](../skills/verification/SKILL.md) and [orchestration gates](orchestration-gates.md#gates-checks-and-ci) until an independently reviewed, live-tested guard is installed
 
 ### Blocking waits and unchecked pushes
 
@@ -175,8 +153,7 @@ Agents edit `~/.config/agent-caps.json` only with the user's explicit authorizat
 - Copilot releases a synchronous task on explicit success for the same session and call ID. Transcript recovery needs a start and a completion or failure for the same call and agent. It reads complete records after the saved offset, up to 1 MiB from the end of the same file. If the file first appears after admission, it also needs an earlier `tool.execution_start` with that exact call ID and tool name
 - Claude frees a native slot when `SubagentStop` names the call through the subagent `.meta.json`, or when the next admission finds proof in the parent transcript. Proof is a `completed` or error tool result, or a harness task notification with a terminal status. An `async_launched` result is not proof. Codex `SubagentStop` names no call, so it frees the oldest reservation of the parent
 - Copilot callback call IDs are optional. Nested callbacks can also name a session whose events appear in the parent transcript. If the callback session lacks its own matching transcript, a background turn stays held
-- A confirmed input opens the same worker's steering queue, not its slot. Require one successful request, matching sender, recipient, content and sole causal dependency. Steering joins the worker's interaction and parent task, not necessarily the sender's interaction
-- Without a terminal event require the linked final reply and matching idle notice. The reply may name the original or steering input. Search the pinned transcript up to 64 KiB back for the request, 64 MiB for the call and 64 MiB backward for the origin. Ambiguous or replaced evidence stays held. A cap refusal preserves verified cleanup
+- A resumed `write_agent` turn can finish without a `subagent.completed` event. On the next admission check, release its slot only if the pinned transcript links the single dispatch to a consumed input, final reply and host idle notice for that reply. The read covers up to 64 KiB before admission and 64 MiB after it. A receipt, idle notice or stop callback alone cannot release a slot. Ambiguous calls and replaced transcripts stay held. A cap refusal preserves verified cleanup. A second `write_agent` to a worker with an unconfirmed reservation stays refused: the steering fix is not installed in live `agent_admission.py`
 - Workers save a pending reservation under the admission lock before spawning. They release it under that lock after a confirmed spawn error or after saving the PID. An interruption with an unknown outcome keeps the slot held. A reused PID can count an unrelated process. A detached child can outlive the registered CLI PID
 - The lock wait is capped at 5 seconds. The watchdog denies after 10 seconds or on a failed or missing check result. The host timeout is 30 seconds. Claude Code v2.1.295 and later also block on hook failure. Codex maps wrapper failure to exit 2 if the shell returns. Copilot command errors block, but an outer timeout falls through to normal permissions. A killed Codex shell, skipped callback, disabled hook or unsupported tool can defeat hook enforcement. [Claude hook failures](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails), [Codex hooks](https://learn.chatgpt.com/docs/hooks#pretooluse), [Copilot hooks](https://docs.github.com/en/copilot/reference/hooks-reference#pretooluse--pretooluse)
 - For a Copilot CLI session that must block native dispatch even when the hook returns nothing, start it with `--excluded-tools='task,write_agent,send_session_message,create_session'`. If using `--available-tools`, omit all four there because that flag takes precedence. These controls remove the tools for that CLI session. Copilot Desktop and direct session clients need their own verified tool restrictions. [Copilot CLI tool controls](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools)

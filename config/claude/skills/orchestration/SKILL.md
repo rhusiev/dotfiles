@@ -9,11 +9,11 @@ Use when I ask you to orchestrate. Project instructions own branches, releases a
 
 ## Round budgets
 
-Each project sets its own round limits (fix, feature, focused check, fix review, qualification gate) in its instructions, plan or the user's order. No global default numbers apply. Without project limits, agree them with the user before the first dispatch and record them in the plan. Time runs from assignment to a frozen candidate and includes queues, edits, focused tests and quick checks. Start independent review at the first stable diff
+Each project sets its own round limits (fix, feature, focused check, fix review, qualification gate) in its instructions, plan or the user's order. No global default numbers apply. Without project limits, agree them with the user when available and record them in the plan; if the user is absent, record provisional limits in the plan, flag them for confirmation and keep rounds bounded. Implementation time runs from assignment to first stable diff (queues, edits and focused checks included); review uses the project's review limit separately
 
 After clearance, run one separate qualification round per frozen candidate. Name its owner and due point, and apply the project's gate limit. A checkpoint or timeout never qualifies a change
 
-Never reset a clock on retry, restart, reassignment or compaction. At expiry report elapsed time, cause, gaps and next action. At twice the limit escalate unresolved work to a stronger authorized agent or the coordinator. Respect caps and holds
+Never reset a clock on retry, restart, reassignment or compaction. At expiry stop starting new broad work on that round, report elapsed time, cause, gaps and next action, and either cut a safe partial handoff or record an explicit continuation. At twice the limit escalate unresolved work to a stronger authorized agent or hand it back to the user. Respect caps and holds
 
 ## Roles
 

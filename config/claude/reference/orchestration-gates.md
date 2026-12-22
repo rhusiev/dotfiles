@@ -15,12 +15,12 @@
 
 ## Gates, checks and CI
 
-- Separate iteration from the qualification receipt below. Send baseline, failing case, exact diff, target and exclusions for review during focused checks. Return blockers or gaps promptly. Track non-blockers separately
+- Separate iteration from post-review qualification. During iteration run only the project's focused checks and send baseline, failing case, exact diff, selected checks and exclusions for review. Return blockers or gaps promptly. Track non-blockers separately
 - Run broad checks once after review. Deduplicate local and CI work only for matching source, inputs, selection, environment and proof scope. Assign each pending check an owner and deadline. Missing evidence blocks qualification
-- If the full gate exceeds the project's gate limit, require a coordinator-signed plan for the exact candidate. Reduce work without losing coverage or split authorized independent jobs to fit. If it still cannot fit, report the miss and seek an explicit exception. A signature cannot raise the limit
+- If the full gate exceeds the project's gate limit, record a candidate-specific plan in the plan file that reduces wasted work without losing coverage or splits authorized independent jobs to fit. If it still cannot fit, report the miss and ask the user for an explicit exception. Only the user can raise a project limit
 
-- Show a qualified change promptly. For a design, complete the [presentation gate](../skills/design/SKILL.md#stages) first. Do not wait for unrelated merge checks or full CI. Keep focused checks on the affected scope. Longer unrelated checks run after handoff and report only failures
-- The qualification tier is one project script that writes a receipt: base and head SHA, a result per commit, each check run. Briefs name the script, not a command list. Accept a SHA as qualified only with a matching receipt. When I change the tier, change the script in the same turn
+- Show a change promptly once its required tier passes. For a design, complete the [presentation gate](../skills/design/SKILL.md#stages) first. Do not wait for unrelated merge checks or full CI. Keep focused checks on the affected scope. Longer unrelated checks run after handoff and report only failures
+- Each project's pre-handoff and qualification tiers are project scripts that write a receipt: base and head SHA, a result per commit, each check run. Briefs name the script, not a command list. Accept a handed-over or qualified SHA only with its matching tier receipt. When I change a tier, change the script in the same turn
 - The receipt covers each changed package's complete tests, and each engine, platform and feature set that CI runs the changed tests on. A stored-format change runs the complete tests of every package that reads or writes it. A cancelled, skipped or partial run is not a pass
 - A receipt runs tests with the environment CI sets (wait and timeout knobs, features, test threads), not a bare test command. A failure under different settings is not a flake until rerun with CI's settings
 - A receipt runs tests through the repository's own test step (its runner, process isolation and lane split), not a direct test-runner call. A failure that only a different runner exposes is not a product defect; do not add per-test workarounds for it

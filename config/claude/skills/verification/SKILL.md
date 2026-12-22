@@ -5,13 +5,13 @@ description: Design tests, diagnose failures and check acceptance
 
 # Verification
 
-Run only the smallest check that reproduces the failure and exercises the changed boundary. Start with one relevant engine. Focused feedback stays within the project's focused-check limit, setup and queue included. Stop on failure. Never default to a whole package, suite or browser matrix
+Run only the smallest targeted check (specific case, module or boundary test, never an unfiltered package, whole suite or full matrix) that reproduces the failure and exercises the changed boundary. When multiple engines or platforms exist, start with one relevant target. Focused feedback stays within the project's focused-check limit, setup and queue included. Stop on failure
 
 Map the diff to callers, shared fixtures, generated inputs, wire consumers and affected modes. Name exact cases and expected counts before launch. Compare actual identities and outcomes. Unknown impact, empty results or unexpected skips need investigation, not a pass or an automatic full run
 
-Keep decisions Sans-I/O. Feed the core bytes, time and events. Assert outputs and effects. Retain necessary real filesystem, transport, crash, process and browser witnesses. Audit isolation before batching. Compare runner and test-body clocks before rewriting slow code
+Make all tests Sans-I/O by default (including fixtures and helpers): feed the real core bytes, events, seeds and virtual time, and assert outputs and requested effects. Allow real I/O (filesystem, clock, sleep, network, process, device or browser) only for an isolated witness proven to exercise an unavoidable real I/O interface that a fake cannot reproduce; move all permutations into Sans-I/O tests. Audit isolation before batching. Compare runner and test-body clocks before rewriting slow code
 
-Build pinned dependencies, tools and browsers before copying volatile source, never per edit. Reuse compatible caches. Mount changed tests read-only. Rebuild changed embedded assets and their consumers. Measure queue, compiler units, cache misses, process starts, waits and execution separately
+When building containers or provisioned test environments, place pinned dependencies, tools and browsers in layers before volatile source so edits never rebuild them; reuse compatible caches and mount changed test files read-only where supported. Rebuild changed embedded assets and their consumers before testing them. Measure queue, compiler units, cache misses, process starts, waits and execution separately
 
 Rank likely causes. Run the cheapest experiment that separates them. Report a failure to reproduce with its conditions. Explain how the defect arises and why the fix prevents it
 
