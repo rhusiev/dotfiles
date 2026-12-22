@@ -259,7 +259,7 @@ class RoundTest(unittest.TestCase):
     def test_missing_baseline_is_unknown_not_a_gate(self) -> None:
         self.policy.unlink()
         self.freeze(WIDE)
-        self.assertIn("baseline unknown", clock.inspect_round(self.root))
+        self.assertIn("no baseline yet", clock.inspect_round(self.root))
         self.assertEqual(self.check(WIDE), "")
         self.assertIn("already admitted", self.check(WIDE))
 
@@ -276,6 +276,257 @@ class RoundTest(unittest.TestCase):
         clock.start(self.root, "fix", "new", policy=plan)
         plan.write_text("round-limits: " + json.dumps(LIMITS))
         self.assertIn("baseline 424s", self.check(WIDE))
+
+    def finish(
+        self, name: str, elapsed: int, kind: str = "fix", scope: str = "",
+    ) -> None:
+        clock.start(self.root, kind, name, scope=scope)
+        wall, ticks, boot = self.now
+        self.now = (wall + elapsed, ticks + elapsed, boot)
+        clock.inspect_round(self.root, close=name, scope=scope)
+
+    def test_history_is_pinned_comparable_and_report_only(self) -> None:
+        self.policy.unlink()
+        self.finish("short", 8)
+        self.finish("long", 12)
+        self.finish("wrong-kind", 1, kind="feature")
+        self.finish("wrong-scope", 1, scope="docs")
+        self.finish("broken", 1)
+        (self.directory / "broken/closed.json").write_text("{")
+        self.assertIn("no baseline yet", clock.start(self.root, "fix", "third"))
+        self.now = (1033, 233, "boot")
+        clock.inspect_round(self.root, close="third")
+        summary = clock.start(self.root, "fix", "current")
+        self.assertIn("history median 10s (n=3)", summary)
+        (self.directory / "short/closed.json").unlink()
+        self.now = (1062, 262, "boot")
+        self.assertNotIn("ANOMALY", clock.inspect_round(self.root))
+        self.now = (1063, 263, "boot")
+        self.assertIn("3x history median 10s", clock.snapshot(self.root))
+        self.assertIn("ANOMALY fix", clock.inspect_round(self.root))
+        self.assertEqual(self.check("pytest case.py"), "")
+        self.assertIn("Iteration permits focused", self.check(WIDE))
+
+    def test_history_window_and_declared_expectation_take_precedence(self) -> None:
+        self.policy.unlink()
+        for index, elapsed in enumerate((999, 999, 10, 20, 30, 40, 50, 60, 70)):
+            self.finish(f"r{index}", elapsed)
+        self.assertIn("history median 40s (n=7)", clock.start(self.root, "fix", "r9"))
+        self.policy.write_text('{"expectations_s":{"fix":20}}')
+        result = clock.start(self.root, "fix", "r10", previous="r9")
+        self.assertIn("baseline 20s", result)
+        self.assertNotIn("history median", result)
+
+    def test_reported_metrics_have_independent_sample_counts(self) -> None:
+        self.policy.unlink()
+        for index in range(3):
+            name = f"r{index}"
+            clock.start(self.root, "fix", name)
+            wall, ticks, boot = self.now
+            self.now = (wall + 100, ticks + 100, boot)
+            fields = ["focused=5"]
+            if index < 2:
+                fields.append("review=10")
+            clock.inspect_round(self.root, record=name, seconds=fields)
+            clock.inspect_round(self.root, close=name)
+        clock.start(self.root, "fix", "new")
+        self.now = (1360, 560, "boot")
+        result = clock.inspect_round(
+            self.root, record="new", seconds=["focused=15", "review=50"],
+        )
+        self.assertIn("focused 15s, 3x history median 5s (n=3)", result)
+        self.assertIn("review 50s, no baseline yet", result)
+        self.assertIn("ANOMALY focused:", result)
+
+    def test_short_abandoned_and_overnight_gaps_do_not_train_history(self) -> None:
+        self.policy.unlink()
+        for index in range(3):
+            self.finish(f"short{index}", 1)
+            self.finish(f"overnight{index}", 40_000)
+            name = f"abandoned{index}"
+            clock.start(self.root, "fix", name)
+            wall, ticks, boot = self.now
+            self.now = (wall + 60, ticks + 60, boot)
+            clock.inspect_round(self.root, close=name, outcome="abandoned")
+        self.assertIn("no baseline yet", clock.start(self.root, "fix", "ordinary"))
+
+    def test_huge_or_oversized_history_cannot_break_status(self) -> None:
+        self.policy.unlink()
+        for index in range(3):
+            name = f"forged{index}"
+            self.finish(name, 60)
+            path = self.directory / name / "closed.json"
+            record = json.loads(path.read_text())
+            record["elapsed"] = 10**400
+            path.write_text(json.dumps(record))
+            self.finish(f"oversized{index}", 60)
+            path = self.directory / f"oversized{index}" / "closed.json"
+            path.write_text(path.read_text() + " " * 65_000)
+        clock.start(self.root, "fix", "next")
+        result = clock.inspect_round(self.root)
+        self.assertIn("no baseline yet", result)
+        self.assertIn("ignored", result)
+
+    def test_unconfirmed_qualification_closes_do_not_train_history(self) -> None:
+        self.policy.unlink()
+        for index in range(7):
+            name = f"q{index}"
+            head = str(index) * 40
+            with patch.object(clock, "_clean_head", return_value=head):
+                summary = clock.start(
+                    self.root, "qualification", name, owner="worker",
+                    candidate=head, commands=(WIDE,),
+                )
+            if index < 6:
+                self.assertIn("no baseline yet", summary)
+            else:
+                self.assertIn("history median 75s (n=3)", summary)
+            wall, ticks, boot = self.now
+            self.now = (wall + 75, ticks + 75, boot)
+            clock.inspect_round(self.root, close=name,
+                                outcome="completed" if index >= 3 else "")
+
+    def test_repair_recovers_from_mirror_then_original_dispatch_only(self) -> None:
+        self.freeze(WIDE)
+        self.assertEqual(self.check(WIDE), "")
+        self.now = (1100, 300, "boot")
+        clock.inspect_round(self.root, record="q", seconds=["queue=20"])
+        folder = self.directory / "q"
+        checkpoint = folder / "checkpoint.json"
+        mirror = folder / "clock.json"
+        checkpoint.write_text("{")
+        recovered = clock.inspect_round(self.root, repair="q")
+        self.assertIn("queue 20%", recovered)
+        self.assertIn("repaired from clock mirror", recovered)
+        self.assertEqual(checkpoint.read_bytes(), mirror.read_bytes())
+        checkpoint.write_text("null")
+        mirror.unlink()
+        self.now = (1150, 350, "boot")
+        recovered = clock.inspect_round(self.root, repair="q")
+        self.assertIn("elapsed 150s", recovered)
+        self.assertIn("rebuilt from dispatch", recovered)
+        self.assertIn("phase times unknown", recovered)
+        self.assertEqual(checkpoint.read_bytes(), mirror.read_bytes())
+        self.assertIn("already admitted", self.check(WIDE))
+        (folder / "dispatch.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "restore the original dispatch"):
+            clock.inspect_round(self.root, repair="q")
+
+    def test_repair_keeps_the_highest_valid_copy_across_reboot_and_skew(self) -> None:
+        self.now = (20000, 100, "before")
+        clock.start(self.root, "fix", "f")
+        folder = self.directory / "f"
+        checkpoint, mirror = folder / "checkpoint.json", folder / "clock.json"
+        self.now = (20050, 150, "before")
+        clock.inspect_round(self.root)
+        old = checkpoint.read_bytes()
+        self.now = (20500, 600, "before")
+        clock.inspect_round(self.root, record="f", seconds=["builds=400"])
+        checkpoint.write_bytes(old)
+        self.now = (20100, 20, "after")
+        repaired = clock.inspect_round(self.root, repair="f")
+        self.assertIn("elapsed 500s", repaired)
+        self.assertIn("builds 80%", repaired)
+        self.assertIn("repaired from clock mirror", repaired)
+        self.assertIn("rollback", repaired)
+        self.assertEqual(checkpoint.read_bytes(), mirror.read_bytes())
+        mirror.write_bytes(old)
+        self.assertIn("elapsed 500s", clock.inspect_round(self.root, repair="f"))
+
+    def test_repair_preserves_rebuild_and_rollback_gaps(self) -> None:
+        clock.start(self.root, "fix", "f")
+        for file in ("checkpoint.json", "clock.json"):
+            (self.directory / "f" / file).write_text("{")
+        self.now = (750, 40, "reboot")
+        summary = clock.inspect_round(self.root, repair="f")
+        self.assertIn("rebuilt from dispatch; phases lost", summary)
+        self.assertIn("clock rollback; elapsed uncertain", summary)
+        self.now = (500, 55, "reboot")
+        summary = clock.inspect_round(self.root)
+        self.assertEqual(summary.count("clock rollback"), 1)
+        self.assertIn("phases lost", summary)
+
+    def test_repair_compares_projected_as_well_as_recorded_time(self) -> None:
+        clock.start(self.root, "fix", "f")
+        folder = self.directory / "f"
+        checkpoint = folder / "checkpoint.json"
+        mirror = folder / "clock.json"
+        state = json.loads(checkpoint.read_text())
+        # Earlier observation has the larger elapsed projection at this instant.
+        checkpoint.write_text(json.dumps(dict(state, elapsed=500, last_ticks=390)))
+        mirror.write_text(json.dumps(dict(state, elapsed=450, last_ticks=200)))
+        self.now = (1200, 400, "boot")
+        self.assertIn("elapsed 650s", clock.inspect_round(self.root, repair="f"))
+        self.assertEqual(checkpoint.read_bytes(), mirror.read_bytes())
+
+    def test_runner_notices_do_not_repeat_when_stages_alternate(self) -> None:
+        clock.start(self.root, "fix", "a")
+        self.now = (2000, 1200, "boot")
+
+        def notices(cmd: str, owner: str = "first") -> list[str]:
+            output = []
+            event = {"cwd": str(self.root), "agent_id": owner}
+            self.assertIsNone(guard.refusal(event, cmd, notices=output))
+            return output
+
+        self.assertIn("ANOMALY", clock.snapshot(self.root))
+        self.assertEqual(notices("pytest --version"), [])
+        self.assertEqual(notices("cargo nextest list"), [])
+        self.assertIn("ANOMALY", notices("cargo build")[0])
+        self.assertEqual(notices("cargo build -p app", "second"), [])
+        self.assertIn("ANOMALY", notices("pytest case.py")[0])
+        self.assertEqual(notices("cargo test route"), [])
+        self.assertIn("ANOMALY", clock.inspect_round(self.root))
+        self.assertEqual(notices("pytest case.py"), [])
+        self.assertEqual(notices("cargo build"), [])
+        self.assertIn("ANOMALY", notices("cargo check")[0])
+        self.assertEqual(notices("pytest case.py"), [])
+        clock.start(self.root, "fix", "b", previous="a")
+        self.now = (3000, 2200, "boot")
+        self.assertIn("ANOMALY", notices("cargo build")[0])
+
+    def test_each_stage_and_metric_has_its_own_doubling_point(self) -> None:
+        self.policy.write_text('{"expectations_s":{"fix":10,"focused":5}}')
+        clock.start(self.root, "fix", "a")
+
+        def emitted(elapsed: int, stage: str = "tests") -> bool:
+            self.now = (1000 + elapsed, 200 + elapsed, "boot")
+            return bool(clock.anomaly_notice(self.root, "", stage))
+
+        self.assertTrue(emitted(35))
+        self.assertFalse(emitted(69))
+        self.assertTrue(emitted(70))
+        self.assertTrue(emitted(1150))
+        self.assertTrue(emitted(1150, "build"))
+        self.assertFalse(emitted(1150))
+        clock.inspect_round(self.root, record="a", seconds=["focused=10"])
+        self.assertTrue(emitted(1150))
+        self.assertFalse(emitted(1150))
+        self.assertTrue(emitted(1150, "build"))
+        clock.inspect_round(self.root, record="a", seconds=["focused=20"])
+        self.assertTrue(emitted(1150))
+        self.assertFalse(emitted(2299))
+        self.assertTrue(emitted(2300))
+
+    def test_same_stage_still_checks_each_distinct_frozen_command(self) -> None:
+        self.freeze(WIDE, "pytest", "npm test")
+        self.now = (4600, 3800, "boot")
+        event = {"cwd": str(self.root), "agent_id": "worker"}
+        for command in (WIDE, "pytest", "npm test"):
+            notes = []
+            self.assertIsNone(guard.refusal(event, command, notices=notes))
+            self.assertEqual(len(notes), int(command == WIDE))
+            refused = self.check(command)
+            self.assertIn("already admitted", refused)
+            self.assertNotIn("ANOMALY", refused)
+            self.assertNotIn("frozen qualification required", refused)
+
+    def test_broken_notice_store_never_controls_claims(self) -> None:
+        self.freeze(WIDE)
+        self.now = (4600, 3800, "boot")
+        (self.directory / "q/notice.lock").mkdir()
+        self.assertEqual(self.check(WIDE), "")
+        self.assertIn("already admitted", self.check(WIDE))
 
     def test_frozen_owner_command_and_consumption_outlive_expectation(self) -> None:
         clock.start(self.root, "fix", "f")
@@ -373,7 +624,7 @@ class RoundTest(unittest.TestCase):
         }))
         clock.start(self.root, "fix", "f")
         self.now = (1300, 500, "boot")
-        self.assertIn("phase times unknown", self.check(WIDE))
+        self.assertIn("phase times unknown", clock.inspect_round(self.root))
         snapshot = clock.inspect_round(
             self.root, record="f", seconds=["queue=120", "rebuild=105", "focused=30"],
         )
@@ -383,8 +634,9 @@ class RoundTest(unittest.TestCase):
         self.assertEqual(clock.snapshot(self.root), snapshot)
         for invalid in (["edits=76"], ["queue=119"], ["tests=-1"], ["builds=x"],
                         ["made_up=3"], ["tests=1", "tests=2"]):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError) as error:
                 clock.inspect_round(self.root, record="f", seconds=invalid)
+            self.assertNotIn("repair", str(error.exception))
         self.assertEqual(clock.snapshot(self.root), snapshot)
         clock.inspect_round(
             self.root, record="f",
@@ -415,7 +667,7 @@ class RoundTest(unittest.TestCase):
             path.write_text(json.dumps(data))
         self.now = (4600, 3800, "boot")
         self.assertEqual(self.check(WIDE), "")
-        self.assertIn("3x baseline", self.check(WIDE))
+        self.assertIn("3x baseline", clock.inspect_round(self.root))
         self.assertIn("already admitted", self.check(WIDE))
 
     def test_advisory_only_even_when_reviewed_retry_is_late(self) -> None:
@@ -553,6 +805,9 @@ class RoundTest(unittest.TestCase):
         self.assertNotIn("permissionDecision", permitted)
         self.assertIn("qualification q: elapsed", permitted["additionalContext"])
         self.assertIn("already admitted", run("pre-tool-use.py", event=event))
+        run("round_clock.py", "close", "q", "--outcome", "completed")
+        closed = json.loads((self.directory / "q/closed.json").read_text())
+        self.assertEqual(closed["outcome"], "completed")
 
 
 if __name__ == "__main__":

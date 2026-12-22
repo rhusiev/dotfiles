@@ -15,7 +15,7 @@ import shlex
 import stat
 
 from agent_caps import shell_segments, unwrapped
-from round_clock import command_rules, inspect_round, project, snapshot
+from round_clock import anomaly_notice, command_rules, inspect_round, project
 
 RUST = "cargo nextest run -p PKG -E 'test(=CASE)'"
 PYTHON = "pytest path/test_file.py::test_case"
@@ -40,7 +40,7 @@ CONTAINERS = {"docker", "podman", "buildah"}
 RUNNERS = {
     "cargo", "cargo-nextest", "nextest", "pytest", "py.test", "go",
     "jest", "vitest", "playwright", "npm", "npx", "pnpm", "yarn", "node",
-    "make", "pip", "pip3", "apt", "apt-get", "bun",
+    "make", "pip", "pip3", "apt", "apt-get", "bun", "unittest",
 } | SHELLS | CONTAINERS
 REDIRECT = re.compile(r"(?:<<<|<>|[<>]&|>\||&?>>?|<)$")
 SUBSTITUTION = re.compile(
@@ -394,9 +394,34 @@ def _commands(command: str) -> Iterator[list[str]]:
             pending = []
 
 
+def _stage(tool: str, args: list[str], rules: dict) -> str:
+    """Group related runner commands without treating status probes as stages."""
+    if set(args) & {"--version", "-V", "-h", "--help", "--collect-only", "--co"}:
+        return ""
+    if ("list" in args and (tool in {"nextest", "cargo-nextest"}
+                           or tool == "cargo" and "nextest" in args)):
+        return ""
+    if tool == "go" and _values(args, "-list"):
+        return ""
+    if tool == "playwright":
+        return "browser" if "test" in args else ""
+    if tool in {"pytest", "py.test", "unittest", "jest", "vitest", "nextest",
+                "cargo-nextest"} or set(args) & {"test", "nextest", "t", "--test"}:
+        return "tests"
+    if set(args) & {"check", "clippy", "fmt"}:
+        return "check"
+    if "build" in args:
+        return "build"
+    for rule in rules.get("commands", []):
+        prefix = rule["prefix"]
+        if [tool, *args][:len(prefix)] == prefix:
+            return rule["stage"]
+    return ""
+
+
 def _checks(
     command: str, cwd: Path, depth: int = 0, *, container: bool = False,
-    scope: str = "", notices: list[str] | None = None,
+    scope: str = "", focused: list[tuple[Path, str, str]] | None = None,
 ) -> Iterator[Check]:
     """Inspect literal wrappers without executing commands or expanding variables."""
     if depth > 8:
@@ -406,7 +431,7 @@ def _checks(
             if token["script"]:
                 yield from _checks(
                     token["script"], cwd, depth + 1, container=container, scope=scope,
-                    notices=notices,
+                    focused=focused,
                 )
     cache = {}
     for words in _commands(command):
@@ -443,7 +468,7 @@ def _checks(
             elif tool == "eval":
                 yield from _checks(
                     " ".join(args), cwd, depth + 1, container=inside, scope=selected,
-                    notices=notices,
+                    focused=focused,
                 )
                 break
             elif tool in SHELLS:
@@ -451,7 +476,7 @@ def _checks(
                     if re.fullmatch("-[a-zA-Z]*c[a-zA-Z]*", arg):
                         yield from _checks(
                             args[i + 1], cwd, depth + 1,
-                            container=inside, scope=selected, notices=notices,
+                            container=inside, scope=selected, focused=focused,
                         )
                         break
                 else:
@@ -477,10 +502,9 @@ def _checks(
                     check = _project_check(rules, tool, args, env)
                 if check:
                     yield replace(check, cwd=cwd, scope=selected)
-                elif notices is not None and not notices and tool in RUNNERS | custom:
-                    timing = snapshot(project(cwd), selected)
-                    if "ANOMALY" in timing:
-                        notices.append(timing)
+                elif focused is not None and not focused and tool in RUNNERS | custom:
+                    if stage := _stage(tool, args, rules):
+                        focused.append((project(cwd), selected, stage))
                 break
 
 
@@ -491,8 +515,12 @@ def refusal(
     """Deny a recognized broad launch unless its exact stage can be claimed."""
     args = event.get("tool_input") or {}
     cwd = (Path(event.get("cwd") or ".") / (args.get("workdir") or ".")).resolve()
-    checks = list(_checks(command, cwd, notices=notices))
+    focused = [] if notices is not None else None
+    checks = list(_checks(command, cwd, focused=focused))
     if not checks:
+        if focused and notices is not None:
+            if timing := anomaly_notice(*focused[0]):
+                notices.append(timing)
         return None
     check = checks[0]
     if check.stage == "dispatch":
@@ -516,15 +544,16 @@ def refusal(
         if cwd != root:
             reason = reason or "Run qualification at the frozen project root"
         if reason:
-            reason += ". " + inspect_round(root, scope=check.scope)
+            reason += ". " + inspect_round(
+                root, scope=check.scope, denied_stage=check.stage,
+            )
         else:
             summary = inspect_round(
                 root, check.stage, original or command, owner, scope=check.scope,
             )
-            if notices is not None:
+            if notices is not None and summary:
                 notices[:] = [summary]
             return None
     except ValueError as error:
         reason = f"{reason}. {error}" if reason else str(error)
-    return (f"ROUND: frozen qualification required for {check.stage}, not a fix or "
-            f"feature clock. {reason}. Instead: {check.alternative}")
+    return f"ROUND: {check.stage}: {reason}. Instead: {check.alternative}"

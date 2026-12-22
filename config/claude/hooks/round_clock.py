@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 import time
@@ -29,6 +30,60 @@ PHASES = ("queue", "edits", "builds", "rebuild", "tests", "review", "reruns")
 STAGES = {"tests", "browser", "image", "provision"}
 ROUND = re.compile(r"[a-zA-Z0-9_-]{1,80}")
 STORE = Path.home() / ".local/state/ai-rounds"
+MAX_HISTORY_BYTES = 64_000
+MIN_HISTORY_S = 5
+MAX_HISTORY_S = 10_000_000
+UNREPORTED_LONG_S = 8 * 60 * 60
+
+
+class PhaseError(ValueError):
+    """A bad operator update does not imply damaged clock state."""
+
+
+def _history(directory: Path, root: Path, kind: str, scope: str, now: int) -> dict:
+    """Pin recent comparable closed observations at dispatch, never on each tool."""
+    samples = {key: [] for key in (kind, "focused", "review")}
+    ignored = 0
+    for path in directory.glob("*/closed.json"):
+        try:
+            if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                continue
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_HISTORY_BYTES + 1)
+            if len(raw) > MAX_HISTORY_BYTES:
+                ignored += 1
+                continue
+            closed = json.loads(raw)
+            if (closed["root"] != str(root) or closed["kind"] != kind
+                    or closed["scope"] != scope or closed["id"] != path.parent.name
+                    or closed.get("gap") or type(closed["last"]) is not int
+                    or closed["last"] > now
+                    or type(closed["elapsed"]) is not int):
+                continue
+            elapsed = closed["elapsed"]
+            if not MIN_HISTORY_S <= elapsed < MAX_HISTORY_S:
+                ignored += 1
+                continue
+            outcome = closed.get("outcome", "")
+            reported = closed.get("reported", {})
+            if (not isinstance(reported, dict) or outcome not in ("", "completed")
+                    or kind == "qualification" and outcome != "completed"
+                    or not outcome and elapsed >= UNREPORTED_LONG_S
+                    and not any(reported.values())):
+                ignored += 1
+                continue
+            for key, values in samples.items():
+                seconds = closed["elapsed"] if key == kind else reported.get(key)
+                if type(seconds) is int and 0 < seconds <= closed["elapsed"]:
+                    values.append((closed["last"], closed["id"], seconds))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            continue
+    history = {"ignored": ignored} if ignored else {}
+    for key, values in samples.items():
+        recent = [v[2] for v in sorted(values, reverse=True)[:7]]
+        if len(recent) >= 3:
+            history[key] = {"median_s": median(recent), "samples": len(recent)}
+    return history
 
 
 def digest(text: str) -> str:
@@ -199,7 +254,8 @@ def start(
         if current != previous:
             raise ValueError(f"Reconcile active round {current!r}, then use --after ID")
         if candidate and (directory / f"frozen-{candidate}").exists():
-            raise ValueError("Candidate already frozen. Use status, not a new clock")
+            raise ValueError("Candidate already frozen. Inspect the original claims; "
+                             "freeze a new reviewed commit to requalify")
         folder = directory / name
         if folder.exists():
             raise ValueError("Round already started. Resume with status, not start")
@@ -210,6 +266,11 @@ def start(
             "rules": rules, "scope": scope,
             "boot": boot, "ticks": ticks,
         }
+        if not {kind, "focused", "review"} <= expectations.keys():
+            try:
+                record["history"] = _history(directory, root, kind, scope, now)
+            except (OSError, ArithmeticError):
+                record["history"] = {}
         if kind == "qualification":
             frozen = {
                 **record, "owner": owner, "candidate": candidate, "inputs": inputs,
@@ -227,26 +288,41 @@ def start(
     return _summary(state)
 
 
-def _summary(state: dict) -> str:
+def _summary(state: dict, alerts: dict[str, int] | None = None) -> str:
     """Compare with the project's pinned expectations, never a global cutoff."""
     elapsed = state["elapsed"]
     kind = state["kind"]
     expected = state.get("expectations_s", state.get("limits", {}))
     reported = state.get("reported", {})
-    lines = [f'{kind} {state["id"]}: elapsed {elapsed}s']
-    anomalies = []
+    lines = [f'{kind} {state["id"]}: elapsed {elapsed}s wall']
+    history = state.get("history", {})
+    anomalies = {}
     for key, seconds in ((kind, elapsed), ("focused", reported.get("focused")),
                          ("review", reported.get("review"))):
         if seconds is None:
             continue
         label = "" if key == kind else f"{key} {seconds}s, "
         baseline = expected.get(key)
+        sample = history.get(key, {})
+        historical = sample.get("median_s") if isinstance(sample, dict) else None
         if baseline:
             lines.append(f"{label}{seconds / baseline:.4g}x baseline {baseline}s")
             if seconds > baseline:
-                anomalies.append(key)
+                anomalies[key] = seconds
+        elif (type(historical) in (int, float) and 0 < historical < MAX_HISTORY_S
+              and type(sample.get("samples")) is int and 3 <= sample["samples"] <= 7):
+            lines.append(f"{label}{seconds / historical:.4g}x history median "
+                         f'{historical:g}s (n={sample["samples"]})')
+            if seconds >= 3 * historical:
+                anomalies[key] = seconds
         else:
-            lines.append(label + "baseline unknown")
+            lines.append(label + "no baseline yet" +
+                         (" (invalid history ignored)" if sample else ""))
+    if history.get("ignored") and any(
+        key not in expected for key in (kind, "focused", "review")
+        if key == kind or key in reported
+    ):
+        lines.append("ineligible history ignored")
     if state.get("gap"):
         lines.append(state["gap"])
     parts = [(key, reported[key]) for key in PHASES if key in reported]
@@ -261,27 +337,81 @@ def _summary(state: dict) -> str:
     else:
         lines.append("phase times unknown")
     if anomalies:
+        if alerts is not None:
+            alerts.update(anomalies)
         lines.append("ANOMALY " + ", ".join(anomalies)
                      + ": verify the breakdown and fix the cause (timing only)")
     return "; ".join(lines)
 
 
-def _advance(folder: Path, dispatch: dict, *, repair: bool = False) -> dict:
-    """Read a consistent timing snapshot without changing a claim or dispatch."""
-    state = json.loads((folder / "checkpoint.json").read_text())
-    if not repair and state != json.loads((folder / "clock.json").read_text()):
-        raise ValueError("Clock differs from checkpoint")
+def _timing(path: Path, dispatch: dict) -> dict:
+    state = json.loads(path.read_text())
     if (any(state[k] != v for k, v in dispatch.items())
-            or type(state["elapsed"]) is not int or state["elapsed"] < 0):
-        raise ValueError("Invalid dispatch or checkpoint")
+            or not all(type(state[k]) is int and state[k] >= 0
+                       for k in ("elapsed", "last", "last_ticks"))
+            or not isinstance(state["last_boot"], str)
+            or not isinstance(state.get("gap", ""), str)):
+        raise ValueError("Invalid timing state")
+    reported = state.get("reported", {})
+    if not isinstance(reported, dict) or any(
+        k not in (*PHASES, "focused") or type(v) is not int
+        or not 0 <= v <= state["elapsed"] for k, v in reported.items()
+    ):
+        raise ValueError("Invalid phase seconds")
+    if sum(reported.get(k, 0) for k in PHASES) > state["elapsed"]:
+        raise ValueError("Invalid phase totals")
+    return state
+
+
+def _advance(folder: Path, dispatch: dict, *, repair: bool = False) -> dict:
+    """Project each valid observation to now. A repair must never refund time."""
+    checkpoint, mirror = folder / "checkpoint.json", folder / "clock.json"
+    gaps = []
+    if not repair:
+        state = _timing(checkpoint, dispatch)
+        if state != _timing(mirror, dispatch):
+            raise ValueError("Clock differs from checkpoint")
+        sources = [state]
+    else:
+        valid = {}
+        for path in (checkpoint, mirror):
+            try:
+                valid[path] = _timing(path, dispatch)
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                continue
+        origin = dict(dispatch, elapsed=0, last=dispatch["start"],
+                      last_ticks=dispatch["ticks"], last_boot=dispatch["boot"])
+        sources = [*valid.values(), origin]
+        if valid:
+            # Keep one coherent phase record, never add overlapping copies.
+            state = max(valid.values(), key=lambda item: (
+                item["elapsed"], sum(item.get("reported", {}).values()),
+            ))
+            if state is valid.get(mirror):
+                gaps.append("repaired from clock mirror")
+            elif valid.get(mirror) != state:
+                gaps.append("repaired from checkpoint")
+        else:
+            state = origin
+            gaps.append("rebuilt from dispatch; phases lost")
     now, ticks, boot = _sample()
-    wall = now - state["last"]
-    delta = ticks - state["last_ticks"] if boot and boot == state["last_boot"] else wall
-    if not boot:
-        state["gap"] = "boot unknown; using wall time"
-    elif delta < 0 or delta - wall > 120:
-        state["gap"] = "clock rollback; elapsed uncertain"
-    elapsed = max(state["elapsed"] + max(0, delta), now - state["start"])
+    elapsed = max(0, now - dispatch["start"])
+    for source in sources:
+        if source.get("gap"):
+            gaps.append(source["gap"])
+        wall = now - source["last"]
+        delta = (
+            ticks - source["last_ticks"]
+            if boot and boot == source["last_boot"] else wall
+        )
+        if not boot:
+            gaps.append("boot unknown; using wall time")
+        if delta < 0 or delta - wall > 120:
+            gaps.append("clock rollback; elapsed uncertain")
+        elapsed = max(elapsed, source["elapsed"] + max(0, delta))
+    if gaps:
+        parts = (part for gap in gaps for part in gap.split("; "))
+        state["gap"] = "; ".join(dict.fromkeys(parts))
     state.update(last=now, last_ticks=ticks, last_boot=boot, elapsed=elapsed)
     return state
 
@@ -293,12 +423,13 @@ def _record(state: dict, values: list[str]) -> None:
     for item in values:
         key, _, raw = item.partition("=")
         if (key not in (*PHASES, "focused") or key in seen or not raw.isdecimal()
+                or len(raw) > 20
                 or not reported.get(key, 0) <= int(raw) <= state["elapsed"]):
-            raise ValueError(f"Invalid or decreasing phase seconds: {key}")
+            raise PhaseError(f"Invalid or decreasing phase seconds: {key}")
         seen.add(key)
         reported[key] = int(raw)
     if sum(reported.get(k, 0) for k in PHASES) > state["elapsed"]:
-        raise ValueError("Phase totals exceed elapsed time; remove overlap")
+        raise PhaseError("Phase totals exceed elapsed time; remove overlap")
 
 
 def _dispatch(root: Path, directory: Path, scope: str) -> tuple[Path, dict]:
@@ -325,6 +456,43 @@ def snapshot(root: Path, scope: str = "") -> str:
         return summary
     except Exception:  # A broken timing source must not block a wake or focused check.
         return "Round timing unavailable; check root, scope and status"
+
+
+def _first_notice(folder: Path, stage: str, alerts: dict[str, int]) -> bool:
+    """Compare unrounded seconds: each metric's denominator is pinned at dispatch."""
+    path = folder / "noticed-stage"
+    try:
+        fd = os.open(folder / "notice.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen = json.loads(path.read_text()) if path.exists() else {}
+            prior = seen.setdefault(stage, {})
+            increased = {
+                key: value for key, value in alerts.items()
+                if key not in prior or value >= 2 * prior[key]
+            }
+            if not increased:
+                return False
+            prior.update(increased)
+            _save(path, seen)
+            return True
+    except Exception:  # A broken notice store must not block a qualification claim.
+        return False
+
+
+def anomaly_notice(root: Path, scope: str, stage: str) -> str:
+    """Only a runner callback consumes a stage notice, never a status or wake."""
+    try:
+        directory = STORE / digest(str(root))
+        folder, dispatch = _dispatch(root, directory, scope)
+        alerts = {}
+        summary = _summary(_advance(folder, dispatch), alerts)
+        if (alerts and _dispatch(root, directory, scope)[1] == dispatch
+                and _first_notice(folder, stage, alerts)):
+            return summary
+    except Exception:  # Timing cannot change tool admission.
+        return ""
+    return ""
 
 
 def _frozen(folder: Path, state: dict) -> dict:
@@ -404,7 +572,7 @@ def inspect_round(
     root: Path, stage: str = "", command: str = "", owner: str = "",
     *, repair: str = "", retry: Path | None = None, transfer: str = "",
     close: str = "", scope: str = "", record: str = "",
-    seconds: list[str] | None = None,
+    seconds: list[str] | None = None, denied_stage: str = "", outcome: str = "",
 ) -> str:
     """Return clock status or atomically reserve one qualification stage."""
     directory = STORE / digest(str(root))
@@ -422,29 +590,43 @@ def inspect_round(
             ) from error
         if any(name and name != dispatch["id"] for name in (repair, record, close)):
             raise ValueError("Wrong active round ID")
+        if outcome and (not close or outcome not in {"completed", "abandoned"}):
+            raise ValueError("Use completed or abandoned only on close")
+        alerts = {}
         try:
             state = _advance(folder, dispatch, repair=bool(repair))
             if record:
                 _record(state, seconds or [])
-            summary = _summary(state)
+            summary = _summary(state, alerts)
             _save(folder / "checkpoint.json", state)
             _save(folder / "clock.json", state)
+        except PhaseError:
+            raise
         except Exception as error:
             # Only telemetry failed. Admission still needs the verified dispatch,
             # frozen marker, owner, clean candidate and unspent claim below.
             if not (stage or retry or transfer or close):
                 raise ValueError(f"Check timing and repair ID: {error}") from error
             state = dict(dispatch, elapsed=None, gap="timing unavailable")
+            alerts.clear()
             summary = f'{dispatch["id"]}: timing unavailable'
             if not close:
                 summary += "; verify and repair ID"
         if close:
+            if outcome:
+                state["outcome"] = outcome
             _save(folder / "closed.json", state)
             _active(directory, scope).unlink()
             return f"Closed {summary}. No qualification result implied"
+        notice_stage = stage or denied_stage
+        repeated = bool(notice_stage and alerts
+                        and not _first_notice(folder, notice_stage, alerts))
+        if repeated:
+            summary = f'{state["kind"]} {state["id"]}: elapsed {state["elapsed"]}s wall'
         if stage or retry or transfer:
             if dispatch["kind"] != "qualification":
-                raise ValueError(f"{summary}. Iteration permits focused checks only")
+                raise ValueError(f"{summary}. Iteration permits focused checks only; "
+                                 "freeze a reviewed candidate for qualification")
             try:
                 if transfer:
                     if dispatch["id"] != transfer or not owner:
@@ -459,7 +641,7 @@ def inspect_round(
                     _claim(folder, dispatch, stage, command, owner)
             except (ValueError, OSError, KeyError, TypeError) as error:
                 raise ValueError(f"{summary}. {error}") from error
-        return summary
+        return "" if repeated and stage else summary
 
 
 def main() -> None:
@@ -479,7 +661,9 @@ def main() -> None:
     report.add_argument("name")
     report.add_argument("seconds", nargs="+", metavar="PHASE=SECONDS")
     action.add_parser("repair").add_argument("name")
-    action.add_parser("close").add_argument("name")
+    finish = action.add_parser("close")
+    finish.add_argument("name")
+    finish.add_argument("--outcome", choices=("completed", "abandoned"), default="")
     action.add_parser("retry").add_argument("receipt", type=Path)
     transfer = action.add_parser("reassign")
     transfer.add_argument("name")
@@ -509,6 +693,7 @@ def main() -> None:
             close = args.name if args.action == "close" else ""
             print(inspect_round(
                 root, repair=repair, retry=retry, close=close, scope=args.scope,
+                outcome=args.outcome if close else "",
             ))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
         parser.error(str(e))

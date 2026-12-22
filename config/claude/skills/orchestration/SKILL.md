@@ -9,11 +9,13 @@ Use when I ask you to orchestrate. Project instructions own branches, releases a
 
 ## Round timing
 
-Treat project times for fixes, features, focused checks, reviews and qualification as expectations, never caps. No global defaults. Use comparable boundaries. Record assignment, first stable diff, review and handoff. Count parallel time once
+Treat project times for fixes, features, focused checks, reviews and qualification as expectations, never caps. No global defaults. Use comparable boundaries. Record assignment, first stable diff, review and handoff. Include queues, edits and focused checks. Count parallel time once
 
 After clearance, run one qualification per frozen candidate. Name its owner and next check. A checkpoint or timeout never qualifies a change
 
-Never reset time on retry, restart, reassignment or compaction. Never stop or refuse work for elapsed time alone. On a slowdown, compare with the project baseline or history. Break down queue, edits, builds, tests, review and reruns. Fix the cause and measure again. For a large anomaly, record whether a stronger authorized agent would help and why. No automatic escalation. Respect holds and resource controls
+Never reset time on retry, restart, reassignment or compaction. Never stop or refuse work for elapsed time alone. On a slowdown, compare with the project baseline or history. Break down queue, edits, builds, tests, review and reruns. Report gaps and next action. Fix the cause and measure again
+
+For a large anomaly, record whether a stronger authorized agent would help and why. No automatic escalation. Respect resource caps and holds
 
 ## Roles
 

@@ -132,12 +132,23 @@ class CopilotBlockingWaitTest(unittest.TestCase):
                 toolName="bash", toolArgs={"command": "cargo build"}, **fields,
             )
             self.assertNotIn("permissionDecision", output)
-            self.assertIn("ANOMALY fix", output["additionalContext"])
+            self.assertEqual("ANOMALY fix" in output.get("additionalContext", ""),
+                             not fields)
+            again = self.hook(
+                toolName="bash", toolArgs={"command": "cargo build -p app"}, **fields,
+            )
+            self.assertNotIn("additionalContext", again)
             denial = self.hook(
                 toolName="bash", toolArgs={"command": "docker build ."}, **fields,
             )
             self.assertEqual(denial["permissionDecision"], "deny")
-            self.assertIn("ANOMALY fix", denial["permissionDecisionReason"])
+            self.assertEqual("ANOMALY fix" in denial["permissionDecisionReason"],
+                             not fields)
+            repeated = self.hook(
+                toolName="bash", toolArgs={"command": "docker build ."}, **fields,
+            )
+            self.assertEqual(repeated["permissionDecision"], "deny")
+            self.assertNotIn("ANOMALY", repeated["permissionDecisionReason"])
 
     def test_round_checks_cover_native_and_nested_shell(self) -> None:
         """Async changes waiting, not the cost of an unfiltered launch."""
