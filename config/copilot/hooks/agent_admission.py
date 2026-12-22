@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,7 @@ SUBAGENT_TERMINAL = {"subagent.completed", "subagent.failed"}
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 OWNER_LOOKUP_MAX_AGE_S = 60
 WRITE_REQUEST_LOOKBACK_BYTES = 64 * 1024
+SUBAGENT_SCAN_BYTES = 64 * TRANSCRIPT_TAIL_BYTES
 DESKTOP_TRANSCRIPT_BYTES = 8 * TRANSCRIPT_TAIL_BYTES
 DESKTOP_SCAN_BUDGET_S = 2
 DesktopStatus = tuple[float, dict[str, float], frozenset[str]]
@@ -39,6 +41,12 @@ DESKTOP_FOLDER_REJECTION = {
     "code": "failure",
     "message": "create_session workspace_type must be 'worktree' or 'branch', got 'folder'",
 }
+DESKTOP_PROJECT_REJECTION = "Project '{}' was not found"
+DESKTOP_REJECTED_CALL = (
+    "tool.execution_start", "external_tool.requested", "tool.execution_complete",
+)
+DESKTOP_REJECTION_SCAN_BYTES = 64 * TRANSCRIPT_TAIL_BYTES
+DESKTOP_REJECTION_LOOKBACK_BYTES = 64 * 1024
 
 
 def call_id(event: dict) -> str:
@@ -84,7 +92,7 @@ def transcript_window(slot: dict, *, around_write: bool = False) -> tuple[bytes,
             if around_write:
                 # The host logs the parent request before the admission hook.
                 start = max(0, offset - WRITE_REQUEST_LOOKBACK_BYTES)
-                end = min(info.st_size, offset + TRANSCRIPT_TAIL_BYTES)
+                end = min(info.st_size, offset + SUBAGENT_SCAN_BYTES)
             else:
                 start = max(offset, info.st_size - TRANSCRIPT_TAIL_BYTES)
                 end = info.st_size
@@ -104,111 +112,256 @@ def transcript_window(slot: dict, *, around_write: bool = False) -> tuple[bytes,
     return b"", (tail if aligned else tail.partition(b"\n")[2])
 
 
-def is_single_write(data: dict, call: str, agent: str) -> bool:
-    """Reject ambiguous attribution when an assistant message dispatches a batch."""
+def write_request(data: dict, call: str, agent: str) -> dict | None:
+    """Select the exact invocation, not the first tool of a parallel batch."""
     tools = data.get("toolRequests")
-    if not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], dict):
-        return False
-    tool = tools[0]
-    args = tool.get("arguments")
-    return (
-        tool.get("name") == "write_agent" and tool.get("toolCallId") == call
-        and isinstance(args, dict) and (args.get("agent_id") or args.get("agentId")) == agent
-    )
+    if not isinstance(tools, list) or not all(
+        isinstance(t, dict) and t.get("toolCallId") for t in tools
+    ):
+        return None
+    matching = [t for t in tools if t["toolCallId"] == call]
+    if len(matching) != 1 or matching[0].get("name") != "write_agent":
+        return None
+    args = matching[0].get("arguments")
+    if (not isinstance(args, dict)
+            or (args.get("agent_id") or args.get("agentId")) != agent):
+        return None
+    # Delivery names the assistant message, not the individual invocation.
+    for other in tools:
+        if other is matching[0] or other.get("name") != "write_agent":
+            continue
+        peer = other.get("arguments")
+        if (not isinstance(peer, dict)
+                or (peer.get("agent_id") or peer.get("agentId")) == agent):
+            return None
+    return args
 
 
-def resumed_write_terminal(slot: dict) -> bool:
-    """Match the dispatch, consumed input, final reply and host notice."""
-    agent = slot.get("agent")
-    if not agent or not slot.get("position") or not slot.get("call"):
+def steering_origin(
+    slot: dict, steering: dict, scan: dict, deadline: float,
+) -> str | None:
+    """Resume a bounded backwards search for the receiving task's initial input."""
+    task = steering.get("parentAgentTaskId")
+    if not isinstance(task, str) or not task:
+        raise ValueError("No receiving task")
+    position = slot["position"]
+    agent = slot["agent"]
+    end = scan.get("back", position["offset"])
+    limit = max(0, end - SUBAGENT_SCAN_BYTES)
+    with transcript_path(slot["owner"]).open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_dev, info.st_ino) != (position["device"], position["inode"]):
+            raise ValueError("Replaced transcript")
+        while end > limit and time.monotonic() < deadline:
+            start = max(limit, end - TRANSCRIPT_TAIL_BYTES)
+            stream.seek(start)
+            chunk = stream.read(end - start)
+            # Re-read a split line on the next page. For a single large
+            # record extend only to its start, never skip an input.
+            while start and b"\n" not in chunk[:-1]:
+                if start <= limit or time.monotonic() >= deadline:
+                    scan["back"] = end
+                    return None
+                earlier = max(limit, start - TRANSCRIPT_TAIL_BYTES)
+                stream.seek(earlier)
+                chunk = stream.read(start - earlier) + chunk
+                start = earlier
+            if start:
+                chunk = chunk.partition(b"\n")[2]
+            end -= len(chunk)
+            for line in reversed(chunk.splitlines()):
+                if b'"user.message"' not in line or agent.encode() not in line:
+                    continue
+                event = json.loads(line)
+                if event.get("type") != "user.message" or event.get("agentId") != agent:
+                    continue
+                data = event["data"]
+                if data.get("hasSubmittedTask") is not True:
+                    continue
+                if data.get("parentAgentTaskId") != task:
+                    if (data.get("delivery") == "idle" and data.get("interactionId")
+                            and data["interactionId"] != steering["interactionId"]):
+                        raise ValueError("Superseded turn")
+                    continue
+                if (data.get("interactionId") != steering["interactionId"]
+                        or data.get("source") != steering["source"]):
+                    raise ValueError("Different interaction or sender")
+                if data.get("delivery") == "steering":
+                    continue
+                if data.get("delivery") != "idle" or not data.get("messageId"):
+                    raise ValueError("Ambiguous task origin")
+                scan.pop("back", None)
+                return data["messageId"]
+    if not end:
+        raise ValueError("No matching task origin")
+    scan["back"] = end
+    return None
+
+
+def _write_event(
+    slot: dict, scan: dict, event: dict, before: bool, deadline: float,
+) -> bool | None:
+    """Return True for terminal proof, None to resume an incomplete origin scan."""
+    kind, observed = event.get("type"), event.get("agentId")
+    data = event["data"]
+    agent = slot["agent"]
+    if kind == "assistant.message" and observed is None:
+        args = write_request(data, slot["call"], agent)
+        if args is not None:
+            if scan.get("request") or not before:
+                raise ValueError("Ambiguous write request")
+            scan["request"] = data.get("messageId")
+            text = args.get("message")
+            if isinstance(text, str) and text:
+                scan["text_hash"] = hashlib.sha256(text.encode()).hexdigest()
+    if before or not scan.get("request"):
         return False
-    sender = f"agent-{slot['owner'].removeprefix('copilot-')}"
-    request = interaction = message = reply = None
-    unphased = None
-    prefix, tail = transcript_window(slot, around_write=True)
-    first_post_admission = prefix.count(b"\n")
-    for index, line in enumerate((prefix + tail).split(b"\n")[:-1]):
-        try:
-            record = json.loads(line)
-        except (ValueError, UnicodeError):
-            return False
-        data = record.get("data") if isinstance(record, dict) else None
-        if not isinstance(data, dict):
-            continue
-        kind, observed = record.get("type"), record.get("agentId")
-        if (kind == "assistant.message" and observed is None
-                and is_single_write(data, slot["call"], agent)):
-            request = data.get("messageId")
-        if index < first_post_admission:
-            continue
-        if (request and kind == "tool.execution_complete" and observed is None
-                and data.get("toolCallId") == slot["call"] and data.get("success") is True):
-            interaction = data.get("interactionId")
-        if (interaction and observed == agent
-                and data.get("interactionId") == interaction):
-            if (kind == "user.message" and data.get("source") == sender
-                    and data.get("causalDependencies") == [request]):
-                message = data.get("messageId")
-                reply = unphased = None
-            elif (message and kind == "assistant.message"
-                    and data.get("originatingMessageId") == message
-                    and data.get("toolRequests") == []):
-                if data.get("phase") == "final_answer":
-                    reply = data.get("messageId")
-                elif ("phase" not in data and record.get("id")
-                      and data.get("turnId") is not None):
-                    unphased = (record["id"], data["turnId"], data.get("messageId"))
-        if (unphased and observed == agent and kind == "assistant.turn_end"
-                and (record.get("parentId"), data.get("turnId")) == unphased[:2]):
-            reply = unphased[2]
-            unphased = None
-        if (reply and kind == "system.notification" and observed is None
-                and data.get("causalDependencies") == [reply]):
-            notice = data.get("kind")
-            if isinstance(notice, dict) and notice.get("type") == "agent_idle":
-                return notice.get("agentId") == agent
+    if (kind == "tool.execution_complete" and observed is None
+            and data.get("toolCallId") == slot["call"]):
+        if scan.get("accepted") or data.get("success") is not True:
+            raise ValueError("Ambiguous acceptance")
+        scan["accepted"] = data.get("interactionId")
+    if (observed == agent and kind == "user.message"
+            and data.get("causalDependencies") == [scan["request"]]):
+        sender = f"agent-{slot['owner'].removeprefix('copilot-')}"
+        if (not scan.get("accepted") or scan.get("message")
+                or data.get("source") != sender or not data.get("messageId")
+                or not data.get("interactionId")):
+            raise ValueError("Ambiguous delivery")
+        origin = data["messageId"]
+        if "delivery" in data:
+            text = data.get("content")
+            if data.get("hasSubmittedTask") is not True or not isinstance(text, str):
+                raise ValueError("No submitted input")
+            if hashlib.sha256(text.encode()).hexdigest() != scan.get("text_hash"):
+                raise ValueError("No matching submitted input")
+            if data["delivery"] == "steering":
+                origin = steering_origin(slot, data, scan, deadline)
+                if not origin:
+                    return None
+            elif (data["delivery"] != "idle"
+                  or data["interactionId"] != scan["accepted"]):
+                raise ValueError("Wrong interaction")
+            scan["confirmed"] = True
+        elif data["interactionId"] != scan["accepted"]:
+            raise ValueError("Wrong legacy interaction")
+        scan.update(message=data["messageId"], origin=origin,
+                    interaction=data["interactionId"])
+    if (scan.get("message") and observed == agent and kind == "assistant.message"
+            and data.get("interactionId") == scan["interaction"]
+            and data.get("originatingMessageId") in (scan["message"], scan["origin"])
+            and data.get("toolRequests") == []):
+        if data.get("phase") == "final_answer":
+            scan["reply"] = data.get("messageId")
+        elif "phase" not in data and event.get("id") and data.get("turnId") is not None:
+            scan["pending"] = [event["id"], data["turnId"], data.get("messageId")]
+    if (scan.get("pending") and observed == agent and kind == "assistant.turn_end"
+            and [event.get("parentId"), data.get("turnId")] == scan["pending"][:2]):
+        scan["reply"] = scan.pop("pending")[2]
+    if (scan.get("reply") and kind == "system.notification" and observed is None
+            and data.get("causalDependencies") == [scan["reply"]]):
+        notice = data.get("kind")
+        return (isinstance(notice, dict) and notice.get("type") == "agent_idle"
+                and notice.get("agentId") == agent)
     return False
 
 
-def terminal(slot: dict) -> bool:
-    """Require a start and a terminal event for the same call and agent."""
-    if slot.get("task") in SESSION_DISPATCH or not slot.get("call"):
+def _native_terminal(slot: dict, scan: dict, event: dict, tool: str) -> bool:
+    """A native terminal record counts only after a matching agent start."""
+    data = event["data"]
+    if data.get("toolCallId") != slot["call"]:
         return False
-    agent = None
-    state = None
-    has_execution_start = bool(slot.get("position"))
+    kind = event.get("type")
+    if kind == "tool.execution_start" and data.get("toolName") == tool:
+        scan["started"] = True
+    if not scan["started"] or kind not in SUBAGENT_TERMINAL | {"subagent.started"}:
+        return False
+    observed = event.get("agentId")
+    expected = slot.get("agent") or slot.get("runtime_agent")
+    if (not isinstance(observed, str) or not observed
+            or expected and observed != expected):
+        raise ValueError("Conflicting native agent identity")
+    if kind == "subagent.started":
+        slot["runtime_agent"] = observed
+        return False
+    return observed == slot.get("runtime_agent")
+
+
+def terminal(
+    slot: dict, delivered: set[tuple[str, str]] | None = None,
+    *, deadline: float | None = None,
+) -> bool:
+    """Advance a pinned cursor, keeping delivery distinct from slot release.
+
+    A busy transcript can grow by more than one scan window per turn. Resume
+    only at complete records. Persist identifiers, not transcript content.
+    """
+    position = slot.get("position")
+    if (slot.get("task") in SESSION_DISPATCH or not slot.get("call")
+            or not isinstance(position, dict)):
+        return False
+    if deadline is None:
+        deadline = time.monotonic() + DESKTOP_SCAN_BUDGET_S
+    if time.monotonic() >= deadline:
+        return False
     tool = "task" if slot["task"] == "Agent" else slot["task"]
-    _, tail = transcript_window(slot)
-    for line in tail.split(b"\n")[:-1]:
-        try:
-            record = json.loads(line)
-        except (ValueError, UnicodeError):
-            return False
-        data = record.get("data") if isinstance(record, dict) else None
-        if not isinstance(data, dict) or data.get("toolCallId") != slot["call"]:
-            continue
-        kind, observed = record.get("type"), record.get("agentId")
-        if kind == "tool.execution_start" and data.get("toolName") == tool:
-            has_execution_start = True
-        if not has_execution_start:
-            continue
-        if kind != "subagent.started" and kind not in SUBAGENT_TERMINAL:
-            continue
-        if not isinstance(observed, str) or not observed or (
-            slot.get("agent") and observed != slot["agent"]
-        ):
-            return False
-        if kind == "subagent.started":
-            if agent and agent != observed:
+    write = tool == "write_agent" and slot.get("agent") and bool(position)
+    offset = position.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        return False
+    scan = dict(slot.get("native_scan", {}))
+    call = slot["call"].encode()
+    agent = (slot.get("agent") or "").encode()
+    try:
+        with transcript_path(slot["owner"]).open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            identity = [info.st_dev, info.st_ino]
+            if (position and [position.get("device"), position.get("inode")] != identity
+                    or scan.get("file", identity) != identity or offset > info.st_size):
                 return False
-            agent, state = observed, kind
-        elif observed == agent and kind in SUBAGENT_TERMINAL:
-            state = kind
-    if agent:
-        slot["runtime_agent"] = agent
-    return state in SUBAGENT_TERMINAL or (
-        tool == "write_agent" and resumed_write_terminal(slot)
-    )
+            if not scan:
+                start = max(0, offset - WRITE_REQUEST_LOOKBACK_BYTES)
+                if start:
+                    stream.seek(start - 1)
+                    if stream.read(1) != b"\n":
+                        stream.readline(offset - start)
+                        start = stream.tell()
+                scan.update(file=identity, cursor=start, started=bool(position))
+            if scan["cursor"] > info.st_size:
+                return False
+            stream.seek(scan["cursor"])
+            end = min(info.st_size, scan["cursor"] + SUBAGENT_SCAN_BYTES)
+            while stream.tell() < end:
+                if time.monotonic() >= deadline:
+                    break
+                line = stream.readline(end - stream.tell())
+                if not line.endswith(b"\n"):
+                    break
+                before = stream.tell() <= offset
+                if call in line or (write and (
+                    agent in line and (b'"user.message"' in line
+                                       or b'"assistant.message"' in line
+                                       or b'"assistant.turn_end"' in line)
+                    or b'"agent_idle"' in line
+                )):
+                    event = json.loads(line)
+                    if isinstance(event.get("data"), dict):
+                        if _native_terminal(slot, scan, event, tool):
+                            return True
+                        if write:
+                            finished = _write_event(slot, scan, event, before, deadline)
+                            if finished is None:
+                                break
+                            if finished:
+                                return True
+                scan["cursor"] = stream.tell()
+            slot["native_scan"] = scan
+            if (scan["cursor"] == info.st_size and scan.get("confirmed")
+                    and delivered is not None):
+                delivered.add((slot["owner"], slot["call"]))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return False
 
 
 def desktop_records(session: str, limit: int) -> bytes:
@@ -395,9 +548,136 @@ def child_proof(slot: dict, runtime: str, message: str, *, deadline: float = 0.0
     return proof
 
 
+def json_identical(left: object, right: object) -> bool:
+    """Compare JSON values by type and value: false is not 0, and 1 is not 1.0."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(json_identical(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(map(json_identical, left, right))
+    return left == right
+
+
+def desktop_call_records(slot: dict, raw: bytes) -> list[tuple[str, dict]] | None:
+    """Root records of the reserved call in complete lines, or None if a matching line is not JSON."""
+    needle, found = slot["call"].encode(), []
+    for line in raw.split(b"\n")[:-1]:
+        if needle not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            return None
+        data = record.get("data") if isinstance(record, dict) else None
+        if not isinstance(data, dict):
+            return None
+        if record.get("agentId") is None and data.get("toolCallId") == slot["call"]:
+            found.append((record.get("type"), data))
+    return found
+
+
+def desktop_rejection_window(
+    slot: dict,
+) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]] | None:
+    """Read bounded call records before and after the saved offset.
+
+    Parse only lines that name the exact call. Unrelated transcript growth must not
+    leave a proven pre-launch rejection charged forever.
+    """
+    position = slot.get("position")
+    if not isinstance(position, dict):
+        return None
+    device, inode, offset = (position.get(name) for name in ("device", "inode", "offset"))
+    if any(type(value) is not int for value in (device, inode, offset)) or offset < 0:
+        return None
+    try:
+        with transcript_path(slot["owner"]).open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (device, inode):
+                return None
+            start = max(0, offset - DESKTOP_REJECTION_LOOKBACK_BYTES)
+            if offset > info.st_size or info.st_size - start > DESKTOP_REJECTION_SCAN_BYTES:
+                return None
+            aligned = True
+            if start:
+                stream.seek(start - 1)
+                aligned = stream.read(1) == b"\n"
+            needle = slot.get("call", "").encode()
+            before, after = [], []
+            line_offset = start
+            if not aligned:
+                line = stream.readline()
+                line_offset += len(line)
+            while line := stream.readline():
+                complete = line.endswith(b"\n")
+                if needle in line:
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        return None
+                    data = record.get("data") if isinstance(record, dict) else None
+                    if not isinstance(data, dict) or data.get("toolCallId") != slot.get("call"):
+                        continue
+                    if record.get("agentId") is not None or not complete:
+                        return None
+                    data = {**data, "_admission_event_at": desktop_time(record)}
+                    pair = (record.get("type"), data)
+                    (before if line_offset < offset else after).append(pair)
+                line_offset += len(line)
+    except FileNotFoundError:
+        return None
+    return before, after
+
+
+def desktop_project_rejection(slot: dict, key: str) -> bool:
+    """Match the host's own lookup failure for the project this call requested.
+
+    The host logs the request once, then fails it before any session exists, so the
+    completion has no result and no receipt. The start may precede the saved offset.
+    The request and the completion must follow it. The ledger key must name this row.
+    """
+    owner, call = slot.get("owner"), slot.get("call")
+    if (slot.get("task") != "create_session" or not isinstance(owner, str) or not isinstance(call, str)
+            or not call or key != f"{owner}:{call}" or not owner.startswith("copilot-")
+            or not SESSION_ID.fullmatch(owner.removeprefix("copilot-"))):
+        return False
+    window = desktop_rejection_window(slot)
+    if window is None:
+        return False
+    before, after = window
+    seen = before + after
+    if tuple(kind for kind, _ in seen) != DESKTOP_REJECTED_CALL or len(after) < 2:
+        reserved_at = slot.get("reserved_at")
+        timestamps = [data.get("_admission_event_at") for _, data in seen]
+        if (
+            len(after) >= 2
+            or type(reserved_at) not in (int, float)
+            or len(timestamps) != len(DESKTOP_REJECTED_CALL)
+            or any(type(value) not in (int, float) for value in timestamps)
+            or min(timestamps) < reserved_at - 10
+            or max(timestamps) > reserved_at + 300
+        ):
+            return False
+    (_, start), (_, request), (_, completion) = seen
+    args = start.get("arguments")
+    project = args.get("project_id") if isinstance(args, dict) else None
+    if type(project) is not str or not SESSION_ID.fullmatch(project):
+        return False
+    error = {"code": "failure", "message": DESKTOP_PROJECT_REJECTION.format(project)}
+    return (
+        start.get("toolName") == "create_session" and request.get("toolName") == "create_session"
+        and request.get("sessionId") == owner.removeprefix("copilot-")
+        and request.get("hasHandler") is True
+        and json_identical(request.get("arguments"), args)
+        and completion.get("success") is False and completion.get("result") is None
+        and json_identical(completion.get("error"), error)
+    )
+
+
 def desktop_terminal(
     slot: dict, snapshots: dict[tuple[str, str], DesktopStatus], reader: str,
-    *, deadline: float = 0.0,
+    *, deadline: float = 0.0, key: str = "",
 ) -> bool:
     if not slot.get("call"):
         return False
@@ -405,6 +685,8 @@ def desktop_terminal(
     if task in SESSION_DISPATCH:
         slot["missing"] = "matching host request and acceptance receipt"
     if task == "create_session":
+        if desktop_project_rejection(slot, key):
+            return True
         events = desktop_call(slot)
         if not events:
             return False
@@ -572,15 +854,18 @@ def copilot_capacity(slots: dict[str, dict]) -> dict[str, dict]:
     return counted
 
 
-def remaining_slots(slots: dict, reader: str | None = None) -> dict:
+def remaining_slots(
+    slots: dict, reader: str | None = None, *,
+    delivered: set[tuple[str, str]] | None = None,
+) -> dict:
     """Reconcile known terminal records; callers own the lock and persistence."""
     snapshots = {}
     deadline = time.monotonic() + DESKTOP_SCAN_BUDGET_S
     return {
         key: slot for key, slot in slots.items()
         if slot["kind"] != "copilot" or key.startswith("worker:") or not (
-            terminal(slot) or desktop_terminal(
-                slot, snapshots, reader or slot["owner"], deadline=deadline,
+            terminal(slot, delivered, deadline=deadline) or desktop_terminal(
+                slot, snapshots, reader or slot["owner"], deadline=deadline, key=key,
             )
         )
     }
@@ -635,13 +920,15 @@ def reserve(event: dict) -> str | None:
         previous = json.dumps(slots)
         if key in slots:
             return "This Copilot request already holds a slot."
-        remaining = remaining_slots(slots, owner)
+        delivered: set[tuple[str, str]] = set()
+        remaining = remaining_slots(slots, owner, delivered=delivered)
         target = args["session_id"] if tool == "send_session_message" else None
         pending = {
             k: v for k, v in remaining.items()
             if (target and v.get("target") == target and not consumed_send(v))
             or (agent and v.get("owner") == owner and v.get("agent") == agent
-                and not v.get("runtime_agent"))
+                and not v.get("runtime_agent")
+                and (owner, v.get("call")) not in delivered)
         }
         if pending:
             refusal = f"Worker {target or agent} already has a queued-turn reservation; delivery is unconfirmed."

@@ -9,7 +9,7 @@ Use when I ask you to orchestrate. Project instructions own branches, releases a
 
 ## Round budgets
 
-Each project sets its own round limits (fix, feature, focused check, fix review, qualification gate) in its instructions, plan or the user's order. No global default numbers apply. Without project limits, agree them with the user when available and record them in the plan; if the user is absent, record provisional limits in the plan, flag them for confirmation and keep rounds bounded. Implementation time runs from assignment to first stable diff (queues, edits and focused checks included); review uses the project's review limit separately
+Use the project's fix, feature, focused check, fix review and qualification limits. No global defaults. Follow project instructions, plan or user order. Agree missing limits with the user. If unavailable, record provisional limits in the plan for confirmation. Keep rounds bounded. For admission use `.agent-rounds.json` or `--limits PATH`. Implementation runs from assignment to first stable diff, queues, edits and focused checks included. Time review separately
 
 After clearance, run one separate qualification round per frozen candidate. Name its owner and due point, and apply the project's gate limit. A checkpoint or timeout never qualifies a change
 

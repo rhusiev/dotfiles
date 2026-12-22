@@ -7,7 +7,7 @@ reads the whole plan file, verified byte for byte. Oversized plans must be
 compacted first with bounded recovery tools
 
 The full-read gate fails open after a few refused batches or an hour. Refusals
-of one parallel batch count once. Internal errors also fail open
+of one parallel batch count once. Round admission is separate from that fallback
 """
 
 from __future__ import annotations
@@ -40,7 +40,6 @@ from plan_gate import (  # noqa: E402
     unread_summary,
 )
 
-ALLOW = 0
 MAX_SYNC_SLEEP_S = 30
 SLEEP_PREFIX = r"(?:^|[;&|()\n])\s*(?:/[\w./-]+/)?sleep"
 SLEEP_INVOCATION = re.compile(SLEEP_PREFIX + r"(?:\s|$)")
@@ -57,11 +56,36 @@ MAX_SYNC_INITIAL_WAIT_S = 300
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 GIT_PUSH = re.compile(r"\bgit(?:\s+-[Cc]\s+\S+)*\s+push\b")
 UNCHECKED_SEPARATOR = re.compile(r";|\|\||\n")
+SHELL_NAMES = {"Bash", "bash", "exec_command", "shell"}
+LAUNCH = re.compile(
+    r"(?:^|[;&|()\n])\s*(?:[\w./~+-]+/)?(?:"
+    r"cargo\s+(?:\+\S+\s+)?(?:test|nextest)|pytest|py\.test|go\s+test|"
+    r"make\s+(?:test|ci|check-all)|node\s+--test|"
+    r"(?:docker|podman|buildah)\s+(?:\w+\s+)?(?:build|bud)|"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|(?:npx\s+)?playwright|"
+    r"python[\d.]*\s+(?:-\w+\s+)*-m\s+(?:pytest|playwright)|jest|vitest)\b",
+)
+
+
+def shell_text(event: dict) -> str:
+    """Skip complete heredoc bodies, not sibling commands on the header."""
+    if event.get("tool_name", "").removeprefix("functions.") not in SHELL_NAMES:
+        return ""
+    args = event.get("tool_input") or {}
+    command = args.get("command") or args.get("cmd") or ""
+    if not isinstance(command, str):
+        return ""
+    if "<<" not in command:
+        return command
+    from agent_caps import without_literal_heredoc
+
+    return without_literal_heredoc(command, quoted_only=False)
 
 
 def has_blocking_sleep(event: dict) -> bool:
     """Check literal shell patterns, not shell syntax or execution semantics."""
-    if event.get("tool_name") != "Bash":
+    command = shell_text(event)
+    if not command:
         return False
     args = event.get("tool_input") or {}
     if event.get("_copilot_native_bash"):
@@ -69,7 +93,6 @@ def has_blocking_sleep(event: dict) -> bool:
             return False
     elif args.get("run_in_background") is True:
         return False
-    command = args.get("command", "")
     for loop in POLLING_LOOP.finditer(command):
         if SLEEP_INVOCATION.search(loop["body"]):
             return True
@@ -110,9 +133,7 @@ def long_wait_reason() -> str:
 
 def has_unchecked_push(event: dict) -> bool:
     """A git push that runs even when an earlier command in the call failed."""
-    if event.get("tool_name") != "Bash":
-        return False
-    command = QUOTED.sub("''", (event.get("tool_input") or {}).get("command", ""))
+    command = QUOTED.sub("''", shell_text(event))
     push = GIT_PUSH.search(command)
     return bool(push and UNCHECKED_SEPARATOR.search(command[: push.start()]))
 
@@ -187,15 +208,46 @@ def denial_reason(gate: dict) -> str:
 
 
 def pre_tool_refusal(event: dict) -> str | None:
-    """Apply the shared plan, wait and push gates."""
+    """Keep wait and push refusals ahead of one-shot qualification claims."""
     if has_unchecked_push(event):
         return unchecked_push_reason()
     if has_long_wait(event):
         return long_wait_reason()
     if has_blocking_sleep(event):
         return blocking_sleep_reason(event)
-    if event.get("agent_id"):
+    if not event.get("agent_id"):
+        try:
+            reason = plan_refusal(event)
+        except Exception as error:
+            print(f"PLAN UNGUARDED: {type(error).__name__}", file=sys.stderr)
+        else:
+            if reason:
+                return reason
+    return round_refusal(event)
+
+
+def round_refusal(event: dict) -> str | None:
+    """Keep launch errors outside the plan's fail-open exception boundary."""
+    command = shell_text(event)
+    if not command:
         return None
+    try:
+        from round_guard import refusal
+
+        return refusal(event, command, original=(
+            event["tool_input"].get("command") or event["tool_input"].get("cmd")
+        ))
+    except Exception as error:
+        if LAUNCH.search(command):
+            return (
+                f"ROUND: check failed ({type(error).__name__}). "
+                "Inspect round_clock.py status and repair before launch"
+            )
+        return None
+
+
+def plan_refusal(event: dict) -> str | None:
+    """Apply only the main session's recoverable plan gate."""
     session_id = event.get("session_id", "")
     gate = load_gate(session_id)
     if gate is None or "plan" not in gate:
@@ -249,13 +301,18 @@ def pre_tool_refusal(event: dict) -> str | None:
 def main() -> None:
     """Allow or deny one tool call based on the shared gates."""
     event = json.load(sys.stdin)
-    refusal = pre_tool_refusal(event)
+    try:
+        refusal = pre_tool_refusal(event)
+    except Exception as error:
+        print(f"PRE-TOOL UNGUARDED: {type(error).__name__}", file=sys.stderr)
+        args = event.get("tool_input") if isinstance(event, dict) else None
+        if not isinstance(args, dict):
+            return
+        refusal = round_refusal(event)
     if refusal:
         deny(refusal)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except BaseException:  # noqa: BLE001 - a broken gate must never block work
-        sys.exit(ALLOW)
+    main()
+    sys.exit(0)

@@ -24,6 +24,22 @@ CONFIG = HOOK.parents[2]
 class HereDocumentTest(unittest.TestCase):
     """Keep shell data and shell commands separate in the admission check."""
 
+    def test_round_records_are_readable_but_not_directly_editable(self) -> None:
+        target = agent_caps.USER_HOME / ".local/state/ai-rounds/project/q/frozen.json"
+        for name, args in (
+            ("Edit", {"file_path": str(target)}),
+            ("apply_patch", f"*** Update File: {target}\n"),
+            ("Bash", {"command": f"env -u X sudo -u user command -p rm {target}"}),
+            ("Bash", {"command": f"echo forged > {target}"}),
+        ):
+            with self.subTest(name=name, args=args):
+                event = {"tool_name": name, "tool_input": args}
+                refusal = agent_caps.tool_refusal(event)
+                self.assertIn("protected", refusal)
+        self.assertIsNone(agent_caps.tool_refusal({
+            "tool_name": "Bash", "tool_input": {"command": f"cat {target}"},
+        }))
+
     def test_quoted_data_can_mention_the_ledger(self) -> None:
         with mock.patch.object(agent_caps, "SLOTS", Path("/fixture-slots.json")):
             for header, delimiter in (
@@ -40,6 +56,18 @@ class HereDocumentTest(unittest.TestCase):
                         },
                     }
                     self.assertIsNone(agent_caps.tool_refusal(event))
+
+    def test_redirected_prose_does_not_launch_an_agent(self) -> None:
+        event = {"tool_name": "Bash", "tool_input": {
+            "command": "cat <<'EOF' > notes.md\nclaude -p hello\nEOF",
+        }}
+        self.assertIsNone(agent_caps.tool_refusal(event))
+        for command in (
+            "bash <<'EOF'\nclaude -p hello\nEOF",
+            "cat <<'EOF' > notes.md\nsafe\nEOF\nclaude -p hello",
+        ):
+            event["tool_input"]["command"] = command
+            self.assertIsNotNone(agent_caps.tool_refusal(event))
 
     def test_write_after_heredoc_is_still_refused(self) -> None:
         with mock.patch.object(agent_caps, "SLOTS", Path("/fixture-slots.json")):

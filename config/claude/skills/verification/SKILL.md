@@ -9,7 +9,11 @@ Run only the smallest targeted check (specific case, module or boundary test, ne
 
 Map the diff to callers, shared fixtures, generated inputs, wire consumers and affected modes. Name exact cases and expected counts before launch. Compare actual identities and outcomes. Unknown impact, empty results or unexpected skips need investigation, not a pass or an automatic full run
 
-Make all tests Sans-I/O by default (including fixtures and helpers): feed the real core bytes, events, seeds and virtual time, and assert outputs and requested effects. Allow real I/O (filesystem, clock, sleep, network, process, device or browser) only for an isolated witness proven to exercise an unavoidable real I/O interface that a fake cannot reproduce; move all permutations into Sans-I/O tests. Audit isolation before batching. Compare runner and test-body clocks before rewriting slow code
+Default all tests, fixtures and helpers to Sans-I/O. Feed the real core bytes, events, seeds and virtual time. Assert outputs and requested effects
+
+Allow real filesystem, clock, sleep, network, process, device or browser I/O only in an isolated witness proven to exercise an unavoidable interface a fake cannot reproduce. Name that interface in the test. Move all permutations into Sans-I/O tests. Audit isolation before batching. Compare runner and test-body clocks before rewriting slow code
+
+Configure the project gate, not a global edit scanner. Lint resolved APIs and dependencies, including test helpers. Where supported, run an import-free core on a target without host capabilities. Verify each unavoidable interface, exact case and exception against independently reviewed source revisions. Reject missing or stale evidence. Set timing limits per project
 
 When building containers or provisioned test environments, place pinned dependencies, tools and browsers in layers before volatile source so edits never rebuild them; reuse compatible caches and mount changed test files read-only where supported. Rebuild changed embedded assets and their consumers before testing them. Measure queue, compiler units, cache misses, process starts, waits and execution separately
 

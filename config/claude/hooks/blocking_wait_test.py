@@ -85,6 +85,90 @@ class BlockingWaitTest(unittest.TestCase):
             "permissionDecision"), "deny")
         self.assertEqual(self.hook("sleep 30", agent_id="worker"), {})
 
+    def test_iteration_regressions(self) -> None:
+        """A quick label does not narrow a full lane."""
+        for command in (
+            "cargo nextest run -p application",
+            "podman build -t dev .",
+            "pytest",
+        ):
+            with self.subTest(command=command):
+                out = self.hook(command, agent_id="worker")
+                self.assertEqual(out.get("permissionDecision"), "deny")
+                self.assertIn("ROUND", out["permissionDecisionReason"])
+        self.assertEqual(self.hook("sleep 480; tail build.log", agent_id="worker").get(
+            "permissionDecision"), "deny")
+        self.assertEqual(self.hook("cargo test -p app restart -- --exact"), {})
+
+    def test_nested_polling_and_codex_command_shapes(self) -> None:
+        for cmd in ("while ready; do sleep 2; done", "until ready; do sleep 1; done",
+                    "sleep 480; tail log", "false; git push"):
+            with self.subTest(cmd=cmd):
+                for name in ("exec_command", "functions.exec_command"):
+                    self.assertEqual(self.decision(
+                        tool_name=name, tool_input={"cmd": cmd}, agent_id="worker",
+                    ), "deny")
+        self.assertEqual(self.decision(
+            _copilot_native_bash=True, agent_id="worker",
+            tool_input={"command": "build", "initial_wait": 301},
+        ), "deny")
+
+    def test_heredoc_body_is_not_a_shell_launch(self) -> None:
+        for header in ("cat <<EOF", "cat >note <<EOF", "python3 - <<EOF"):
+            command = f"{header}\nIt's ready to go. Don't make a node.\npytest\nEOF"
+            self.assertEqual(self.hook(command), {})
+            result = self.hook(command + "\npytest")
+            self.assertEqual(result["permissionDecision"], "deny")
+        self.assertEqual(self.hook("echo don't make node go"), {})
+
+    def test_heredoc_redirections_and_commands_on_the_header(self) -> None:
+        for header in (
+            "cat <<EOF > README.md", "cat <<'EOF' > README.md",
+            "cat <<EOF > note", "cat <<'EOF' > note", r"cat <<\EOF >note",
+            'cat <<"EOF" | tee note', "cat <<-EOF >>note # comment",
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(self.hook(f"{header}\nRun:\npytest\nEOF"), {})
+        for command in (
+            "cat <<'EOF' > note && pytest\nhi\nEOF",
+            "cat <<'EOF' > README.md && pytest\nhi\nEOF",
+            "cat <<EOF | pytest\nhi\nEOF",
+            "cat <<EOF > note\nhi\nEOF\npytest",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(tool_input={"command": command}), "deny")
+
+    def test_fake_heredoc_does_not_hide_guards(self) -> None:
+        for command in (
+            "# <<EOF\ncargo test", "# <<EOF\nsleep 600",
+            "# <<EOF\nfalse; git push origin main", "# <<EOF\nfalse; git push",
+            "echo ok # <<EOF\ncargo test\nEOF", "cat <<EOF\ncargo test",
+            "echo 'text <<EOF'\nsleep 600\nEOF",
+            'echo "text <<EOF"\npytest\nEOF', "echo <<<EOF\npytest\nEOF",
+            "printf 'text <<EOF\n' && pytest\nEOF",
+            'printf "line\n<<EOF\n" && cargo test\nEOF',
+            "x=$((1 << 4))\npytest\n4", "x=$((1<<x))\nsleep 600\nx",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(tool_input={"command": command}), "deny")
+
+    def test_shell_heredocs_are_scripts_not_prose(self) -> None:
+        for command in (
+            "bash <<EOF\ncargo test\nEOF", "sh <<'EOF'\npytest\nEOF",
+            "/bin/bash -s <<'SCRIPT'\npytest\nSCRIPT",
+            "env CI=1 bash <<EOF\ncargo test\nEOF",
+            "cat <<EOF | sh\npytest\nEOF", "sh <<END\nsleep 480\nEND",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(tool_input={"command": command}), "deny")
+        for command in (
+            "sh <<'EOF'\npytest test_case.py\nEOF",
+            "cat <<'EOF' > notes.md\npytest\nEOF",
+            "git commit -F - <<'EOF'\ncargo test\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command), {})
+
     def decision(self, **fields: object) -> str | None:
         """The hook's permission decision for one event."""
         return self.hook("", **fields).get("permissionDecision")
@@ -134,10 +218,10 @@ class BlockingWaitTest(unittest.TestCase):
     def test_checked_or_standalone_push(self) -> None:
         for command in (
             "git push origin x",
-            "cd repo && cargo test && git push",
+            "cd repo && cargo test -p app restart && git push",
             "git commit -m 'a; b' && git push",
             'git commit -m "x\\ny" && git push',
-            "cargo test; git status",
+            "cargo test -p app restart; git status",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.hook(command), {})

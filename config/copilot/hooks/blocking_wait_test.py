@@ -73,13 +73,33 @@ class CopilotBlockingWaitTest(unittest.TestCase):
                 toolName="bash", toolArgs={"command": command, "mode": "async"},
             ), {})
 
-    def test_nested_agent_exemption(self) -> None:
+    def test_nested_agent_waits_do_not_block_steering(self) -> None:
         args = {"command": "sleep 600", "mode": "sync"}
         self.assertEqual(self.hook(
             toolName="functions.bash", toolArgs=args,
         ).get("permissionDecision"), "deny")
+        for command in (
+            "sleep 480; tail -5 build.log", "sleep 300; tail -4 build.log",
+            "while running; do sleep 1; done", "until ready; do sleep 1; done",
+        ):
+            self.assertEqual(self.hook(
+                toolName="functions.bash", toolArgs={"command": command}, agentId="worker",
+            ).get("permissionDecision"), "deny")
         self.assertEqual(self.hook(
-            toolName="functions.bash", toolArgs=args, agentId="worker",
+            toolName="functions.read_bash", toolArgs={"shellId": "1", "delay": 600},
+            agentId="worker",
+        ).get("permissionDecision"), "deny")
+        self.assertEqual(self.hook(
+            toolName="bash", toolArgs={"command": "build", "initial_wait": 301},
+            agentId="worker",
+        ).get("permissionDecision"), "deny")
+        self.assertEqual(self.hook(
+            toolName="functions.bash", toolArgs={"command": "tail -5 build.log"},
+            agentId="worker",
+        ), {})
+        self.assertEqual(self.hook(
+            toolName="functions.bash", toolArgs={"command": "build", "mode": "async"},
+            agentId="worker",
         ), {})
 
     def test_long_initial_wait_and_read_delay(self) -> None:
@@ -93,6 +113,36 @@ class CopilotBlockingWaitTest(unittest.TestCase):
         )
         self.assertEqual(decision("read_bash", shellId="1", delay=600), "deny")
         self.assertIsNone(decision("read_bash", shellId="1", delay=30))
+
+    def test_round_checks_cover_native_and_nested_shell(self) -> None:
+        """Async changes waiting, not the cost of an unfiltered launch."""
+        for command in (
+            "cargo nextest run -p application",
+            "podman build -t dev .",
+            "pytest",
+        ):
+            with self.subTest(command=command):
+                output = self.hook(
+                    toolName="functions.bash", agentId="worker",
+                    toolArgs=json.dumps({"command": command, "mode": "async"}),
+                )
+                self.assertEqual(output.get("permissionDecision"), "deny")
+                self.assertIn("ROUND", output["permissionDecisionReason"])
+        for fields in ({}, {"agentId": "worker"}):
+            output = self.hook(
+                toolName="bash", toolArgs={"command": "docker build ."}, **fields,
+            )
+            self.assertEqual(output.get("permissionDecision"), "deny")
+            self.assertIn("ROUND", output["permissionDecisionReason"])
+        self.assertEqual(self.hook(
+            toolName="functions.bash", agentId="worker",
+            toolArgs={"command": "pytest tests/test_route.py::test_restart"},
+        ), {})
+        output = self.hook(
+            toolName="functions.exec_command", agentId="worker",
+            toolArgs={"cmd": "npm test", "workdir": str(self.home)},
+        )
+        self.assertIn("ROUND", output["permissionDecisionReason"])
 
 
 if __name__ == "__main__":
