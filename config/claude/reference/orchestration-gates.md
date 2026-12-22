@@ -17,7 +17,7 @@
 
 - Separate iteration from the qualification receipt below. Send baseline, failing case, exact diff, target and exclusions for review during focused checks. Return blockers or gaps promptly. Track non-blockers separately
 - Run broad checks once after review. Deduplicate local and CI work only for matching source, inputs, selection, environment and proof scope. Assign each pending check an owner and deadline. Missing evidence blocks qualification
-- If the full gate exceeds 20 minutes, require a coordinator-signed plan for the exact candidate. Reduce work without losing coverage or split authorized independent jobs to fit. If it still cannot fit, report the miss and seek an explicit exception. A signature cannot raise the limit
+- If the full gate exceeds the project's gate limit, require a coordinator-signed plan for the exact candidate. Reduce work without losing coverage or split authorized independent jobs to fit. If it still cannot fit, report the miss and seek an explicit exception. A signature cannot raise the limit
 
 - Show a qualified change promptly. For a design, complete the [presentation gate](../skills/design/SKILL.md#stages) first. Do not wait for unrelated merge checks or full CI. Keep focused checks on the affected scope. Longer unrelated checks run after handoff and report only failures
 - The qualification tier is one project script that writes a receipt: base and head SHA, a result per commit, each check run. Briefs name the script, not a command list. Accept a SHA as qualified only with a matching receipt. When I change the tier, change the script in the same turn

@@ -5,7 +5,7 @@ description: Design tests, diagnose failures and check acceptance
 
 # Verification
 
-Run only the smallest check that reproduces the failure and exercises the changed boundary. Start with one relevant engine. Focused feedback takes under 60 seconds including setup and queue. Stop on failure. Never default to a whole package, suite or browser matrix
+Run only the smallest check that reproduces the failure and exercises the changed boundary. Start with one relevant engine. Focused feedback stays within the project's focused-check limit, setup and queue included. Stop on failure. Never default to a whole package, suite or browser matrix
 
 Map the diff to callers, shared fixtures, generated inputs, wire consumers and affected modes. Name exact cases and expected counts before launch. Compare actual identities and outcomes. Unknown impact, empty results or unexpected skips need investigation, not a pass or an automatic full run
 

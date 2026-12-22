@@ -9,9 +9,9 @@ Use when I ask you to orchestrate. Project instructions own branches, releases a
 
 ## Round budgets
 
-From assignment to a frozen candidate: 15 minutes per fix, 25 per feature. Include queues, edits, focused tests and quick checks. Plan 5-10 minutes for edits. Start independent review at the first stable diff. Limit fix review to 5 minutes
+Each project sets its own round limits (fix, feature, focused check, fix review, qualification gate) in its instructions, plan or the user's order. No global default numbers apply. Without project limits, agree them with the user before the first dispatch and record them in the plan. Time runs from assignment to a frozen candidate and includes queues, edits, focused tests and quick checks. Start independent review at the first stable diff
 
-After clearance, run one separate qualification round per frozen candidate. Name its owner and due point. Cap the full gate at 20 minutes. A checkpoint or timeout never qualifies a change
+After clearance, run one separate qualification round per frozen candidate. Name its owner and due point, and apply the project's gate limit. A checkpoint or timeout never qualifies a change
 
 Never reset a clock on retry, restart, reassignment or compaction. At expiry report elapsed time, cause, gaps and next action. At twice the limit escalate unresolved work to a stronger authorized agent or the coordinator. Respect caps and holds
 
