@@ -152,6 +152,20 @@ class CopilotBlockingWaitTest(unittest.TestCase):
 
     def test_round_checks_cover_native_and_nested_shell(self) -> None:
         """Async changes waiting, not the cost of an unfiltered launch."""
+        skill = self.home / ".config/claude/skills/verification/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("Fixture verification\n")
+        args = {"toolName": "view", "toolCallId": "verification",
+                "toolArgs": {"path": str(skill), "view_range": [1, -1]}}
+        self.assertEqual(self.hook(**args), {})
+        self.hook("postToolUse", **args, toolResult={
+            "resultType": "success", "textResultForLlm": skill.read_text(),
+        })
+        for fields in ({}, {"agentId": "worker"}):
+            self.assertEqual(self.hook(
+                toolName="bash", toolArgs={"command": "pytest"}, **fields,
+            ), {})
+        (self.home / ".agent-rounds.json").write_text("{}")
         for command in (
             "cargo nextest run -p application",
             "podman build -t dev .",

@@ -3,7 +3,7 @@
 ## Planning and dispatch
 
 - Before dispatching, read the project's plan, agent rules and architecture. Record priorities, dependencies and acceptance tests in the plan. Start only tasks whose dependencies are met
-- For each implementation round, give the check tier, UTC start, project expectation if known and next progress check. Set the [round clock](agent-controls-internals.md#round-admission) where installed. Verify a completion event and a progress check. Supervise work until its wake is proven. Steering needs no new header. Confirm delivery separately from completion
+- For [opted-in projects](agent-controls-internals.md#round-admission), give the check tier, UTC start, project expectation if known and next check. Set the round clock. Else follow project conventions. Verify a completion event and a progress check. Supervise work until its wake is proven. Steering needs no new header. Confirm delivery separately from completion
 - Delegate to child sessions with their own history and workspace. This includes implementation, reviews and long investigations. Use a parent-bound sub-agent only for a quick read-only check
 - If the host cannot start a child session within the agent cap, name the blocker and continue independent work. Do not substitute a parent-bound or standalone worker
 - Before a wave, find tasks that touch the same files and state the merge order. No two running agents own the same files, branch, slot or mutable resource without an explicit ownership rule

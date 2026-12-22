@@ -15,7 +15,9 @@ import shlex
 import stat
 
 from agent_caps import shell_segments, unwrapped
-from round_clock import anomaly_notice, command_rules, inspect_round, project
+from round_clock import (
+    anomaly_notice, command_rules, enabled, inspect_round, project, turn_off,
+)
 
 RUST = "cargo nextest run -p PKG -E 'test(=CASE)'"
 PYTHON = "pytest path/test_file.py::test_case"
@@ -440,12 +442,13 @@ def _checks(
                          if s.startswith("AGENT_ROUND_SCOPE=")), scope)
         key = (cwd, selected)
         if key not in cache:
+            root = project(cwd)
             try:
-                cache[key] = command_rules(project(cwd), selected)
+                cache[key] = command_rules(root, selected) if enabled(root, selected) else None
             except (OSError, ValueError, KeyError, TypeError):
                 # A broken optional project mapping cannot disable built-in checks.
                 cache[key] = {}
-        rules = cache[key]
+        rules = cache[key] or {}
         custom = {r["prefix"][0] for r in rules.get("commands", [])}
         inside = container
         words = unwrapped(words)
@@ -489,6 +492,7 @@ def _checks(
                 if words and Path(words[0]).name in {"round_clock", "round_clock.py"}:
                     changes = {
                         "start", "repair", "retry", "reassign", "close", "record",
+                        "off", "on",
                     }
                     if set(words[1:]) & changes:
                         yield Check("dispatch", "ask the coordinator to set the clock")
@@ -497,6 +501,8 @@ def _checks(
                 inside |= tool in CONTAINERS
                 words = _wrapped_entry(args, custom)
             else:
+                if cache[key] is None:
+                    break
                 check = _runner(tool, args, cwd, inside)
                 if not check:
                     check = _project_check(rules, tool, args, env)
@@ -515,8 +521,21 @@ def refusal(
     """Deny a recognized broad launch unless its exact stage can be claimed."""
     args = event.get("tool_input") or {}
     cwd = (Path(event.get("cwd") or ".") / (args.get("workdir") or ".")).resolve()
-    focused = [] if notices is not None else None
+    once = command.lstrip().startswith("AGENT_ROUNDS_OFF=")
+    focused = [] if notices is not None or once else None
     checks = list(_checks(command, cwd, focused=focused))
+    if once and (checks or focused):
+        if (event.get("agent_id") or len(checks) > 1 or len(list(_commands(command))) != 1
+                or checks and checks[0].stage == "dispatch"):
+            return "ROUND: only a top-level session can exempt one separate runner command"
+        try:
+            reason = shlex.split(command)[0].partition("=")[2]
+            receipt = turn_off(project(cwd), reason, original or command)
+        except (OSError, ValueError) as error:
+            return f"ROUND: cannot record one-command exception: {error}"
+        if notices is not None:
+            notices.append(receipt)
+        return None
     if not checks:
         if focused and notices is not None:
             if timing := anomaly_notice(*focused[0]):

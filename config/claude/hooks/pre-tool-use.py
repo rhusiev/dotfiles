@@ -238,7 +238,18 @@ def round_refusal(event: dict, notices: list[str] | None = None) -> str | None:
             event["tool_input"].get("command") or event["tool_input"].get("cmd")
         ))
     except Exception as error:
-        if LAUNCH.search(command):
+        if not LAUNCH.search(command):
+            return None
+        try:
+            from round_clock import enabled, project
+
+            cwd = Path(event.get("cwd") or ".")
+            workdir = (event.get("tool_input") or {}).get("workdir") or "."
+            opted_in = enabled(project(cwd / workdir))
+        except Exception:
+            # Without a known opt-in, do not impose our policy on upstream work.
+            return None
+        if opted_in:
             return (
                 f"ROUND: check failed ({type(error).__name__}). "
                 "Inspect round_clock.py status and repair before launch"

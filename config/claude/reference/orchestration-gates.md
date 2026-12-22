@@ -15,6 +15,8 @@
 
 ## Gates, checks and CI
 
+Apply round tiers, selection, reuse and timing only after [project opt-in](agent-controls-internals.md#round-admission). Otherwise follow that project's gates. Never weaken required checks. With `.sansio.toml`, pair [sansio-check](../bin/sansio-check/README.md) with native lints. Reject unexplained I/O and unrecorded increases in legacy violations
+
 - Separate iteration from post-review qualification. During iteration run only the project's focused checks and send baseline, failing case, exact diff, selected checks and exclusions for review. Return blockers or gaps promptly. Track non-blockers separately
 - Run broad checks once after review. Deduplicate local and CI work only for matching source, inputs, selection, environment and proof scope. Assign each pending check an owner and next observation. Missing evidence blocks qualification
 - A long gate needs diagnosis, not a time exception. Keep it running while useful. Check tier, lock queues, invalidated caches, rebuilds, slow cases and reruns. Record the breakdown, fix wasted work without reducing coverage and compare the next equivalent run

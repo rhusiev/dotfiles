@@ -21,11 +21,13 @@ class BlockingWaitTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(temporary.cleanup)
         self.environment = {**os.environ, "HOME": temporary.name}
+        (Path(temporary.name) / ".agent-rounds.json").write_text("{}")
 
     def hook(self, command: str, **fields: object) -> dict:
         """Invoke the hook without executing the command under inspection."""
         event = {
             "session_id": "blocking-wait-fixture", "tool_name": "Bash",
+            "cwd": self.environment["HOME"],
             "tool_input": {"command": command}, **fields,
         }
         completed = subprocess.run(

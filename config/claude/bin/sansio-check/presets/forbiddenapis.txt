@@ -1,0 +1,12 @@
+@defaultMessage Isolate host effects in an adapter
+java.lang.Thread#sleep(long)
+java.lang.Thread#start()
+java.lang.System#currentTimeMillis()
+java.lang.System#nanoTime()
+java.lang.System#getenv(java.lang.String)
+java.time.Instant#now()
+java.lang.ProcessBuilder
+java.io.File
+java.nio.file.Files
+java.net.Socket
+java.util.Random

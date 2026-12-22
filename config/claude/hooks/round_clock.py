@@ -27,63 +27,115 @@ from plan_state import write_atomically
 KINDS = ("fix", "feature", "qualification")
 EXPECTATIONS = {*KINDS, "focused", "review"}
 PHASES = ("queue", "edits", "builds", "rebuild", "tests", "review", "reruns")
+METRICS = ("focused", *PHASES)
+TOP_CASES = 3
 STAGES = {"tests", "browser", "image", "provision"}
 ROUND = re.compile(r"[a-zA-Z0-9_-]{1,80}")
 STORE = Path.home() / ".local/state/ai-rounds"
-MAX_HISTORY_BYTES = 64_000
 MIN_HISTORY_S = 5
-MAX_HISTORY_S = 10_000_000
 UNREPORTED_LONG_S = 8 * 60 * 60
+DEFAULT_DRIFT_PCT = 50
+BAD_RECORD = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
 
 
 class PhaseError(ValueError):
     """A bad operator update does not imply damaged clock state."""
 
 
-def _history(directory: Path, root: Path, kind: str, scope: str, now: int) -> dict:
-    """Pin recent comparable closed observations at dispatch, never on each tool."""
-    samples = {key: [] for key in (kind, "focused", "review")}
+def _history(
+    directory: Path, root: Path, kind: str, scope: str, now: int, reanchor: str,
+) -> dict:
+    """Compare like scopes. Sample only closed work, never the current candidate."""
+    samples = {key: [] for key in (kind, *METRICS)}
+    known = set()
     ignored = 0
     for path in directory.glob("*/closed.json"):
         try:
-            if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            if not path.is_file():
                 continue
-            with path.open("rb") as stream:
-                raw = stream.read(MAX_HISTORY_BYTES + 1)
-            if len(raw) > MAX_HISTORY_BYTES:
-                ignored += 1
-                continue
-            closed = json.loads(raw)
+            closed = json.loads(path.read_text())
             if (closed["root"] != str(root) or closed["kind"] != kind
-                    or closed["scope"] != scope or closed["id"] != path.parent.name
-                    or closed.get("gap") or type(closed["last"]) is not int
-                    or closed["last"] > now
-                    or type(closed["elapsed"]) is not int):
+                    or closed["scope"] != scope or closed["id"] != path.parent.name):
                 continue
+            known.update(closed.get("history", {}).get("anchors", {}).keys())
             elapsed = closed["elapsed"]
-            if not MIN_HISTORY_S <= elapsed < MAX_HISTORY_S:
-                ignored += 1
-                continue
             outcome = closed.get("outcome", "")
             reported = closed.get("reported", {})
-            if (not isinstance(reported, dict) or outcome not in ("", "completed")
+            last = closed["last"]
+            if (closed.get("gap") or type(last) is not int or type(elapsed) is not int
+                    or not MIN_HISTORY_S <= elapsed <= last <= now
+                    or outcome not in ("", "completed")
                     or kind == "qualification" and outcome != "completed"
                     or not outcome and elapsed >= UNREPORTED_LONG_S
                     and not any(reported.values())):
                 ignored += 1
                 continue
+            _validate_report(reported, elapsed)
+            phases = {k: reported[k] for k in PHASES if k in reported}
             for key, values in samples.items():
-                seconds = closed["elapsed"] if key == kind else reported.get(key)
-                if type(seconds) is int and 0 < seconds <= closed["elapsed"]:
-                    values.append((closed["last"], closed["id"], seconds))
-        except (OSError, ValueError, TypeError, KeyError, RecursionError):
-            continue
+                value = elapsed if key == kind else reported.get(key, 0)
+                if value:
+                    values.append((last, closed["id"], value, phases))
+        except BAD_RECORD:
+            ignored += 1
     history = {"ignored": ignored} if ignored else {}
+    candidates = {}
     for key, values in samples.items():
-        recent = [v[2] for v in sorted(values, reverse=True)[:7]]
-        if len(recent) >= 3:
-            history[key] = {"median_s": median(recent), "samples": len(recent)}
+        if len(values) < 3:
+            continue
+        values.sort()
+        recent = [v[2] for v in values[-7:]]
+        history[key] = {
+            "median_s": median(recent), "samples": len(recent), "previous": recent[-3:],
+        }
+        cohort = values[-3:] if reanchor else values[:3]
+        _, source, value, phases = sorted(cohort, key=lambda v: v[2])[1]
+        candidates[key] = {
+            "value": value, "source": source, "phases": phases if key == kind else {},
+            "date": time.strftime("%Y-%m-%d", time.gmtime(now)),
+            "reason": reanchor or "first three comparable observations",
+        }
+    path = directory / f"anchor-{kind}-{scope}.json"
+    _pin_anchors(path, history, candidates, known, reanchor)
     return history
+
+
+def _pin_anchors(
+    path: Path, history: dict, candidates: dict, known: set[str], reason: str,
+) -> None:
+    """Persist independent reference observations. Never replace one on drift."""
+    try:
+        anchors = json.loads(path.read_text()) if path.exists() else {}
+        if not known <= anchors.keys():
+            raise ValueError("Missing anchor")
+        for item in anchors.values():
+            if item is None:  # Explicit recovery is waiting for this metric's samples.
+                continue
+            if (type(item["value"]) is not int or item["value"] <= 0
+                    or not isinstance(item["date"], str)
+                    or not isinstance(item["source"], str)
+                    or not all(type(v) is int for v in item["phases"].values())):
+                raise ValueError("Invalid anchor")
+    except BAD_RECORD:
+        if not reason:
+            history["note"] = "anchor unavailable: restore or use --reanchor REASON"
+            return
+        # Old closed rounds still mention lost metrics. Keep their keys so the
+        # next ordinary dispatch does not mistake a partial recovery for damage.
+        anchors = dict.fromkeys(known)
+    changes = {k: v for k, v in candidates.items() if reason or not anchors.get(k)}
+    if changes or reason:
+        anchors.update(changes)
+        _save(path, anchors)
+        history["note"] = ("anchor set for " + ", ".join(changes) if changes else
+                           "waiting for three comparable observations")
+        if reason:
+            history["reanchor"] = reason
+            history["note"] += f": {reason}"
+        pending = sorted(k for k, item in anchors.items() if item is None)
+        if pending:
+            history["note"] += "; pending samples: " + ", ".join(pending)
+    history["anchors"] = anchors
 
 
 def digest(text: str) -> str:
@@ -95,12 +147,13 @@ def project(cwd: Path) -> Path:
     """Use the nearest registered root. Never inherit across Git worktrees."""
     cwd = cwd.resolve()
     for root in (cwd, *cwd.parents):
-        if (root / ".git").exists() or (STORE / digest(str(root))).exists():
+        if ((root / ".git").exists() or (root / ".agent-rounds.json").is_file()
+                or (STORE / digest(str(root))).exists()):
             return root
     return cwd
 
 
-def _policy(path: Path) -> tuple[dict[str, int], dict]:
+def _policy(path: Path) -> tuple[dict[str, int], dict, int]:
     """Read explicit project seconds and optional literal command rules."""
     if not path.is_file():
         raise ValueError(f"Missing project policy: {path}")
@@ -124,6 +177,7 @@ def _policy(path: Path) -> tuple[dict[str, int], dict]:
         raise ValueError("Expected a project policy object")
     rules = values.pop("commands", [])
     wrappers = values.pop("wrappers", [])
+    drift = values.pop("drift_pct", DEFAULT_DRIFT_PCT)
     # Previously the five expectations were flat keys called limits.
     if "expectations_s" in values:
         if len(values) != 1:
@@ -149,7 +203,11 @@ def _policy(path: Path) -> tuple[dict[str, int], dict]:
                     isinstance(item, str) and item for item in items
                 ) for items in (rule["prefix"], rule.get("any", [])))):
             raise ValueError("Invalid project command rule")
-    return values, {"commands": rules, "wrappers": wrappers}
+    if drift is False:
+        drift = 0
+    if type(drift) is not int or drift < 0:
+        raise ValueError("Use a positive drift_pct or 0 to disable drift alerts")
+    return values, {"commands": rules, "wrappers": wrappers}, drift
 
 
 def _active(directory: Path, scope: str) -> Path:
@@ -158,6 +216,19 @@ def _active(directory: Path, scope: str) -> Path:
     if not ROUND.fullmatch(scope):
         raise ValueError("Invalid round scope")
     return directory / f"active-{scope}.json"
+
+
+def enabled(root: Path, scope: str = "") -> bool:
+    """No inferred ownership. A coordinator can also pin an explicit policy."""
+    directory = STORE / digest(str(root))
+    if (directory / "off.json").is_file():
+        return False
+    if (root / ".agent-rounds.json").is_file():
+        return True
+    try:
+        return json.loads(_active(directory, scope).read_text()).get("opted_in") is True
+    except BAD_RECORD:
+        return False
 
 
 def command_rules(root: Path, scope: str) -> dict:
@@ -228,16 +299,49 @@ def locked(root: Path) -> Iterator[Path]:
         yield directory
 
 
+def turn_off(root: Path, reason: str, command: str = "") -> str:
+    """Record a local checkout override or a single callback. Never log raw argv."""
+    if not reason.strip():
+        raise ValueError("Give a reason for turning off round checks")
+    with locked(root) as directory:
+        stamp = time.time_ns()
+        record = {"reason": reason, "at_ns": stamp, "root": str(root)}
+        path = directory / "off.json"
+        if command:
+            record["command"] = digest(command)
+            path = directory / f"once-{stamp}.json"
+        elif path.exists():
+            raise ValueError("Already off. Use on to restore project policy")
+        _save(path, record)
+    return f"Round checks off for {'one command' if command else root}. Record: {path}"
+
+
+def turn_on(root: Path) -> str:
+    """Restore the project's choice without opting an upstream checkout in."""
+    with locked(root) as directory:
+        path = directory / "off.json"
+        if not path.exists():
+            raise ValueError("No local override")
+        path.rename(directory / f"restored-{time.time_ns()}.json")
+    return f"Restored project policy: {root}"
+
+
 def start(
     root: Path, kind: str, name: str, *, candidate: str = "", owner: str = "",
     commands: tuple[str, ...] = (), inputs: str = "", previous: str = "",
-    policy: Path | None = None, scope: str = "",
+    policy: Path | None = None, scope: str = "", reanchor: str | None = None,
 ) -> str:
     """Start a new assignment, never overwrite an earlier clock or its claims."""
     if kind not in KINDS or not ROUND.fullmatch(name):
         raise ValueError("Invalid kind or round ID")
+    if reanchor is not None and not reanchor.strip():
+        raise ValueError("State a reason for changing the anchor")
     source = (policy or root / ".agent-rounds.json").resolve()
-    expectations, rules = _policy(source) if policy or source.exists() else ({}, {})
+    if (STORE / digest(str(root)) / "off.json").is_file():
+        raise ValueError("Local override active: use on before starting a round")
+    if not policy and not source.is_file():
+        raise ValueError("No opt-in: follow project conventions or supply --policy PATH")
+    expectations, rules, drift = _policy(source)
     now, ticks, boot = _sample()
     if kind == "qualification":
         if not owner or not commands or not all(c.strip() for c in commands):
@@ -263,14 +367,15 @@ def start(
         record = {
             "root": str(root), "kind": kind, "id": name, "start": now,
             "expectations_s": expectations, "source": str(source),
-            "rules": rules, "scope": scope,
+            "rules": rules, "scope": scope, "drift_pct": drift, "opted_in": True,
             "boot": boot, "ticks": ticks,
         }
-        if not {kind, "focused", "review"} <= expectations.keys():
-            try:
-                record["history"] = _history(directory, root, kind, scope, now)
-            except (OSError, ArithmeticError):
-                record["history"] = {}
+        try:
+            record["history"] = _history(
+                directory, root, kind, scope, now, reanchor or "",
+            )
+        except (OSError, ArithmeticError, ValueError):
+            record["history"] = {"note": "timing history unavailable"}
         if kind == "qualification":
             frozen = {
                 **record, "owner": owner, "candidate": candidate, "inputs": inputs,
@@ -285,7 +390,42 @@ def start(
         _save(active, record)
         if candidate:
             _save(directory / f"frozen-{candidate}", {"id": name})
-    return _summary(state)
+    summary = _summary(state)
+    if note := record["history"].get("note"):
+        summary += "; " + note
+    return summary
+
+
+def _drift(state: dict, key: str, value: int) -> str:
+    """Distinguish accumulated growth from a single jump or a declining series."""
+    history = state.get("history", {})
+    anchor = history.get("anchors", {}).get(key)
+    if not anchor or value <= anchor["value"]:
+        return ""
+    previous = history.get(key, {}).get("previous", [])
+    threshold = state.get("drift_pct", DEFAULT_DRIFT_PCT)
+    if not threshold or len(previous) < 3:
+        return ""
+    change = 100 * (value - anchor["value"])
+    if change < threshold * anchor["value"]:
+        return ""
+    growing = previous[0] < previous[1] < previous[2] < value
+    percent = change / anchor["value"]
+    text = f'{key} {percent:.3g}% above the anchor set on {anchor["date"]}'
+    if growing:
+        text += ", growing"
+    text += f' ({anchor["value"]} -> {value}s)'
+    if key == state["kind"]:
+        reported = state.get("reported", {})
+        before = anchor["phases"]
+        increases = [f"{k} +{reported[k] - before[k]}s" for k in PHASES
+                     if k in before and k in reported and reported[k] > before[k]]
+        increases.extend(f"{k} {reported[k]}s (unrecorded in anchor)"
+                         for k in PHASES if k not in before and reported.get(k, 0))
+        compared = before.keys() & reported.keys()
+        delta = "no measured phase increase" if compared else "phase deltas unknown"
+        text += f'; vs {anchor["source"]}: ' + (", ".join(increases) or delta)
+    return text
 
 
 def _summary(state: dict, alerts: dict[str, int] | None = None) -> str:
@@ -297,27 +437,31 @@ def _summary(state: dict, alerts: dict[str, int] | None = None) -> str:
     lines = [f'{kind} {state["id"]}: elapsed {elapsed}s wall']
     history = state.get("history", {})
     anomalies = {}
-    for key, seconds in ((kind, elapsed), ("focused", reported.get("focused")),
-                         ("review", reported.get("review"))):
-        if seconds is None:
+    if not elapsed and not reported and kind not in history:
+        lines.append("new gate or suite: estimate total cost, then measure and compare")
+    for key in (kind, *METRICS):
+        value = elapsed if key == kind else reported.get(key)
+        if value is None:
             continue
-        label = "" if key == kind else f"{key} {seconds}s, "
+        label = "" if key == kind else f"{key} {value}s, "
         baseline = expected.get(key)
         sample = history.get(key, {})
-        historical = sample.get("median_s") if isinstance(sample, dict) else None
+        historical = sample.get("median_s")
         if baseline:
-            lines.append(f"{label}{seconds / baseline:.4g}x baseline {baseline}s")
-            if seconds > baseline:
-                anomalies[key] = seconds
-        elif (type(historical) in (int, float) and 0 < historical < MAX_HISTORY_S
-              and type(sample.get("samples")) is int and 3 <= sample["samples"] <= 7):
-            lines.append(f"{label}{seconds / historical:.4g}x history median "
-                         f'{historical:g}s (n={sample["samples"]})')
-            if seconds >= 3 * historical:
-                anomalies[key] = seconds
-        else:
-            lines.append(label + "no baseline yet" +
-                         (" (invalid history ignored)" if sample else ""))
+            lines.append(f"{label}{value / baseline:.4g}x baseline {baseline}s")
+            if value > baseline:
+                anomalies[key] = value
+        elif historical:
+            if key in EXPECTATIONS or value >= 3 * historical:
+                lines.append(f"{label}{value / historical:.4g}x history median "
+                             f'{historical:g}s (n={sample["samples"]})')
+            if value >= 3 * historical:
+                anomalies[key] = value
+        elif key in EXPECTATIONS:
+            lines.append(label + "no baseline yet")
+        if drift := _drift(state, key, value):
+            lines.append(drift)
+            anomalies[key] = value
     if history.get("ignored") and any(
         key not in expected for key in (kind, "focused", "review")
         if key == kind or key in reported
@@ -328,6 +472,7 @@ def _summary(state: dict, alerts: dict[str, int] | None = None) -> str:
     parts = [(key, reported[key]) for key in PHASES if key in reported]
     if parts:
         unknown = elapsed - sum(seconds for _, seconds in parts)
+        parts.sort(key=lambda part: part[1], reverse=True)
         if unknown > 0:
             parts.append(("unattributed", unknown))
         lines.append("reported: " + ", ".join(
@@ -336,6 +481,14 @@ def _summary(state: dict, alerts: dict[str, int] | None = None) -> str:
         ))
     else:
         lines.append("phase times unknown")
+    facts = state.get("facts", {})
+    if cases := facts.get("slowest_ms"):
+        lines.append("longest cases (may overlap): " + ", ".join(
+            f"{name} {ms}ms" + (f" ({ms / (1000 * elapsed):.1%})" if elapsed else "")
+            for name, ms in cases
+        ))
+    if count := facts.get("repeats"):
+        lines.append(f"{count} repeat(s) with identical command and inputs")
     if anomalies:
         if alerts is not None:
             alerts.update(anomalies)
@@ -352,15 +505,18 @@ def _timing(path: Path, dispatch: dict) -> dict:
             or not isinstance(state["last_boot"], str)
             or not isinstance(state.get("gap", ""), str)):
         raise ValueError("Invalid timing state")
-    reported = state.get("reported", {})
+    _validate_report(state.get("reported", {}), state["elapsed"])
+    return state
+
+
+def _validate_report(reported: dict, elapsed: int) -> None:
     if not isinstance(reported, dict) or any(
         k not in (*PHASES, "focused") or type(v) is not int
-        or not 0 <= v <= state["elapsed"] for k, v in reported.items()
+        or not 0 <= v <= elapsed for k, v in reported.items()
     ):
         raise ValueError("Invalid phase seconds")
-    if sum(reported.get(k, 0) for k in PHASES) > state["elapsed"]:
+    if sum(reported.get(k, 0) for k in PHASES) > elapsed:
         raise ValueError("Invalid phase totals")
-    return state
 
 
 def _advance(folder: Path, dispatch: dict, *, repair: bool = False) -> dict:
@@ -432,6 +588,37 @@ def _record(state: dict, values: list[str]) -> None:
         raise PhaseError("Phase totals exceed elapsed time; remove overlap")
 
 
+def _facts(path: Path, name: str) -> dict:
+    """Summarize a cumulative launcher snapshot. Never count approvals as runs."""
+    try:
+        raw = json.loads(path.read_text())
+        cases = raw.get("cases_ms", {})
+        runs = raw.get("runs", {})
+        if not isinstance(cases, dict) or not isinstance(runs, dict):
+            raise ValueError("Expected case and attempt maps")
+        if raw.pop("round", None) != name:
+            raise ValueError(f"Expected facts for round {name}")
+        if not raw or raw.keys() - {"cases_ms", "runs"}:
+            raise ValueError("Expected cases_ms or runs")
+        if any(not name.strip() or type(ms) is not int or ms < 0
+               for name, ms in cases.items()):
+            raise ValueError("Use named cases with nonnegative integer milliseconds")
+        signatures = set()
+        for attempt, run in runs.items():
+            pair = (run["command"], run["inputs"])
+            if not attempt.strip() or not all(
+                re.fullmatch("[0-9a-f]{64}", value) for value in pair
+            ):
+                raise ValueError("Use distinct attempt IDs and command/input SHA-256")
+            signatures.add(pair)
+        return {
+            "slowest_ms": sorted(cases.items(), key=lambda p: -p[1])[:TOP_CASES],
+            "repeats": len(runs) - len(signatures),
+        }
+    except BAD_RECORD as error:
+        raise PhaseError(f"Check launcher facts {path}: {error}") from error
+
+
 def _dispatch(root: Path, directory: Path, scope: str) -> tuple[Path, dict]:
     """Verify authority records separately from advisory timing."""
     dispatch = json.loads(_active(directory, scope).read_text())
@@ -447,6 +634,8 @@ def _dispatch(root: Path, directory: Path, scope: str) -> tuple[Path, dict]:
 def snapshot(root: Path, scope: str = "") -> str:
     """Read-only wake snapshot. Report a race or missing record as a gap."""
     root = root.resolve()
+    if not enabled(root, scope):
+        return ""
     directory = STORE / digest(str(root))
     try:
         folder, dispatch = _dispatch(root, directory, scope)
@@ -573,6 +762,7 @@ def inspect_round(
     *, repair: str = "", retry: Path | None = None, transfer: str = "",
     close: str = "", scope: str = "", record: str = "",
     seconds: list[str] | None = None, denied_stage: str = "", outcome: str = "",
+    facts: Path | None = None,
 ) -> str:
     """Return clock status or atomically reserve one qualification stage."""
     directory = STORE / digest(str(root))
@@ -597,6 +787,8 @@ def inspect_round(
             state = _advance(folder, dispatch, repair=bool(repair))
             if record:
                 _record(state, seconds or [])
+                if facts:
+                    state["facts"] = _facts(facts, record)
             summary = _summary(state, alerts)
             _save(folder / "checkpoint.json", state)
             _save(folder / "clock.json", state)
@@ -653,13 +845,17 @@ def main() -> None:
     begin.add_argument("kind", choices=KINDS)
     begin.add_argument("name")
     begin.add_argument("--policy", "--limits", type=Path)
+    begin.add_argument("--reanchor", metavar="REASON")
     for field in ("candidate", "owner", "inputs", "after"):
         begin.add_argument("--" + field, default="")
     begin.add_argument("--allow", action="append", default=[])
     action.add_parser("status")
+    action.add_parser("off").add_argument("--reason", required=True)
+    action.add_parser("on")
     report = action.add_parser("record")
     report.add_argument("name")
-    report.add_argument("seconds", nargs="+", metavar="PHASE=SECONDS")
+    report.add_argument("seconds", nargs="*", metavar="PHASE=SECONDS")
+    report.add_argument("--facts", type=Path)
     action.add_parser("repair").add_argument("name")
     finish = action.add_parser("close")
     finish.add_argument("name")
@@ -671,17 +867,25 @@ def main() -> None:
     args = parser.parse_args()
     try:
         root = project(Path.cwd())
-        if args.action == "start":
+        if args.action == "off":
+            print(turn_off(root, args.reason))
+        elif args.action == "on":
+            print(turn_on(root))
+        elif args.action == "start":
             if root != Path.cwd():
                 raise ValueError(f"Start at {root}")
             print(start(
                 root, args.kind, args.name, candidate=args.candidate,
                 owner=args.owner, commands=tuple(args.allow), inputs=args.inputs,
                 previous=args.after, policy=args.policy, scope=args.scope,
+                reanchor=args.reanchor,
             ))
         elif args.action == "record":
+            if not args.seconds and not args.facts:
+                parser.error("Supply PHASE=SECONDS or --facts PATH")
             print(inspect_round(
                 root, scope=args.scope, record=args.name, seconds=args.seconds,
+                facts=args.facts,
             ))
         elif args.action == "reassign":
             print(inspect_round(

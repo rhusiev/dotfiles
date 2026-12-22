@@ -254,10 +254,10 @@ class RoundTest(unittest.TestCase):
         self.assertIn("elapsed 22s", clock.inspect_round(self.root, repair="f"))
         self.now = (800, 4, "new-boot")
         self.assertIn("rollback", self.check(WIDE))
-        self.assertIn("No clock", self.check(WIDE, cwd=self.home))
+        self.assertEqual(self.check(WIDE, cwd=self.home), "")
 
     def test_missing_baseline_is_unknown_not_a_gate(self) -> None:
-        self.policy.unlink()
+        self.policy.write_text("{}")
         self.freeze(WIDE)
         self.assertIn("no baseline yet", clock.inspect_round(self.root))
         self.assertEqual(self.check(WIDE), "")
@@ -286,7 +286,8 @@ class RoundTest(unittest.TestCase):
         clock.inspect_round(self.root, close=name, scope=scope)
 
     def test_history_is_pinned_comparable_and_report_only(self) -> None:
-        self.policy.unlink()
+        # Isolate the rolling 3x spike check from the independent anchor alert.
+        self.policy.write_text('{"drift_pct":false}')
         self.finish("short", 8)
         self.finish("long", 12)
         self.finish("wrong-kind", 1, kind="feature")
@@ -308,7 +309,7 @@ class RoundTest(unittest.TestCase):
         self.assertIn("Iteration permits focused", self.check(WIDE))
 
     def test_history_window_and_declared_expectation_take_precedence(self) -> None:
-        self.policy.unlink()
+        self.policy.write_text("{}")
         for index, elapsed in enumerate((999, 999, 10, 20, 30, 40, 50, 60, 70)):
             self.finish(f"r{index}", elapsed)
         self.assertIn("history median 40s (n=7)", clock.start(self.root, "fix", "r9"))
@@ -318,7 +319,7 @@ class RoundTest(unittest.TestCase):
         self.assertNotIn("history median", result)
 
     def test_reported_metrics_have_independent_sample_counts(self) -> None:
-        self.policy.unlink()
+        self.policy.write_text("{}")
         for index in range(3):
             name = f"r{index}"
             clock.start(self.root, "fix", name)
@@ -339,7 +340,7 @@ class RoundTest(unittest.TestCase):
         self.assertIn("ANOMALY focused:", result)
 
     def test_short_abandoned_and_overnight_gaps_do_not_train_history(self) -> None:
-        self.policy.unlink()
+        self.policy.write_text("{}")
         for index in range(3):
             self.finish(f"short{index}", 1)
             self.finish(f"overnight{index}", 40_000)
@@ -350,25 +351,263 @@ class RoundTest(unittest.TestCase):
             clock.inspect_round(self.root, close=name, outcome="abandoned")
         self.assertIn("no baseline yet", clock.start(self.root, "fix", "ordinary"))
 
-    def test_huge_or_oversized_history_cannot_break_status(self) -> None:
-        self.policy.unlink()
+    def test_broken_history_cannot_break_status(self) -> None:
+        self.policy.write_text("{}")
         for index in range(3):
-            name = f"forged{index}"
+            name = f"broken{index}"
             self.finish(name, 60)
             path = self.directory / name / "closed.json"
             record = json.loads(path.read_text())
             record["elapsed"] = 10**400
             path.write_text(json.dumps(record))
-            self.finish(f"oversized{index}", 60)
-            path = self.directory / f"oversized{index}" / "closed.json"
-            path.write_text(path.read_text() + " " * 65_000)
+            self.finish(f"crash{index}", 60)
+            (self.directory / f"crash{index}" / "closed.json").write_text("{")
         clock.start(self.root, "fix", "next")
         result = clock.inspect_round(self.root)
         self.assertIn("no baseline yet", result)
         self.assertIn("ignored", result)
 
-    def test_unconfirmed_qualification_closes_do_not_train_history(self) -> None:
+    def test_first_run_reports_facts_without_judging_cases_or_gaps(self) -> None:
+        self.policy.write_text("{}")
+        self.assertIn("estimate total cost", clock.start(self.root, "fix", "a"))
+        self.now = (1100, 300, "boot")
+        facts = self.home / "launcher.json"
+        run = {"command": "d" * 64, "inputs": "e" * 64}
+        facts.write_text(json.dumps({
+            "round": "a",
+            "cases_ms": {"short": 10, "middle": 1000, "slow": 6000, "other": 500},
+            "runs": {"a": run, "b": run, "c": dict(run, inputs="f" * 64),
+                     "d": dict(run, command="c" * 64)},
+        }))
+        summary = clock.inspect_round(
+            self.root, record="a", seconds=["tests=10", "queue=20"], facts=facts,
+        )
+        for text in ("slow 6000ms (6.0%)", "middle 1000ms", "queue 20%",
+                     "unattributed 70%", "1 repeat(s)", "other 500ms"):
+            self.assertIn(text, summary)
+        self.assertLess(summary.index("queue 20%"), summary.index("tests 10%"))
+        for text in ("short", "ANOMALY", "idle"):
+            self.assertNotIn(text, summary)
+        self.assertEqual(clock.snapshot(self.root), summary)
+        self.assertEqual(clock.inspect_round(self.root, record="a", facts=facts), summary)
+        for invalid in ('{"round":"stale","runs":{}}',
+                        '{"round":"a","runs":{"a":{"command":"missing inputs"}}}'):
+            facts.write_text(invalid)
+            with self.assertRaises(clock.PhaseError):
+                clock.inspect_round(self.root, record="a", facts=facts)
+        self.assertIn("1 repeat(s)", clock.inspect_round(self.root, close="a"))
+
+    def test_upstream_and_nested_checkout_are_silent_until_explicit_opt_in(self) -> None:
         self.policy.unlink()
+        for command in (WIDE, "pytest", "podman build .", "npx playwright install"):
+            self.assertEqual(self.check(command), "")
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(clock.snapshot(self.root), "")
+        with self.assertRaisesRegex(ValueError, "opt-in"):
+            clock.start(self.root, "fix", "a")
+        plan = self.home / "instructions.md"
+        plan.write_text("round-expectations: {}")
+        clock.start(self.root, "fix", "a", policy=plan)
+        self.assertIn("Iteration permits focused", self.check(WIDE))
+        nested = self.root / "upstream"
+        (nested / ".git").mkdir(parents=True)
+        self.assertEqual(self.check(WIDE, cwd=nested), "")
+        self.assertEqual(self.check("cd upstream && pytest"), "")
+        self.assertIn("ROUND", self.check("cd .. && pytest", cwd=nested))
+        clock.inspect_round(self.root, close="a")
+        self.assertEqual(self.check(WIDE), "")
+
+    def test_recorded_off_switch_never_resets_claims(self) -> None:
+        self.freeze(WIDE)
+        self.assertEqual(self.check(WIDE), "")
+        exempt = "AGENT_ROUNDS_OFF='upstream convention' pytest"
+        self.assertIn("top-level session", self.check(exempt))
+        self.assertIn("reason", self.check("AGENT_ROUNDS_OFF='' pytest", owner=""))
+        self.assertIn("separate", self.check(exempt + " && pytest", owner=""))
+        self.assertEqual(self.check(exempt, owner=""), "")
+        receipt, = self.directory.glob("once-*.json")
+        self.assertEqual(json.loads(receipt.read_text())["reason"], "upstream convention")
+        self.assertNotIn("pytest", receipt.read_text())
+        self.assertIn("ROUND", self.check("pytest", owner=""))
+        clock.turn_off(self.root, "local vendor checkout")
+        self.assertEqual(clock.snapshot(self.root), "")
+        self.assertEqual(self.check(WIDE), "")
+        clock.turn_on(self.root)
+        restored, = self.directory.glob("restored-*.json")
+        self.assertIn("local vendor checkout", restored.read_text())
+        self.assertIn("already admitted", self.check(WIDE))
+
+    def test_drift_compares_with_a_fixed_dated_anchor_as_the_median_moves(self) -> None:
+        self.policy.write_text('{"drift_pct":20}')
+        for index, elapsed in enumerate((100, 105, 110, 116, 122, 128, 134, 141, 148)):
+            name = f"r{index}"
+            clock.start(self.root, "fix", name)
+            wall, ticks, boot = self.now
+            self.now = (wall + elapsed, ticks + elapsed, boot)
+            result = clock.inspect_round(
+                self.root, record=name, seconds=[f"tests={elapsed - 20}", "queue=20"],
+            )
+            if index == 3:
+                self.assertNotIn("ANOMALY", result)
+            if index == 5:
+                self.assertIn("21.9% above the anchor set on 1970-01-01, growing", result)
+                self.assertIn("tests +23s", result)
+            clock.inspect_round(self.root, close=name)
+        self.assertIn("history median 122s", result)
+        self.assertIn("41% above the anchor set on 1970-01-01, growing", result)
+        self.assertIn("tests +43s", result)
+        self.assertIn("ANOMALY", result)
+
+    def test_drift_requires_three_prior_samples_and_respects_explicit_off(self) -> None:
+        self.policy.write_text('{"drift_pct":20}')
+        self.finish("one", 100)
+        self.finish("two", 103)
+        clock.start(self.root, "fix", "three")
+        self.now = (1309, 509, "boot")
+        self.assertNotIn("ANOMALY", clock.inspect_round(self.root, close="three"))
+        clock.start(self.root, "fix", "noise")
+        self.now = (1418, 618, "boot")
+        self.assertNotIn("ANOMALY", clock.inspect_round(self.root, close="noise"))
+        self.policy.write_text('{"drift_pct":0}')
+        clock.start(self.root, "fix", "off")
+        self.now = (1578, 778, "boot")
+        self.assertNotIn("ANOMALY", clock.inspect_round(self.root, close="off"))
+        self.policy.write_text('{"drift_pct":20}')
+        clock.start(self.root, "fix", "enabled")
+        self.now = (1748, 948, "boot")
+        self.assertIn("above the anchor", clock.snapshot(self.root))
+
+    def test_default_detects_slow_creep_without_alerting_on_small_increases(self) -> None:
+        self.policy.write_text("{}")
+        alerts = []
+        for i in range(40):
+            name = f"r{i}"
+            clock.start(self.root, "fix", name)
+            wall, ticks, boot = self.now
+            seconds = round(100 * 1.015**i)
+            self.now = (wall + seconds, ticks + seconds, boot)
+            message = clock.inspect_round(self.root, close=name)
+            if "ANOMALY" in message:
+                alerts.append(seconds)
+        self.assertTrue(alerts)
+        self.assertGreaterEqual(alerts[0], 1.5 * round(100 * 1.015))
+        self.assertIn("above the anchor", message)
+        self.assertIn("growing", message)
+
+    def test_default_factor_and_new_phase_do_not_assume_a_zero_baseline(self) -> None:
+        self.policy.write_text('{"expectations_s":{"fix":200}}')
+        for i in range(3):
+            name = f"r{i}"
+            clock.start(self.root, "fix", name)
+            wall, ticks, boot = self.now
+            self.now = (wall + 100, ticks + 100, boot)
+            clock.inspect_round(self.root, record=name, seconds=["tests=80", "queue=20"])
+            clock.inspect_round(self.root, close=name)
+        clock.start(self.root, "fix", "later")
+        self.now = (1449, 649, "boot")
+        self.assertNotIn("ANOMALY", clock.snapshot(self.root))
+        self.now = (1450, 650, "boot")
+        msg = clock.inspect_round(
+            self.root, record="later", seconds=["tests=80", "queue=20", "rebuild=50"],
+        )
+        self.assertIn("50% above the anchor", msg)
+        self.assertIn("rebuild 50s (unrecorded in anchor)", msg)
+        self.assertNotIn("no measured phase increase", msg)
+
+    def test_project_threshold_and_explicit_reanchor(self) -> None:
+        self.policy.write_text('{"drift_pct":20}')
+        for index, elapsed in enumerate((100, 105, 110, 116, 122, 128)):
+            self.finish(f"r{index}", elapsed)
+        clock.start(self.root, "fix", "up")
+        wall, ticks, boot = self.now
+        self.now = (wall + 135, ticks + 135, boot)
+        self.assertIn("28.6% above the anchor", clock.snapshot(self.root))
+        self.assertIn("growing", clock.inspect_round(self.root, close="up"))
+        with self.assertRaisesRegex(ValueError, "reason"):
+            clock.start(self.root, "fix", "bad", reanchor="   ")
+        message = clock.start(self.root, "fix", "fresh", reanchor="larger dataset")
+        self.assertIn("larger dataset", message)
+        wall, ticks, boot = self.now
+        self.now = (wall + 128, ticks + 128, boot)
+        self.assertNotIn("ANOMALY", clock.inspect_round(self.root, close="fresh"))
+        record = json.loads((self.directory / "fresh/dispatch.json").read_text())
+        self.assertIn("larger dataset", json.dumps(record))
+        self.policy.write_text('{"drift_pct":10}')
+        clock.start(self.root, "fix", "again")
+        wall, ticks, boot = self.now
+        self.now = (wall + 144, ticks + 144, boot)
+        self.assertIn("12.5% above the anchor", clock.snapshot(self.root))
+
+    def test_phase_creep_survives_a_dip_and_flat_total_without_claiming_a_trend(self) -> None:
+        self.policy.write_text('{"drift_pct":20}')
+        for index, queue in enumerate((100, 100, 100, 110, 108, 120)):
+            name = f"r{index}"
+            clock.start(self.root, "fix", name)
+            wall, ticks, boot = self.now
+            self.now = (wall + 200, ticks + 200, boot)
+            clock.inspect_round(self.root, record=name, seconds=[f"queue={queue}"])
+            summary = clock.inspect_round(self.root, close=name)
+        self.assertIn("queue 20% above the anchor", summary)
+        self.assertIn("ANOMALY queue", summary)
+        self.assertNotIn("growing", summary)
+
+    def test_missing_or_broken_anchor_is_reported_not_silently_raised(self) -> None:
+        self.policy.write_text("{}")
+        for index, elapsed in enumerate((100, 100, 100, 120, 150, 180)):
+            self.finish(f"r{index}", elapsed)
+        anchor, = self.directory.glob("anchor-*.json")
+        anchor.write_text("{")
+        self.assertIn("anchor unavailable", clock.start(self.root, "fix", "corrupt"))
+        self.assertEqual(self.check("pytest focused.py"), "")
+        clock.inspect_round(self.root, close="corrupt")
+        anchor.unlink()
+        self.assertIn("anchor unavailable", clock.start(self.root, "fix", "lost"))
+        clock.inspect_round(self.root, close="lost")
+        message = clock.start(self.root, "fix", "repair", reanchor="changed fixture")
+        self.assertIn("changed fixture", message)
+        self.assertNotIn("anchor unavailable", message)
+
+    def test_reanchor_recovers_eligible_metrics_without_waiting_for_lost_samples(self) -> None:
+        self.policy.write_text("{}")
+        for i in range(4):
+            name = f"b{i}"
+            clock.start(self.root, "fix", name)
+            wall, ticks, boot = self.now
+            self.now = (wall + 100, ticks + 100, boot)
+            fields = ["tests=80"] + (["rebuild=20"] if i < 3 else [])
+            clock.inspect_round(self.root, record=name, seconds=fields)
+            clock.inspect_round(self.root, close=name)
+        anchor, = self.directory.glob("anchor-*.json")
+        (self.directory / "b0/closed.json").write_text("{")
+        anchor.unlink()
+        message = clock.start(self.root, "fix", "restore", reanchor="recover lost anchor")
+        self.assertIn("recover lost anchor", message)
+        self.assertNotIn("unavailable", message)
+        clock.inspect_round(self.root, close="restore")
+        next_start = clock.start(self.root, "fix", "next")
+        self.assertNotIn("unavailable", next_start)
+        self.now = (1560, 760, "boot")
+        self.assertIn("60% above the anchor", clock.snapshot(self.root))
+        clock.inspect_round(self.root, record="next", seconds=["rebuild=10"])
+        clock.inspect_round(self.root, close="next")
+        self.assertIn("anchor set for rebuild", clock.start(self.root, "fix", "ready"))
+
+    def test_reanchor_with_no_eligible_samples_persists_the_recovery(self) -> None:
+        self.policy.write_text("{}")
+        for i in range(4):
+            self.finish(f"r{i}", 60)
+        anchor, = self.directory.glob("anchor-*.json")
+        anchor.write_text("{")
+        for i in range(3):
+            (self.directory / f"r{i}/closed.json").unlink()
+        message = clock.start(self.root, "fix", "fresh", reanchor="lost old samples")
+        self.assertIn("lost old samples", message)
+        self.assertIn("no baseline yet", message)
+        clock.inspect_round(self.root, close="fresh")
+        self.assertNotIn("unavailable", clock.start(self.root, "fix", "next"))
+
+    def test_unconfirmed_qualification_closes_do_not_train_history(self) -> None:
+        self.policy.write_text("{}")
         for index in range(7):
             name = f"q{index}"
             head = str(index) * 40
@@ -693,9 +932,11 @@ class RoundTest(unittest.TestCase):
         entry = runpy.run_path(str(Path(__file__).with_name("pre-tool-use.py")))
         refusal = entry["pre_tool_refusal"]
         event = {"tool_name": "Bash", "tool_input": {"command": WIDE},
+                 "cwd": str(self.root),
                  "agent_id": "nested"}
         with patch.dict(sys.modules, {"round_guard": None}):
             self.assertIn("ROUND", refusal(event))
+            self.assertIsNone(refusal(dict(event, cwd=str(self.home))))
             self.assertIsNone(refusal(dict(event, tool_name="write_agent")))
             self.assertIsNone(refusal(dict(event, tool_name="Read")))
             for cmd in ("git status", "python3 round_clock.py status"):
