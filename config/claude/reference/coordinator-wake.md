@@ -10,6 +10,10 @@ The sole coordinator writes `wake-state.json` beside the bound `plan.md`. It is 
 
 ## Timer checklist
 
+Hourly review is a backstop. At dispatch verify a completion event and a deadline check. Keep a job supervised if its wake is unproven. Do not poll or sleep until the hourly tick
+
+Audit active and newly closed rounds since the previous successful audit. Compare actual starts, selections, receipts, owner and deadline. Check missing steers, duplicate gates, unfiltered tests, stale builds, redundant installs, queue delays and hidden failures. Record the first miss, cause, measured remedy, owner and next check. Never rerun tests for status
+
 1. Start with the wake check in `CLAUDE.md`: consume results or check a named condition that can unblock authorized work. Probe the bound plan. Use the probe for prior state. Compare elapsed time with the active timer cadence and verified wake history. Record missed wakes, outages and pauses. If cadence or history is unknown, record a gap, not an inferred count. Reconcile before dispatch
 2. No state, unusable baseline, changed plan SHA256, new context or gate demand: read the current plan in full as the gate permits. Read required skills as directed. Matching SHA256 with only an mtime change does not require a plan reread in the same ungated context. Compare current authority against its actual source before protected actions
 3. Reconcile every open assignment against fresh host and job state. Reread the plan if ownership conflicts. Run `agent-worker unread` and `agent-worker status NAME` for each owned headless worker. On Desktop use fresh `get_sessions_status` and exact `get_session` as needed. Match worker, session and turn. Consume unread or newly terminal results and check their durable receipts. Read only new or changed handoffs, requests, decisions and findings in full unless a full audit is due. A missing row, reused ID, unread error or failed status is a gap, never evidence of completion

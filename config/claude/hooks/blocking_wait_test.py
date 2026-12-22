@@ -79,9 +79,11 @@ class BlockingWaitTest(unittest.TestCase):
                 self.assertEqual(self.hook(command), {})
         self.assertEqual(self.hook("sleep 600", tool_name="Read"), {})
 
-    def test_nested_agent_exemption(self) -> None:
+    def test_nested_sleep_keeps_the_same_limit(self) -> None:
         self.assert_denied("sleep 600")
-        self.assertEqual(self.hook("sleep 600", agent_id="worker"), {})
+        self.assertEqual(self.hook("sleep 600", agent_id="worker").get(
+            "permissionDecision"), "deny")
+        self.assertEqual(self.hook("sleep 30", agent_id="worker"), {})
 
     def decision(self, **fields: object) -> str | None:
         """The hook's permission decision for one event."""
@@ -110,10 +112,10 @@ class BlockingWaitTest(unittest.TestCase):
             tool_input={"command": "cargo build", "initial_wait": 600},
         ))
 
-    def test_wait_guard_exempts_nested_agents(self) -> None:
-        self.assertIsNone(self.decision(
+    def test_wait_guard_applies_to_nested_agents(self) -> None:
+        self.assertEqual(self.decision(
             tool_name="read_bash", tool_input={"delay": 600}, agent_id="worker",
-        ))
+        ), "deny")
 
     def test_push_after_unchecked_separator(self) -> None:
         for command in (

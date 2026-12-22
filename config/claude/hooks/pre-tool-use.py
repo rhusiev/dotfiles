@@ -190,12 +190,12 @@ def pre_tool_refusal(event: dict) -> str | None:
     """Apply the shared plan, wait and push gates."""
     if has_unchecked_push(event):
         return unchecked_push_reason()
-    if event.get("agent_id"):
-        return None
     if has_long_wait(event):
         return long_wait_reason()
     if has_blocking_sleep(event):
         return blocking_sleep_reason(event)
+    if event.get("agent_id"):
+        return None
     session_id = event.get("session_id", "")
     gate = load_gate(session_id)
     if gate is None or "plan" not in gate:

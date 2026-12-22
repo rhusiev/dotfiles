@@ -5,6 +5,14 @@ description: Design tests, diagnose failures and check acceptance
 
 # Verification
 
+Run only the smallest check that reproduces the failure and exercises the changed boundary. Start with one relevant engine. Focused feedback takes under 60 seconds including setup and queue. Stop on failure. Never default to a whole package, suite or browser matrix
+
+Map the diff to callers, shared fixtures, generated inputs, wire consumers and affected modes. Name exact cases and expected counts before launch. Compare actual identities and outcomes. Unknown impact, empty results or unexpected skips need investigation, not a pass or an automatic full run
+
+Keep decisions Sans-I/O. Feed the core bytes, time and events. Assert outputs and effects. Retain necessary real filesystem, transport, crash, process and browser witnesses. Audit isolation before batching. Compare runner and test-body clocks before rewriting slow code
+
+Build pinned dependencies, tools and browsers before copying volatile source, never per edit. Reuse compatible caches. Mount changed tests read-only. Rebuild changed embedded assets and their consumers. Measure queue, compiler units, cache misses, process starts, waits and execution separately
+
 Rank likely causes. Run the cheapest experiment that separates them. Report a failure to reproduce with its conditions. Explain how the defect arises and why the fix prevents it
 
 Add a regression that fails before the fix where the project supports it. Test the public effect, including side effects, or an independent invariant. Describe the behavior, not the implementation. Skip language, framework, exhaustive match and non-requirement tests

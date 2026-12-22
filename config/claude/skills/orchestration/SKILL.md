@@ -7,6 +7,14 @@ description: Coordinate project workers, schedules, reviews and handoffs
 
 Use when I ask you to orchestrate. Project instructions own branches, releases and product rules. Read the linked reference at its trigger, not on every wake or recovery
 
+## Round budgets
+
+From assignment to a frozen candidate: 15 minutes per fix, 25 per feature. Include queues, edits, focused tests and quick checks. Plan 5-10 minutes for edits. Start independent review at the first stable diff. Limit fix review to 5 minutes
+
+After clearance, run one separate qualification round per frozen candidate. Name its owner and due point. Cap the full gate at 20 minutes. A checkpoint or timeout never qualifies a change
+
+Never reset a clock on retry, restart, reassignment or compaction. At expiry report elapsed time, cause, gaps and next action. At twice the limit escalate unresolved work to a stronger authorized agent or the coordinator. Respect caps and holds
+
 ## Roles
 
 Coordinator owns decisions, independent reviews, authorized merges and external messages. Workers implement and report on their own worktree and branch. No self-approval, merge, tag, release, PR or settings change by workers. Workers push only their own explicitly authorized branch, never integration or default. Work from a dedicated integration worktree (normally `dev`); default branch is for stable releases
