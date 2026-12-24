@@ -35,7 +35,7 @@ All briefs
 
 Author, experience and standards
 
-> Cover every required screen, state and variant. In each row map each block to a retained step 3 essential ID. Compare visible totals with the frozen block and word limits. Unmapped blocks always mean BLOCK. Mark excess counts, repeats and replaceable prose BLOCK pending correction or approved exception. Otherwise PASS
+> Cover every required screen, state and variant. In each row map each block to a retained step 3 essential ID. Compare visible totals with the frozen block and word limits. For open hints and popovers, report counts against the guideline and judge content: no repeat, only optional explanation, required facts visible with the hint closed. Unmapped blocks always mean BLOCK. Mark excess counts, repeats and replaceable prose BLOCK pending correction or approved exception. Otherwise PASS
 >
 > For each keep or excess, cite the essential or task ID. Show the rendered visual alternative tested with less text. Compare both on the same task, accessibility and accuracy. Cite walkthrough or task test evidence of the lost fact or distinction and user effect
 
@@ -47,6 +47,7 @@ Coordinator
 
 - Keep the contract file in the topic artifacts, or the session artifacts if no topic exists. Derive both maxima from one occurrence of each required essential, including control labels and shared chrome
 - Reductions are always allowed. Otherwise BLOCK any candidate-derived ID or limit, post-freeze ID addition or expansion, or limit increase without my written approval. Record changes under a new revision. A row exception never changes the contract
+- A guideline (open hints, popovers) is not a frozen limit. An excess over it is not BLOCK by count alone. Judge each such row on content and record the reason
 - Check each table against the frozen revision and limits. Apply [stages step 6](../skills/design/stages.md) to briefs and the blind appendix. Mismatch means BLOCK
 - Record blind coverage and gaps in the contract file. After blind submission, map each local block to its essential ID in the row and apply the same limits and proof rules privately
 - Check each table against all contract rows. Recount blocks and words on at least one screen per table. Missing, stale or unverifiable rows, count errors or missing actions or verdicts mean BLOCK
