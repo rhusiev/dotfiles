@@ -12,6 +12,7 @@
       "Bash(agent-slots init *)",
       "Edit(~/.local/state/pt-agent-slots.json)",
       "Edit(~/.local/state/pt-agent-slots.lock)",
+      "Edit(~/.local/state/ai-rounds/**)",
       "Edit(~/.local/share/ai-sessions/.workers/**)",
       "Edit(~/.copilot/session-state/**)"
     ],

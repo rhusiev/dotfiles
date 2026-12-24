@@ -33,6 +33,16 @@ SHELL_TOKEN = re.compile(
 TIMEOUT_DURATION = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?")
 TIMEOUT_VALUE_OPTIONS = {"-k", "--kill-after", "-s", "--signal"}
 WRAPPERS = {"command", "exec", "env", "nohup", "time"}
+WRAPPER_VALUES = {
+    "command": set(),
+    "nice": {"-n", "--adjustment"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "sudo": {
+        "-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
+        "-C", "--close-from", "-D", "--chdir", "-R", "--chroot", "-T",
+        "--command-timeout", "-r", "--role", "-t", "--type",
+    },
+}
 PATCH_TARGET = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE,
 )
@@ -466,25 +476,64 @@ def release_native(owner: str, kinds: tuple[str, ...] = ("claude", "codex"),
     return ""
 
 
-SIMPLE_QUOTED_HEREDOC = re.compile(
-    r"\A[ \t]*[A-Za-z0-9_./~+-]+(?:[ \t]+[A-Za-z0-9_./~+-]+)*[ \t]+"
-    r"""<<(-?)[ \t]*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|\\([A-Za-z0-9_]+))"""
-    r"[ \t]*\n",
+HEREDOC_TOKEN = re.compile(
+    r"\$\(\([^()\n]*\)\)|"
+    r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|(?P<comment>(?<![^\s;&|()])\#[^\n]*)"""
+    r"|(?P<newline>\n)"
+    r"""|(?<!<)<<(?P<tabs>-?)[ \t]*(?:'(?P<single>[\w.-]+)'"""
+    r'''|"(?P<double>[\w.-]+)"|\\?(?P<plain>[\w.-]+))(?=$|[\s;&|()<>])''',
+    re.DOTALL,
+)
+SHELL_INPUT = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:(?:env|command|[A-Za-z_]\w*=\S+)\s+)*"
+    r"(?:[^\s;&|]+/)?(?:ba|z|da|k)?sh(?:\s|$)[^;&|\n]*$",
 )
 
 
-def without_literal_heredoc(command: str) -> str:
-    """Skip data only for a simple leading command with one quoted heredoc."""
-    header = SIMPLE_QUOTED_HEREDOC.match(command)
-    if header is None:
+def without_literal_heredoc(command: str, *, quoted_only: bool = True) -> str:
+    """Keep shell scripts visible. Cap checks also inspect expandable heredocs."""
+    if "<<" not in command:
         return command
-    strip_tabs, single_quoted, double_quoted, escaped = header.groups()
-    delimiter = single_quoted or double_quoted or escaped
-    lines = command[header.end():].split("\n")
-    for index, line in enumerate(lines):
-        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-            return command[:header.end()] + "\n".join(lines[index + 1:])
-    return command
+    result, pending = [], []
+    start = cursor = 0
+    while token := HEREDOC_TOKEN.search(command, cursor):
+        cursor = token.end()
+        delimiter = token["single"] or token["double"] or token["plain"]
+        if delimiter:
+            if quoted_only and pending:
+                # Never hide a later writer behind an ambiguous cap redirect.
+                return command
+            line = command[cursor:].partition("\n")[0]
+            if (SHELL_INPUT.search(command[:token.start()])
+                    or re.search(r"\|\s*(?:\S+/)?(?:ba|z|da|k)?sh\b", line)):
+                result.append(command[start:token.start()] + " ")
+                start = cursor
+                continue
+            if quoted_only and token["plain"] and "\\" not in token[0]:
+                return command
+        if quoted_only and token["comment"]:
+            continue
+        if delimiter or token["comment"]:
+            result.append(command[start:token.start()] + " ")
+            start = cursor
+            if delimiter:
+                tabs = r"\t*" if token["tabs"] else ""
+                pending.append(re.compile(
+                    "^" + tabs + re.escape(delimiter) + r"\r?(?:\n|$)", re.MULTILINE,
+                ))
+        elif token["newline"] and pending:
+            result.append(command[start:cursor])
+            for terminator in pending:
+                end = terminator.search(command, cursor)
+                if not end:
+                    # A stray redirect cannot swallow later launch checks.
+                    if quoted_only:
+                        return command
+                    return "".join(result) + command[cursor:]
+                cursor = end.end()
+            start = cursor
+            pending.clear()
+    return "".join(result) + command[start:]
 
 
 def shell_segments(command: str) -> Iterator[tuple[str, str]]:
@@ -518,6 +567,15 @@ def unwrapped(words: list[str]) -> list[str]:
         command = Path(word).name
         if command in {"timeout", "gtimeout"}:
             index = after_timeout(words, index + 1)
+        elif command in WRAPPER_VALUES:
+            index += 1
+            while index < len(words) and words[index].startswith("-"):
+                option = words[index]
+                if command == "command" and option in {"-v", "-V"}:
+                    return []
+                index += 2 if option in WRAPPER_VALUES[command] else 1
+                if option == "--":
+                    break
         elif command in WRAPPERS or word == "--" or re.match(r"[A-Za-z_]\w*=", word):
             index += 1
         else:
@@ -572,6 +630,7 @@ def protected_path(path: str, cwd: Path) -> bool:
     candidates = {Path(os.path.abspath(candidate)), candidate.resolve()}
     trees = (
         WORKERS, USER_HOME / ".copilot/session-state",
+        USER_HOME / ".local/state/ai-rounds",
         USER_HOME / ".config/claude/bin",
     )
     files = (
@@ -600,15 +659,32 @@ def tool_refusal(event: dict) -> str | None:
     """Refuse direct admission writes and raw launches in observed tools."""
     name = event.get("tool_name")
     args = event.get("tool_input") or {}
+    if name in {"apply_patch", "functions.apply_patch"} and isinstance(args, str):
+        args = {"input": args}
     cwd = Path(args.get("workdir") or event.get("cwd") or ".")
     if name in {"Bash", "bash", "exec_command", "functions.exec_command"}:
         command = args.get("command") or args.get("cmd") or ""
         previous_separator = ""
+        slot_redirect = False
+        slot_chain = False
         for segment, separator in shell_segments(command):
+            is_slot_command = False
+            dropped_fd = False
             try:
                 words = shlex.split(segment, comments=True)
             except ValueError:
                 words = []
+            if (
+                words
+                and re.fullmatch(r"[0-9]+", words[-1])
+                and "#" not in segment
+                and re.search(r"(?<!\\)\s[0-9]+$", segment)
+                and re.match(r"[<>]", separator)
+            ):
+                words = words[:-1]
+                dropped_fd = True
+            if words and slot_redirect and re.match(r"[<>]", previous_separator) and len(words) > 1:
+                return "Agent tools may inspect slots only without extra arguments after a redirection."
             if words:
                 if ">" in previous_separator and protected_path(words[0], cwd):
                     return "Only the user may edit protected agent control files."
@@ -658,6 +734,11 @@ def tool_refusal(event: dict) -> str | None:
                 if any(protected_path(path, cwd) for path in targets):
                     return "Only the user may edit protected agent control files."
             previous_separator = separator
+            redirected = bool(re.match(r"[<>]", separator))
+            slot_redirect = redirected and (
+                (dropped_fd and (is_slot_command or slot_chain)) or slot_redirect
+            )
+            slot_chain = redirected and (is_slot_command or slot_chain)
     if name in {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "functions.apply_patch"}:
         patch = args.get("input") or args.get("patch") or args.get("patch_text") or args.get("command") or ""
         paths = PATCH_TARGET.findall(patch)

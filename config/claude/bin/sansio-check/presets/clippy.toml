@@ -1,0 +1,40 @@
+# Run Clippy with -D clippy::disallowed-{methods,types,macros}. The project
+# selects the core and test targets, not the adapter crate.
+disallowed-methods = [
+  "std::fs::read", "std::fs::read_to_string", "std::fs::write", "std::fs::read_dir",
+  "std::fs::create_dir_all", "std::fs::remove_file", "std::fs::File::open",
+  "std::fs::File::create", "std::net::TcpStream::connect",
+  "std::net::TcpListener::bind", "std::net::UdpSocket::bind",
+  "std::thread::sleep", "std::thread::spawn", "std::thread::park",
+  "std::time::Instant::now", "std::time::SystemTime::now",
+  "std::process::Command::new", "std::process::exit",
+  "std::env::var", "std::env::var_os", "std::env::vars", "std::env::current_dir",
+  "std::env::set_var", "std::env::temp_dir", "std::io::stdin", "std::io::stdout",
+  { path = "rand::random", allow-invalid = true },
+  { path = "rand::rng", allow-invalid = true },
+  { path = "rand::thread_rng", allow-invalid = true },
+  { path = "uuid::Uuid::new_v4", allow-invalid = true },
+  { path = "tempfile::tempdir", allow-invalid = true },
+  { path = "tempfile::tempfile", allow-invalid = true },
+  { path = "tempfile::NamedTempFile::new", allow-invalid = true },
+  { path = "tempfile::TempDir::new", allow-invalid = true },
+  { path = "tokio::time::sleep", allow-invalid = true },
+  { path = "tokio::time::timeout", allow-invalid = true },
+  { path = "tokio::time::Instant::now", allow-invalid = true },
+  { path = "tokio::fs::read", allow-invalid = true },
+  { path = "tokio::fs::read_to_string", allow-invalid = true },
+  { path = "tokio::fs::write", allow-invalid = true },
+  { path = "tokio::net::TcpStream::connect", allow-invalid = true },
+  { path = "tokio::net::TcpListener::bind", allow-invalid = true },
+  { path = "tokio::spawn", allow-invalid = true },
+]
+disallowed-types = [
+  "std::fs::File", "std::fs::OpenOptions", "std::net::TcpStream",
+  "std::net::TcpListener", "std::net::UdpSocket", "std::process::Command",
+  "std::sync::OnceLock", "std::sync::LazyLock",
+  { path = "tokio::fs::File", allow-invalid = true },
+  { path = "tokio::net::TcpStream", allow-invalid = true },
+  { path = "tokio::net::UdpSocket", allow-invalid = true },
+]
+disallowed-macros = ["std::println", "std::eprintln", "std::dbg", "std::env",
+                     "std::option_env", "std::include_bytes", "std::include_str"]

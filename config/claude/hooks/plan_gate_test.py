@@ -117,7 +117,7 @@ class PlanGateTest(unittest.TestCase):
         ):
             with self.subTest(name=name, args=args):
                 denied = self.pre(args, name)
-                self.assertIn("56,001 bytes, over the 56,000-byte limit", denied)
+                self.assertIn("30,001 bytes, over the 30,000-byte limit", denied)
                 self.assertIn(f"Compact {self.plan} first", denied)
                 self.assertNotIn("Unread lines", denied)
         self.assertEqual(self.pre({"file_path": str(self.plan), "limit": 1}), "")
@@ -180,7 +180,7 @@ class PlanGateTest(unittest.TestCase):
             for replacement in ("", "x" * (plan_gate.PLAN_MAX_BYTES + 1)):
                 with self.subTest(size=len(replacement)):
                     with self.assertRaisesRegex(
-                        SystemExit, "nonempty and at most 56,000 bytes",
+                        SystemExit, "nonempty and at most 30,000 bytes",
                     ):
                         plan_gate.replace_plan(SESSION, replacement)
                     self.assertEqual(self.plan.read_text(), original)

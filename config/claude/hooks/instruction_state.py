@@ -486,14 +486,18 @@ def before_tool(event: dict, runtime: str) -> dict | None:
     path = read_path(event)
     if path is not None:
         candidates = sources(runtime, event.get("cwd")).copy()
-        # A topic may be read proactively. Never add it to the startup baseline.
+        # On-demand sources can be read proactively, without a prior refusal.
         resolved = path.resolve()
+        on_demand = None
         if resolved.name == "SKILL.md" and resolved.parent.name in task_topics.TOPICS:
-            topic = task_topics.skill_path(resolved.parent.name)
-            candidates.append(topic)
-            current = fingerprint(topic)
-            if current is not None and state["loaded"].get(str(topic)) != current:
-                changed.append(topic)
+            on_demand = task_topics.skill_path(resolved.parent.name)
+        elif path.name in task_topics.REFERENCE_PAGES:
+            on_demand = task_topics.reference_path(path.name)
+        if on_demand is not None:
+            candidates.append(on_demand)
+            current = fingerprint(on_demand)
+            if current is not None and state["loaded"].get(str(on_demand)) != current:
+                changed.append(on_demand)
         match = next(
             (
                 source for source in candidates
@@ -538,8 +542,12 @@ def before_tool(event: dict, runtime: str) -> dict | None:
             save(event, runtime, state)
         return None
     unread = []
-    for name in sorted(task_topics.required_topics(event)):
-        topic = task_topics.skill_path(name)
+    pages: set[str] = set()
+    skills = task_topics.required_topics(event, pages)
+    for topic in (
+        *(task_topics.skill_path(name) for name in sorted(skills)),
+        *(task_topics.reference_path(name) for name in sorted(pages)),
+    ):
         current = fingerprint(topic)
         if current is None or not topic.stat().st_size:
             unread.append(f"{topic}: missing or empty")
@@ -550,7 +558,7 @@ def before_tool(event: dict, runtime: str) -> dict | None:
             "permissionDecision": "deny",
             "permissionDecisionReason": "TASK INSTRUCTIONS UNREAD: read in full before "
             "this action:\n" + "\n".join(unread) + "\nUse a verified Read or exact cat. "
-            "If a file is missing, restore the installed skill. Unrelated work can continue.",
+            "If a file is missing, restore the installed source. Unrelated work can continue.",
         }
     if not changed or event.get("tool_name") in READ_ONLY_TOOLS:
         return None

@@ -1,0 +1,22 @@
+version: "2"
+linters:
+  default: none
+  enable: [depguard, forbidigo, nolintlint]
+  settings:
+    depguard:
+      rules:
+        core:
+          files: ["**/core/**/*.go", "**/*_test.go"]
+          deny:
+            - { pkg: "os", desc: "Use an adapter" }
+            - { pkg: "net", desc: "Inject transport" }
+            - { pkg: "math/rand", desc: "Inject the seed" }
+            - { pkg: "math/rand/v2", desc: "Inject the seed" }
+            - { pkg: "crypto/rand", desc: "Inject the bytes" }
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^(time\.(Now|Sleep|After|NewTimer)|(os/)?exec\.Command|os\.(Getenv|Open|ReadFile)|net\.Dial)$'
+    nolintlint:
+      require-explanation: true
+      require-specific: true

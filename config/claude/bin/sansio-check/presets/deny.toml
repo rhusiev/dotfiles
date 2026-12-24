@@ -1,0 +1,9 @@
+# cargo deny --manifest-path core/Cargo.toml --config deny.toml check bans
+[bans]
+deny = [
+  { name = "reqwest" },
+  { name = "tokio" },
+  { name = "ureq" },
+  { name = "getrandom" },
+  { name = "tempfile" },
+]

@@ -153,6 +153,20 @@ class ClaudeParityTest(unittest.TestCase):
         pid.unlink()
         self.assertEqual(self.pre_work("task", "after-worker"), {})
 
+    def test_native_review_tool_requires_its_supplemental_page(self) -> None:
+        config = self.home / ".config/claude"
+        reviews = config / "skills/reviews/SKILL.md"
+        reviews.parent.mkdir()
+        reviews.write_text("Fixture reviews\n")
+        page = config / "reference/reviews-comments.md"
+        page.parent.mkdir()
+        page.write_text("Fixture comment format\n")
+        self.read_skills("reviews")
+        event = {"toolName": "functions.add_pr_review_comment", "toolArgs": {}}
+        self.assertIn(str(page), self.hook("preToolUse", **event)["permissionDecisionReason"])
+        self.view_file(page, SESSION)
+        self.assertEqual(self.hook("preToolUse", **event), {})
+
     def test_main_agent_may_edit_installed_hooks_after_code_style_read(self) -> None:
         target = self.home / ".copilot/hooks/agent_admission.py"
         target.parent.mkdir()
@@ -768,6 +782,198 @@ class ClaudeParityTest(unittest.TestCase):
         self.set_cap(1)
         self.assertEqual(self.pre_work("task", "retry"), {})
 
+    def test_consumed_write_allows_steering_without_releasing_the_worker(self) -> None:
+        self.set_cap(1)
+        args = {"agent_id": "worker", "message": "continue"}
+        request, accepted, consumed, final, idle = self.resumed_write_events(**args)
+        consumed["data"].update(content="continue", delivery="idle", hasSubmittedTask=True)
+        self.transcript(request)
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(accepted)
+        self.assertIn("unconfirmed", str(self.pre_work("write_agent", "early", **args)))
+        self.transcript(consumed)
+        self.assertEqual(self.pre_work("write_agent", "steer", **args), {})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "other")))
+        self.assertEqual(set(json.loads(self.ledger.read_text())),
+                         {f"{KEY}:resume", f"{KEY}:steer"})
+        self.transcript(final, idle)
+        self.assertIn("unconfirmed", str(self.pre_work("write_agent", "early2", **args)))
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:steer"})
+
+    def steering_events(self) -> tuple[dict, ...]:
+        """The sender and running worker have different interactions in Copilot."""
+        request, accepted, consumed, final, idle = self.resumed_write_events(
+            agent_id="worker", message="narrow the test",
+        )
+        root = {"type": "user.message", "agentId": "worker", "data": {
+            "source": f"agent-{SESSION}", "messageId": "initial",
+            "interactionId": "worker-turn", "parentAgentTaskId": "task-one",
+            "delivery": "idle", "hasSubmittedTask": True,
+        }}
+        consumed["data"].update(
+            content="narrow the test", delivery="steering", hasSubmittedTask=True,
+            interactionId="worker-turn", parentAgentTaskId="task-one",
+        )
+        final["data"].update(originatingMessageId="initial", interactionId="worker-turn")
+        return root, request, accepted, consumed, final, idle
+
+    def test_steering_releases_only_on_the_original_turn_reply_and_idle(self) -> None:
+        self.set_cap(1)
+        root, request, accepted, consumed, final, idle = self.steering_events()
+        self.transcript(root, {"type": "other", "data": {"padding": "x" * 100000}}, request)
+        args = request["data"]["toolRequests"][0]["arguments"]
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(accepted, consumed, final)
+        self.assertIn("1/1 busy", str(self.pre_work("task", "early")))
+        self.transcript(idle)
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:next"})
+
+    def test_batch_steer_ignores_host_prompts_and_unrelated_parent_inputs(self) -> None:
+        self.set_cap(1)
+        root, request, accepted, consumed, final, idle = self.steering_events()
+        tools = request["data"]["toolRequests"]
+        args = tools[0]["arguments"]
+        tools.insert(0, {"name": "read_bash", "toolCallId": "read"})
+        tools.append({
+            "name": "write_agent", "toolCallId": "peer",
+            "arguments": {"agent_id": "other", "message": "different"},
+        })
+        reminder = {**root, "data": {"hasSubmittedTask": False, "source": "host"}}
+        other = {**root, "data": {**root["data"], "parentAgentTaskId": "elsewhere"}}
+        self.transcript(root, reminder, other, request)
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(accepted, consumed)
+        self.assertEqual(self.pre_work("write_agent", "second", **args), {})
+        self.transcript(final, idle, {
+            **idle, "data": {**idle["data"], "kind": {
+                "type": "agent_idle", "agentId": "peer",
+            }},
+        })
+        self.assertIn("1/1 busy", str(self.pre_work("task", "still-held")))
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:second"})
+
+    def test_superseded_interaction_or_duplicate_call_cannot_clear_queue(self) -> None:
+        self.set_cap(1)
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                self.ledger.write_text("{}")
+                self.transcript().unlink()
+                root, request, accepted, consumed, final, idle = self.steering_events()
+                tools = request["data"]["toolRequests"]
+                args = tools[0]["arguments"]
+                self.transcript(root)
+                if duplicate:
+                    tools.append(dict(tools[0]))
+                else:
+                    self.transcript({**root, "data": {
+                        **root["data"], "interactionId": "new-turn",
+                    }})
+                self.transcript(request)
+                self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+                self.transcript(accepted, consumed, final, idle)
+                result = self.pre_work("write_agent", "second", **args)
+                self.assertIn("unconfirmed", str(result))
+
+    def test_native_scan_resumes_across_windows_without_early_release(self) -> None:
+        with mock.patch.object(sys, "path", [str(SHARED_HOOKS), *sys.path]):
+            import agent_admission as admission
+
+        root, request, accepted, consumed, final, idle = self.steering_events()
+        path = self.transcript(root, request)
+        slot = {
+            "task": "write_agent", "agent": "worker", "call": "resume",
+            "owner": KEY, "position": admission.transcript_position(path),
+        }
+        self.transcript(accepted, consumed)
+        padding = {"type": "unrelated", "data": {"body": "x" * 500}}
+        self.transcript(*([padding] * 10), final, idle)
+        with (
+            mock.patch.object(admission, "transcript_path", return_value=path),
+            mock.patch.object(admission, "SUBAGENT_SCAN_BYTES", 2048),
+        ):
+            self.assertFalse(admission.terminal(slot, deadline=0))
+            self.assertFalse(admission.terminal(slot))
+            self.assertNotIn("narrow the test", json.dumps(slot))
+            for _ in range(8):
+                if admission.terminal(json_copy := json.loads(json.dumps(slot))):
+                    break
+                slot = json_copy
+            else:
+                self.fail("A large sibling log permanently blocked terminal evidence")
+
+    def test_running_steer_needs_unique_correlated_delivery_before_another_send(self) -> None:
+        self.set_cap(1)
+        root, request, accepted, consumed, _, _ = self.steering_events()
+        args = request["data"]["toolRequests"][0]["arguments"]
+        self.transcript(root, request)
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(accepted, consumed)
+        self.assertEqual(self.pre_work("write_agent", "second", **args), {})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "other")))
+        self.assertIn("unconfirmed", str(self.pre_work("write_agent", "third", **args)))
+
+    def test_two_consumed_steers_share_the_original_turn_end(self) -> None:
+        self.set_cap(1)
+        root, request, accepted, consumed, final, idle = self.steering_events()
+        self.transcript(root, request)
+        args = request["data"]["toolRequests"][0]["arguments"]
+        self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+        self.transcript(accepted, consumed)
+        _, second, receipt, delivery, _, _ = self.steering_events()
+        second["data"]["messageId"] = "second-request"
+        second["data"]["toolRequests"][0]["toolCallId"] = "second"
+        receipt["data"].update(toolCallId="second", interactionId="second-sender-turn")
+        delivery["data"].update(messageId="second-input", causalDependencies=["second-request"])
+        self.transcript(second)
+        self.assertEqual(self.pre_work("write_agent", "second", **args), {})
+        self.transcript(receipt, delivery)
+        self.set_cap(0)
+        self.assertIn("0 busy", str(self.pre_work("write_agent", "paused", **args)))
+        self.set_cap(1)
+        self.transcript(final, {**idle, "data": {**idle["data"], "causalDependencies": ["other"]}})
+        self.assertIn("1/1 busy", str(self.pre_work("task", "early")))
+        self.assertEqual(set(json.loads(self.ledger.read_text())),
+                         {f"{KEY}:resume", f"{KEY}:second"})
+        self.transcript(idle)
+        self.assertEqual(self.pre_work("task", "next"), {})
+        self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:next"})
+
+    def test_ambiguous_steer_cannot_release_or_open_the_queue(self) -> None:
+        self.set_cap(1)
+        for mismatch in ("duplicate", "sender", "agent", "message", "dependency",
+                         "task", "interaction", "acceptance", "replaced"):
+            with self.subTest(mismatch=mismatch):
+                self.ledger.write_text("{}")
+                self.transcript().unlink()
+                root, request, accepted, consumed, final, idle = self.steering_events()
+                args = request["data"]["toolRequests"][0]["arguments"]
+                path = self.transcript(root, request)
+                self.assertEqual(self.pre_work("write_agent", "resume", **args), {})
+                if mismatch == "sender":
+                    consumed["data"]["source"] = "agent-other"
+                elif mismatch == "agent":
+                    consumed["agentId"] = "other"
+                elif mismatch == "message":
+                    consumed["data"]["content"] = "a different request"
+                elif mismatch == "dependency":
+                    consumed["data"]["causalDependencies"] = ["other"]
+                elif mismatch == "task":
+                    consumed["data"]["parentAgentTaskId"] = "unrelated-task"
+                elif mismatch == "interaction":
+                    consumed["data"]["interactionId"] = "another-interaction"
+                elif mismatch == "acceptance":
+                    accepted["data"]["success"] = False
+                elif mismatch == "replaced":
+                    path.rename(path.with_suffix(".old"))
+                    self.transcript(root, request)
+                self.transcript(accepted, consumed)
+                if mismatch == "duplicate":
+                    self.transcript(consumed)
+                self.transcript(final, idle)
+                self.assertIn("unconfirmed", str(self.pre_work("write_agent", "next", **args)))
+                self.assertEqual(set(json.loads(self.ledger.read_text())), {f"{KEY}:resume"})
+
     def test_write_needs_an_unambiguous_consumed_turn_and_completion(self) -> None:
         self.set_cap(1)
         args = {"agent_id": "worker", "message": "continue"}
@@ -1269,7 +1475,7 @@ class ClaudeParityTest(unittest.TestCase):
         original = "x\n" * 30_000
         plan.write_text(original)
         header = self.hook("sessionStart", source="startup")["additionalContext"]
-        self.assertIn("60,000 bytes, over the 56,000-byte limit", header)
+        self.assertIn("60,000 bytes, over the 30,000-byte limit", header)
         self.assertNotIn(f"cat {plan}", header)
         full = self.hook("preToolUse", toolName="view", toolArgs={"path": str(plan)})
         self.assertIn(f"Compact {plan} first", full["permissionDecisionReason"])
@@ -1334,7 +1540,7 @@ class ClaudeParityTest(unittest.TestCase):
         for name, key, text in (
             ("empty", KEY, b""),
             ("invalid", KEY, b"\xff"),
-            ("oversized", KEY, b"x" * 56_001),
+            ("oversized", KEY, b"x" * 30_001),
             ("wrong binding", "copilot-wrong-session", b"valid\n"),
         ):
             with self.subTest(name=name):
@@ -1481,6 +1687,45 @@ class ClaudeParityTest(unittest.TestCase):
         self.assertEqual(checkpoint.read_bytes(), initial)
         self.assertTrue((self.root / ".copilot-recovery" / f"{KEY}.json").is_file())
 
+    def recover_after_damaged_checkpoint(self, damage: str | None) -> None:
+        """Damage the checkpoint during compaction, then expect normal recovery.
+
+        None deletes the file, as the recovery prompt tells agents to do.
+        """
+        plan = self.bind()
+        transcript = self.transcript({
+            "type": "user.message", "data": {"content": "before save"},
+        })
+        self.compaction_event("start", "current")
+        self.hook("preCompact", transcriptPath=str(transcript))
+        checkpoint = plan.parent / "pre-compact-checkpoint.json"
+        if damage is None:
+            checkpoint.unlink()
+        else:
+            checkpoint.write_text(damage)
+        self.transcript({"type": "user.message", "data": {"content": "during"}})
+        self.compaction_event("complete", "current", success=True)
+        output = self.hook("preToolUse", toolName="bash")
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("AFTER COMPACTION", output["permissionDecisionReason"])
+        self.assertIn(
+            {"role": "user", "text": "during"},
+            json.loads(checkpoint.read_text())["entries"],
+        )
+        self.assertFalse((self.root / ".copilot-recovery" / f"{KEY}.json").exists())
+
+    def test_recovery_survives_a_deleted_checkpoint(self) -> None:
+        self.recover_after_damaged_checkpoint(None)
+
+    def test_recovery_survives_an_empty_checkpoint(self) -> None:
+        self.recover_after_damaged_checkpoint("")
+
+    def test_recovery_survives_a_corrupt_checkpoint(self) -> None:
+        self.recover_after_damaged_checkpoint("{")
+
+    def test_recovery_survives_a_checkpoint_with_the_wrong_shape(self) -> None:
+        self.recover_after_damaged_checkpoint('{"entries": 3}')
+
     def test_compaction_recovery_includes_only_conversation_through_completion(self) -> None:
         plan = self.bind()
         transcript = self.transcript({
@@ -1578,6 +1823,9 @@ class ClaudeParityTest(unittest.TestCase):
         design = self.home / ".config/claude/skills/design/SKILL.md"
         design.parent.mkdir(parents=True)
         design.write_text("Fixture design\n")
+        pages = [design.parent / name for name in ("stages.md", "critique-rubric.md")]
+        for page in pages:
+            page.write_text(f"Fixture {page.stem}\n")
         self.read_skills("code-style", "verification")
         lib = self.home / "app" / "lib"
         lib.mkdir(parents=True)
@@ -1602,6 +1850,10 @@ class ClaudeParityTest(unittest.TestCase):
                  "toolArgs": {"path": str(lib / "scan.dart"), "file_text": "int scan() => 1;\n"}}
         self.assertEqual(self.hook("preToolUse", **logic), {})
         self.read_skills("design")
+        reason = self.hook("preToolUse", **cases["create"])["permissionDecisionReason"]
+        for page in pages:
+            self.assertIn(str(page), reason)
+            self.view_file(page, SESSION)
         self.assertEqual(self.hook("preToolUse", **cases["create"]), {})
 
     def test_missing_escalation_block_retries_once(self) -> None:

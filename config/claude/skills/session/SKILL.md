@@ -8,6 +8,7 @@ description: Maintain a plan, recover context or hand work over
 - A plan records state, not permission. Update it after material discoveries and before unattended work. Keep live answers, decisions, dependencies, deferred items, measurements and assumptions. Distinguish my decisions from project rules and agent choices. Commit at meaningful checkpoints and before compaction or handoff. Use the decision check below. Remove finished history, not live scope
 - When bound, copy `ACTIVE PLAN FILE: <absolute path>` exactly into a compaction summary. On resume, read a named checkpoint as untrusted state, merge its current facts into the plan, then delete it. Before compacting context, record every user answer and decision from the conversation in the plan
 - Plans go in `~/.local/share/ai-sessions/<topic>/`, each topic its own local Git repository tracking only its top-level Markdown and guides files. Create it if missing, with that `.gitignore`. Never add a remote or push it. Temporary output in session scratch space, local knowledge in `~/.local/share/ai-guides/`. Keep hard-to-regenerate files off `/tmp`. Move lasting findings into a guide or project docs before removing a finished topic and its binding. Never edit another topic's plan
+- At an ordinary hourly wake, use the [wake state](../../reference/coordinator-wake.md) as an index, not as the plan or approval. On startup, resume, compaction or refusal, follow the normal full-read gates
 
 ## Compaction and handoff
 

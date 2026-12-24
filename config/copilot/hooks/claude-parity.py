@@ -27,6 +27,7 @@ TOOL_NAMES = {
     "apply_patch": "Edit",
     "create": "Write",
     "bash": "Bash",
+    "exec_command": "Bash",
     "powershell": "Bash",
     "task": "Agent",
     "rg": "Grep",
@@ -84,6 +85,8 @@ def normalize(event: dict) -> dict:
     if not isinstance(args, dict):
         raise ValueError("Tool arguments must be an object")
     args = args.copy()
+    if name == "exec_command" and "cmd" in args:
+        args.setdefault("command", args["cmd"])
     if "path" in args:
         args.setdefault("file_path", args["path"])
     span = args.get("view_range")
@@ -161,7 +164,7 @@ def startup(event: dict, *, injected: bool = False) -> str:
     if "GLOBAL INSTRUCTIONS:" not in header and event.get("source") != "compact":
         header += "\n" + instruction_status(event["session_id"])
     return header + "\n" + startup_status(
-        {**event, "source": "startup" if injected else "compact"}, "copilot",
+        {**event, "instructions_injected": injected}, "copilot",
     )
 
 
@@ -322,6 +325,28 @@ def edit_paths(event: dict) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+def plan_recovery_help(event: dict) -> str:
+    """Describe native Copilot recovery while keeping the plan read gate armed."""
+    from plan_gate import PLAN_MAX_BYTES, plan_size
+    from plan_state import load_gate
+
+    gate = load_gate(event["session_id"])
+    if not gate or plan_size(Path(gate["plan"])) <= PLAN_MAX_BYTES:
+        return ""
+    return (
+        "Copilot: call bash with the exact quoted here-document shown below. "
+        "Copy the absolute command header exactly; do not substitute $HOME. "
+        "Replace the placeholder with your complete compacted plan, not an empty "
+        "body. Keep live decisions, dependencies and evidence references. "
+        "Write is a shared-runtime tool name, not a Copilot tool. "
+        "apply_patch, redirected files, process substitutions, pipelines and "
+        "empty replacements are not supported recovery commands. "
+        "Then use view to read the entire replacement from disk. "
+        "If safe compaction is blocked, report the blocker and call task_complete "
+        "once to end this turn; the plan gate stays armed."
+    )
+
+
 def pre_tool(event: dict) -> dict:
     """Enforce the plan gate, large-read routing, and escalated-file edit gate."""
     from agent_caps import tool_refusal
@@ -330,10 +355,20 @@ def pre_tool(event: dict) -> dict:
     if refusal:
         return {"permissionDecision": "deny", "permissionDecisionReason": refusal}
     if event["agent_id"]:
-        return {}
+        return result(call_hook(load_hook("pre-tool-use.py"), event))
     from instruction_state import before_tool
 
     recovery = pending_recovery(event)
+    try:
+        plan_help = plan_recovery_help(event)
+    except (OSError, ValueError, TypeError, KeyError):
+        # Optional recovery hints must not block the tool needed to repair state.
+        plan_help = ""
+    if event["tool_name"] == "task_complete":
+        return with_recovery(
+            {"additionalContext": "Any unread plan is still required on the next turn."},
+            recovery,
+        )
     if recovery:
         return {"permissionDecision": "deny", "permissionDecisionReason": recovery}
     try:
@@ -351,7 +386,13 @@ def pre_tool(event: dict) -> dict:
         return freshness
     output = result(call_hook(load_hook("pre-tool-use.py"), event))
     if output.get("permissionDecision") == "deny":
+        if plan_help:
+            output["permissionDecisionReason"] = (
+                plan_help + "\n\n" + output["permissionDecisionReason"]
+            )
         return output
+    if event["tool_name"] == "Bash":
+        return with_recovery(freshness, output.get("additionalContext", ""))
     if event["tool_name"] == "Read":
         module = load_hook("large-read-gate.py")
         module.EXEMPT_ROOTS += (CONFIG,)
@@ -382,6 +423,23 @@ def pre_tool(event: dict) -> dict:
     return freshness
 
 
+def oversized_plan_warning(session_id: str) -> str:
+    """Rearm recovery when a tool leaves an already-read plan over its limit."""
+    from plan_gate import PLAN_MAX_BYTES, compaction_reason, plan_size
+    from plan_state import arm_gate, load_gate, plan_for
+
+    if load_gate(session_id) is not None:
+        return ""
+    plan = plan_for(session_id)
+    if plan is None:
+        return ""
+    size = plan_size(plan)
+    if size <= PLAN_MAX_BYTES:
+        return ""
+    arm_gate(session_id, plan, "tool", None)
+    return compaction_reason(plan, size, session_id)
+
+
 def post_tool(event: dict) -> dict:
     """Announce reader escalations and deliver the saved recovery header."""
     if event["agent_id"]:
@@ -393,7 +451,21 @@ def post_tool(event: dict) -> dict:
 
     verify_read(event, "copilot")
     output = result(call_hook(load_hook("escalation-notify.py"), event))
-    return with_recovery(output, pending_recovery(event))
+    if event["_copilot_native_bash"]:
+        response = event.get("tool_response")
+        text = response.get("textResultForLlm") if isinstance(response, dict) else None
+        if isinstance(text, str) and "\n" in text.rstrip():
+            body, footer = text.rstrip().rsplit("\n", 1)
+            if re.fullmatch(r"<shellId: [^<>\s]+ completed with exit code -?\d+>", footer):
+                if re.search(r"<command (?:started in background with shellId:|with shellId:)", body):
+                    output = with_recovery(output, (
+                        "Shell audit: this completed command printed another job's status. "
+                        "Match display rows to the owning session and structured tool result, "
+                        "not to shell IDs inside stdout. Summarize nested receipts without "
+                        "printing their raw status markers. Track unresolved display rows."
+                    ))
+    recovery = pending_recovery(event) or oversized_plan_warning(event["session_id"])
+    return with_recovery(output, recovery)
 
 
 def agent_stop(event: dict) -> dict:
@@ -466,7 +538,11 @@ def main() -> None:
         hook = "ADMISSION" if action == "preToolUse" else "PLAN"
         message = f"COPILOT {hook} HOOK FAILED ({action}): {type(error).__name__}: {error}"
         print(message, file=sys.stderr)
-        if action == "preToolUse":
+        if action == "preToolUse" and event.get("tool_name") in {
+            "Read", "Glob", "Grep", "task_complete",
+        }:
+            output = {"additionalContext": message}
+        elif action == "preToolUse":
             output = {"permissionDecision": "deny", "permissionDecisionReason": message}
         elif action in {"sessionStart", "postToolUse", "postToolUseFailure"}:
             output = {"additionalContext": message}

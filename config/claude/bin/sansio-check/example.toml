@@ -1,0 +1,14 @@
+# Copy to .sansio.toml at the project root. Keep the languages you use.
+tests = ["tests/**/*.rs", "tests/**/*.py", "tests/**/*.c"]
+core = ["src/core/**/*.rs", "example/core/**/*.py", "src/core/**/*.cpp"]
+exclude = ["tests/vendor/**/*", "src/core/generated/**/*"]
+
+[presets]
+rust = "clippy.toml"
+python = "pyproject.toml"
+# cargo_deny = "deny.toml"
+# go = ".golangci.yml"
+# js = "eslint.config.mjs"
+# cruiser = ".dependency-cruiser.cjs"
+# jvm = "forbiddenapis.txt"
+# archunit = "CoreBoundaryTest.java"

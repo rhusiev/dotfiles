@@ -1,5 +1,7 @@
 """Verify topic selection and read enforcement without touching installed hooks."""
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
 import tempfile
@@ -43,6 +45,11 @@ class TopicGateTest(unittest.TestCase):
         result = state.before_tool(event, runtime)
         self.assertEqual(result["permissionDecision"], "deny")
         self.assertIn(str(self.topic), result["permissionDecisionReason"])
+
+    def read_source(self, path: Path, session: dict) -> None:
+        action = {**session, "tool_name": "Read", "tool_input": {"file_path": str(path)}}
+        self.assertIsNone(state.before_tool(action, "claude"))
+        state.after_tool({**action, "tool_response": path.read_text()}, "claude")
 
     def test_require_complete_current_topic_only_for_related_actions(self) -> None:
         for _ in range(6):
@@ -94,6 +101,9 @@ class TopicGateTest(unittest.TestCase):
              {"code-style", "verification", "design"}),
             ("Write", {"file_path": str(topics.GUIDES_ROOT / "subject/README.md")}, {"guides"}),
             ("Write", {"file_path": "docs/guides/README.md"}, set()),
+            ("Write", {"file_path": "config/claude/reference/orchestration-dispatch.md"},
+             {"agent-controls"}),
+            ("Write", {"file_path": "docs/reference/orchestration-dispatch.md"}, set()),
             ("Bash", {"command": "git status && git -C 'another repo' commit -m 'fix: demo'"},
              {"git", "reviews"}),
             ("Bash", {"command": "echo 'git merge branch' && git branch --show-current"}, set()),
@@ -107,6 +117,8 @@ class TopicGateTest(unittest.TestCase):
              {"code-style", "verification", "reviews", "delegation"}),
             ("exec_command", {"cmd": "python3 /bin/agent_check.py run"},
              {"agent-evidence", "verification"}),
+            ("Bash", {"command": "python3 /bin/coordinator_wake.py --plan plan.md --owner x record"},
+             {"orchestration", "delegation", "session"}),
             ("apply_patch", "*** Update File: config/claude/hooks/test.py\n*** Move to: lib.rs\n",
              {"agent-controls", "code-style", "rust", "verification"}),
             ("Write", {"file_path": "plan.md"}, {"session"}),
@@ -358,6 +370,195 @@ class TopicGateTest(unittest.TestCase):
                          "tool_input": {"file_path": str(path), "new_string": "x"}}
                 self.assertEqual(topics.required_topics(event), {"code-style", "verification"})
 
+    def test_wake_receipts_require_current_page_without_adding_it_to_startup(self) -> None:
+        wake = {**self.session, "tool_name": "Bash", "tool_input": {
+            "command": "python3 /bin/coordinator_wake.py --plan plan.md --owner x probe",
+        }}
+        names = ("delegation", "orchestration", "session")
+        for name in names:
+            path = topics.skill_path(name)
+            path.parent.mkdir()
+            path.write_text(f"{name} core policy\n")
+        reference = topics.reference_path(topics.WAKE_PAGE)
+        reference.parent.mkdir()
+        reference.write_text("Detailed wake procedure\nNext step\n")
+
+        def read(path: Path, text: str | None = None, **span: int) -> None:
+            pre = {**self.session, "tool_name": "Read", "tool_input": {
+                "file_path": str(path), **span,
+            }}
+            self.assertIsNone(state.before_tool(pre, "claude"))
+            state.after_tool({
+                **pre, "tool_response": path.read_text() if text is None else text,
+            }, "claude")
+
+        def page_blocked() -> str:
+            reason = state.before_tool(wake, "claude")["permissionDecisionReason"]
+            self.assertIn(str(reference), reason)
+            return reason
+
+        for name in names:
+            read(topics.skill_path(name))
+        page_blocked()
+        read(reference, "Detailed wake procedure\n", limit=1)
+        page_blocked()
+        read(reference, "Next step\n", offset=2)
+        self.assertIsNone(state.before_tool(wake, "claude"))
+        reference.write_text("Updated procedure\n")
+        page_blocked()
+        self.assertIsNone(state.before_tool({**wake, "tool_input": {
+            "command": "git status",
+        }}, "claude"))
+        read(reference)
+        self.assertIsNone(state.before_tool(wake, "claude"))
+
+        self.assertEqual(state.startup_status({**self.session, "source": "compact"}, "claude"), "")
+        reason = page_blocked()
+        for name in names:
+            self.assertIn(str(topics.skill_path(name)), reason)
+            read(topics.skill_path(name))
+        page_blocked()
+        read(reference)
+        self.assertIsNone(state.before_tool(wake, "claude"))
+        reference.unlink()
+        page_blocked()
+
+    def test_routes_pages_only_for_observable_actions(self) -> None:
+        comments = topics.COMMENTS_PAGE
+        publication = topics.PUBLICATION_PAGE
+        git = topics.GIT_PAGE
+        runtime = topics.RUNTIME_PAGE
+        delivery = topics.DELIVERY_PAGE
+        shell = (
+            ("git -C repo commit -m 'fix: demo'", {publication}),
+            ("gh pr create --draft", {comments, publication}),
+            ("glab mr update 17 --description demo", {comments, publication}),
+            ("gh issue create", {publication}),
+            ("glab issue note 17 --message demo", {comments}),
+            ("gh pr review 17 --approve", {comments}),
+            ("gh pr merge 17 --squash", set()),
+            ("gh release edit v1.2.3", {git}),
+            ("git -C repo branch demo", {git}),
+            ("git branch --list 'demo-*'", set()),
+            ("git worktree add demo", {git}),
+            ("git checkout -- --orphan", set()),
+            ("git config --replace-all core.example true", {git}),
+            ("git config --get core.example", set()),
+            ("agent-worker run reviewer @prompt.md", {runtime, delivery}),
+            ("agent-worker unread", set()),
+            ("agent-slots recover some-id --confirm-stopped", {runtime}),
+            ("agent-lock run repo -- git commit && gh pr comment 17", {comments, publication}),
+            ("echo 'gh pr review 17' && git status", set()),
+        )
+        native = (
+            ("functions.add_pr_review_comment", {}, {comments}),
+            ("edit_pr_review_comment", {}, {comments}),
+            ("reply_and_resolve_review_thread", {}, {comments}),
+            ("create_pull_request", {}, {comments, publication}),
+            ("update_pull_request", {}, {comments, publication}),
+            ("create_issue", {}, {publication}),
+            ("rename_branch", {}, {git}),
+            ("create_session", {"kickoff": {"prompt": "draft"}}, {
+                runtime, delivery, topics.DISPATCH_PAGE,
+            }),
+            ("create_session", {"coordinate_with_creator": False, "kickoff": {"prompt": "draft"}}, set()),
+            ("Agent", {"subagent_type": "code-review"}, {topics.JUDGMENT_PAGE}),
+            ("task", {"agent_type": "code-review"}, {runtime, topics.JUDGMENT_PAGE}),
+            ("Agent", {"subagent_type": "design-specialist"}, topics.DESIGN_PAGES),
+            ("Edit", {"file_path": "page.tsx"}, topics.DESIGN_PAGES),
+            ("Edit", {"file_path": "tool.py"}, set()),
+        )
+        for tool, args, expected in (
+            *native,
+            *(("Bash", {"command": command}, pages) for command, pages in shell),
+        ):
+            with self.subTest(tool=tool, args=args):
+                pages = set()
+                topics.required_topics({"tool_name": tool, "tool_input": args}, pages)
+                self.assertEqual(pages, expected)
+
+    def test_review_receipts_are_distinct_current_and_post_compaction(self) -> None:
+        comment = {**self.session, "tool_name": "add_pr_review_comment"}
+        commit = {**self.session, "tool_name": "Bash", "tool_input": {
+            "command": "git commit -m 'fix: demo'",
+        }}
+        issue = {**self.session, "tool_name": "create_issue"}
+        pr = {**self.session, "tool_name": "create_pull_request"}
+        comments = topics.reference_path(topics.COMMENTS_PAGE)
+        publication = topics.reference_path(topics.PUBLICATION_PAGE)
+        comments.parent.mkdir()
+        publication.write_text("Publication policy\n")
+        core = [topics.skill_path(name) for name in ("git", "reviews")]
+        for path in core:
+            path.parent.mkdir()
+            path.write_text(f"{path.parent.name} core policy\n")
+            self.read_source(path, self.session)
+
+        def refusal(event: dict) -> str:
+            result = state.before_tool(event, "claude")
+            self.assertEqual(result["permissionDecision"], "deny")
+            return result["permissionDecisionReason"]
+
+        self.assertIn(f"{comments}: missing", refusal(comment))
+        for event in (commit, issue, pr):
+            self.assertIn(str(publication), refusal(event))
+        comments.write_text("Review comments policy\n")
+        self.read_source(publication, self.session)
+        self.assertIsNone(state.before_tool(commit, "claude"))
+        self.assertIsNone(state.before_tool(issue, "claude"))
+        for event in (comment, pr):
+            self.assertIn(str(comments), refusal(event))
+        self.read_source(comments, self.session)
+        for event in (comment, pr):
+            self.assertIsNone(state.before_tool(event, "claude"))
+
+        comments.write_text("Updated review comments policy\n")
+        self.assertIn(str(comments), refusal(comment))
+        self.assertIsNone(state.before_tool(commit, "claude"))
+        self.read_source(comments, self.session)
+        publication.write_text("Updated publication policy\n")
+        self.assertIn(str(publication), refusal(commit))
+        self.assertIsNone(state.before_tool(comment, "claude"))
+        self.read_source(publication, self.session)
+
+        self.assertEqual(state.startup_status({**self.session, "source": "compact"}, "claude"), "")
+        for path in core:
+            self.read_source(path, self.session)
+        self.assertIn(str(comments), refusal(comment))
+        self.assertIn(str(publication), refusal(commit))
+        self.read_source(comments, self.session)
+        self.assertIsNone(state.before_tool(comment, "claude"))
+        self.assertIn(str(publication), refusal(pr))
+        self.read_source(publication, self.session)
+        self.assertIsNone(state.before_tool(pr, "claude"))
+
+    def test_design_stages_and_rubric_bind_like_the_design_skill(self) -> None:
+        edit = {**self.session, "tool_name": "Edit", "tool_input": {"file_path": "page.tsx"}}
+        design = topics.skill_path("design")
+        design.parent.mkdir()
+        design.write_text("design core policy\n")
+        stages = topics.reference_path("stages.md")
+        rubric = topics.reference_path("critique-rubric.md")
+        self.assertEqual({stages.parent, rubric.parent}, {design.parent})
+        stages.write_text("design stages\n")
+        rubric.write_text("critique rubric\n")
+        for path in (self.topic, design):
+            self.read_source(path, self.session)
+
+        def refusal() -> str:
+            result = state.before_tool(edit, "claude")
+            self.assertEqual(result["permissionDecision"], "deny")
+            return result["permissionDecisionReason"]
+
+        self.assertIn(str(stages), refusal())
+        self.assertIn(str(rubric), refusal())
+        self.read_source(stages, self.session)
+        self.assertNotIn(str(stages), refusal())
+        self.read_source(rubric, self.session)
+        self.assertIsNone(state.before_tool(edit, "claude"))
+        stages.write_text("changed design stages\n")
+        self.assertIn(str(stages), refusal())
+
     def test_every_skill_requires_current_complete_bytes_in_each_context(self) -> None:
         calls = {
             "Edit": {"file_path": "config/claude/hooks/tool.py"},
@@ -372,6 +573,14 @@ class TopicGateTest(unittest.TestCase):
         events = [{**session, "tool_name": tool, "tool_input": args} for tool, args in calls.items()]
         skills = set().union(*(topics.required_topics(event) for event in events))
         self.assertEqual(skills, topics.TOPICS)
+        pages = set()
+        for event in events:
+            topics.required_topics(event, pages)
+        for name in pages:
+            path = topics.reference_path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{name} details\n")
+            self.read_source(path, session)
         for name in skills:
             path = topics.skill_path(name)
             path.parent.mkdir(parents=True, exist_ok=True)

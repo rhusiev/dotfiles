@@ -1,0 +1,67 @@
+[tool.ruff.lint]
+extend-select = ["TID251", "TID252", "RUF100"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"time.sleep".msg = "Inject virtual time"
+"time.time".msg = "Inject a clock"
+"time.monotonic".msg = "Inject a clock"
+"time.perf_counter".msg = "Inject a clock"
+"asyncio.sleep".msg = "Inject a scheduler"
+"datetime.datetime.now".msg = "Inject a clock"
+"builtins.open".msg = "Pass bytes"
+"os.getenv".msg = "Pass configuration"
+"os.environ".msg = "Pass configuration"
+"os.urandom".msg = "Inject randomness"
+"os.system".msg = "Return effects"
+"os.remove".msg = "Return file effects"
+"os.unlink".msg = "Return file effects"
+"os.mkdir".msg = "Return file effects"
+"os.makedirs".msg = "Return file effects"
+"os.listdir".msg = "Pass file names"
+"socket.socket".msg = "Use in-memory events"
+"socket.create_connection".msg = "Use in-memory events"
+"socket.create_server".msg = "Use in-memory events"
+"socket.getaddrinfo".msg = "Pass resolved addresses"
+"subprocess.run".msg = "Return effects"
+"subprocess.Popen".msg = "Return effects"
+"subprocess.call".msg = "Return effects"
+"subprocess.check_call".msg = "Return effects"
+"subprocess.check_output".msg = "Return effects"
+"subprocess.getoutput".msg = "Return effects"
+"subprocess.getstatusoutput".msg = "Return effects"
+"threading.Thread".msg = "Inject a scheduler"
+"threading.Timer".msg = "Inject a scheduler"
+"urllib.request.urlopen".msg = "Inject transport"
+"http.client.HTTPConnection".msg = "Inject transport"
+"http.client.HTTPSConnection".msg = "Inject transport"
+"requests".msg = "Inject transport"
+"random.random".msg = "Pass a seeded generator"
+"secrets.token_bytes".msg = "Inject randomness"
+"secrets.token_hex".msg = "Inject randomness"
+"secrets.token_urlsafe".msg = "Inject randomness"
+"tempfile.TemporaryDirectory".msg = "Pass bytes"
+"tempfile.NamedTemporaryFile".msg = "Pass bytes"
+"sqlite3.connect".msg = "Use a storage adapter"
+"glob.glob".msg = "Pass file names"
+"glob.iglob".msg = "Pass file names"
+"shutil.copy".msg = "Pass bytes"
+"shutil.move".msg = "Return file effects"
+"shutil.rmtree".msg = "Return cleanup effects"
+"uuid.uuid4".msg = "Pass an identifier"
+
+[tool.importlinter]
+root_package = "example"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Core does not reach adapters or host packages"
+type = "forbidden"
+source_modules = ["example.core"]
+forbidden_modules = ["example.adapters", "requests", "socket"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers"
+markers = ["io(reason): a witness for an unavoidable host interface"]

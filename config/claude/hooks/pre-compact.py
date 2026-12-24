@@ -141,12 +141,20 @@ def append_checkpoint(
     if topic_dir is None:
         return
     checkpoint = topic_dir / CHECKPOINT_FILENAME
-    previous = json.loads(checkpoint.read_bytes())
-    if previous.get("completed_attempt") == attempt:
+    try:
+        previous = json.loads(checkpoint.read_bytes())
+        entries = list(previous["entries"])
+        completed_attempt = previous.get("completed_attempt")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # The recovery prompt tells agents to delete the checkpoint, so it may be
+        # missing or half-written. Rebuild it from the conversation seen since the
+        # save rather than fail every later tool call.
+        entries, completed_attempt = [], None
+    if completed_attempt == attempt:
         return
     stream.seek(start)
     data = checkpoint_bytes(
-        rows_before(stream, end), previous["entries"], completed_attempt=attempt,
+        rows_before(stream, end), entries, completed_attempt=attempt,
     )
     write_atomically(checkpoint, data)
 

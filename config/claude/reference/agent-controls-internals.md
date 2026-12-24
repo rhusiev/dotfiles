@@ -42,18 +42,31 @@ Optional modules may be absent initially. Removing a loaded module or required e
 
 ### On-demand topic reads
 
-`task_topics.py` selects skills for each main-agent operation. `instruction_state.py` checks current bytes at that call. `TASK INSTRUCTIONS UNREAD` names every missing skill. Recovery reads and unrelated work remain available. An exact workspace copy must retain `<name>/SKILL.md`. Discovery, invocation by name, a summary or partial output is not a receipt
+`task_topics.py` selects skills and specific supplemental pages for each recognized main-agent operation. `instruction_state.py` checks current bytes at that call. `TASK INSTRUCTIONS UNREAD` names every required unread source. Recovery reads and unrelated work remain available. An exact workspace copy must retain `<name>/SKILL.md` or the supplemental page's filename. Discovery, invocation by name, a summary or partial output is not a receipt
 
-| Observable action | Required topic |
+| Observable action | Required topic and supplemental page |
 | --- | --- |
 | Structured source edits, including both paths of moves | Code style and verification, plus Rust for Rust files, and design for web UI suffixes, native sources with a UI-toolkit import (Dart parts by their library file; a legacy `part of a.b;` only by its own imports), Android `res/` UI folders and `xml/` settings screens, and `.arb`/`.strings`/`.stringsdict`/`.xcstrings`/`.storyboard`/`.xib`. Dart, Kotlin, Swift and Java edits also need code style and verification |
 | Policy and hook edits, plan and binding edits, plan helper | Agent controls or session |
 | Selected test commands, Cargo checks, `agent_check.py` | Verification, plus Rust or agent evidence where applicable |
 | Structured edit under the local `ai-guides` root | Guide maintenance |
-| Recognized Git subcommand, e.g. `add`, `merge`, `commit` | Git; `commit` also reviews |
-| PR/thread authoring tools or literal `gh`/`glab` review commands | Reviews; PR creation and CLI merge also Git |
+| Recognized Git subcommand | Git. `commit` also needs reviews and `reviews-publication.md` |
+| Explicit Git branch creation, rename or removal, worktree maintenance, config mutations with explicit verbs or flags, local merge, `rename_branch` | Git and `git-edge-cases.md` |
+| Review comments, thread replies and literal forge comment, note, review or approval commands | Reviews and `reviews-comments.md` |
+| Native or literal `gh`/`glab` PR/MR and issue creation or editing | Reviews and `reviews-publication.md`. PR/MR descriptions also need `reviews-comments.md`. Existing Git requirements still apply |
+| Literal forge release creation or editing | Git, reviews and `git-edge-cases.md` |
 | `agent-lock acquire`, `run`, `extend`, `alarm` or `break` | Locks and recognized wrapped commands. Keep release and status available |
 | Task launch, child messages, workflows and worker commands | Delegation, plus recognized role skills or orchestration |
+| Recognized code-review role launch | Also `reviews-judgment.md` |
+| Native Copilot `task`, headless worker init or turn launch, `agent-slots recover` | Also `delegation-runtime.md` |
+| Headless worker init, run, send, wait or last | Also `orchestration-delivery.md` |
+| Coordinated Desktop child launch with kickoff | Also `orchestration-dispatch.md`, `orchestration-delivery.md` and `delegation-runtime.md` |
+| Literal `coordinator_wake.py` probe or record | Orchestration, delegation and session, plus `coordinator-wake.md` |
+| Any action that requires design | Also `skills/design/stages.md` and `skills/design/critique-rubric.md` |
+
+Receipts cover core `skills/<name>/SKILL.md` files, the mapped pages in `reference/` and the design pages beside their skill. A change to the required page's bytes or a compact callback invalidates its receipt. A missing page blocks the matching operation. Supplemental pages are not startup sources or substitutes for core bytes. Legacy reference symlinks to `SKILL.md` still resolve to the core. Structured edits to shared `reference/` pages require agent controls. Normal global and plan gates still apply
+
+Only mapped actions require supplemental receipts. The checker cannot infer a prose draft in chat or a generic edit, the scope of a private grant, a project exception or an unstated role decision. It does not detect unread or changed `work-*.md` pages from general Git, CI or shell actions. Before relying on such a rule, read its current page. Hold the action if the applicable page is missing, stale or unread. Private work pages are Git-ignored and not recoverable from the tracked config
 
 A startup or resume clears skill receipts and unfinished reads. A compact callback also requires fresh global reads. Neither elapsed time nor repeated denials authorizes an action
 
@@ -101,16 +114,39 @@ Rules for all:
 
 ## Coverage and failures
 
+### Round admission
+
+`pre-tool-use.py` checks recognized shell launches on hosts that call it, including nested Copilot tools. OpenCode does not call it. Verify live callbacks after installation. This is not a runner, dispatch-header check, coordinator identity check or runtime timeout
+
+- Default silent. Opt in with `.agent-rounds.json` (`{}` suffices) or `start ... --policy PATH` by explicit project instruction. A dispatch pins that opt-in until close. Never infer ownership or inherit across Git roots. Follow unconfigured upstream conventions. [Sans-I/O lint](../bin/sansio-check/README.md) uses a separate `.sansio.toml` and CI gate
+- Top-level sessions only. The hook records overrides but cannot authenticate a coordinator. `AGENT_ROUNDS_OFF='reason' pytest` exempts one literal runner command. `round_clock.py off --reason 'upstream checkout'` disables round checks locally for this root. `on` restores project policy. The clock stores reason, time and root, plus a digest for one command. Restore archives the override. No clock reset, claim refund, permission grant or change to other hooks or CI
+- From the worktree root: `python3 ~/.config/claude/hooks/round_clock.py start fix ID`. Use `feature` or `qualification` as appropriate. Resume with `status`, not `start`. Use `close ID` on completion or `--after ID` at the next start after reconciliation
+- Use `.agent-rounds.json` or `--policy PATH`. Set `expectations_s` to a map of positive project seconds for `fix`, `feature`, `focused`, `review` or `qualification`. A Markdown source uses one `round-expectations: {…}` line. Legacy flat keys, `--limits`, `round-limits:` and existing clocks remain readable. No defaults or expiry
+- `status` and `close ID` show wall time, including sleep and waits, against the baseline pinned at assignment. Flag a stated expectation when exceeded. Otherwise use the median of up to seven recent valid closed rounds in the same root, scope and kind. Require three positive samples per metric or say `no baseline yet`. Flag history at 3x or more. These are diagnostics, never cutoffs
+- Pin a dated anchor per metric: median of the first three comparable observations. Alert after three prior samples at 50% cumulative growth or more. Override with a positive integer `drift_pct`. Set `0` or `false` to disable only drift alerts. Three successive increases add "growing" but never trigger alone. Compare measured phases with the reference round. No time cutoff
+- `start ... --reanchor 'reason'` records why and uses the latest three eligible observations per metric. If the anchor file is missing or corrupt, restore the eligible metrics immediately. Missing metrics wait for enough samples without blocking the round or its successor
+- Use `close ID --outcome abandoned` for abandoned work. Qualification history requires `--outcome completed` after independent verification. A label never qualifies a change. Exclude timing gaps, corrupt or future records and rounds under 5 seconds. Exclude unlabeled rounds of 8 hours or more without reported activity
+- Report cumulative whole seconds from receipts: `python3 ~/.config/claude/hooks/round_clock.py record ID queue=120 rebuild=105`. Other fields: `edits`, `builds`, `tests`, `review`, `reruns`. Attribute parallel time once. Keep rebuilds separate from builds. `focused` is the longest focused check including setup and queue, not an additive phase. Missing shares stay unattributed
+- Count lock waits in `queue`. Optional `record ID --facts PATH` replaces the launcher's cumulative JSON snapshot: `{"round":"ID","cases_ms":{"case":42},"runs":{"attempt-id":{"command":"<sha256>","inputs":"<sha256>"}}}`. Use distinct attempt IDs and hash the full inputs, selection and environment. Report the three longest cases and repeats of identical command/input pairs. Case shares use round wall time and can overlap. No inferred waits, per-case targets or proof of execution
+- Each stage announces each anomalous metric once per round, then again when its ratio at least doubles since its last alert. Returning to a stage does not reset it. Status and hourly probes never consume notices. Timing never grants or denies work. Recognized broad launches fail closed on missing dispatch, wrong selection, invalid frozen inputs or repeated claims
+- Optional `commands` add broad launches. Example: `[{"prefix":["check","run"],"any":["suite"],"stage":"tests","focus":"check run case"}]`. `any` matches later tokens. Omit it to match the whole prefix. `selector` names a case variable. `selector_format` accepts `single` (default, `CASE`) or `pair` (`TARGET=CASE`). `wrappers` lists project launchers. Dispatch pins these rules
+- Independent jobs in one checkout use `--scope NAME` before the subcommand and `AGENT_ROUND_SCOPE=NAME` before the complete shell command. A scope selects a clock, not authority. Round IDs stay unique per root
+- Unfiltered tests, matrices, image builds and test provisioning need a clean frozen Git candidate. Select cases instead: `cargo nextest run -p app -E 'test(=CASE)'` or `pytest test_file.py::test_case`. Direct recipe checks reject recognized volatile source before tool installs. Check Compose service recipes separately
+- Qualification needs `--candidate FULL_SHA --owner ID --allow 'exact command'`. Repeat `--allow` for distinct commands. Include wrappers and scope. Use the nested agent ID or callback session ID (`copilot-` prefix for Copilot). Provisioning, including first browser installation, requires qualification with `--inputs SHA256`. After reconciliation, `reassign ID --owner NEW_ID` preserves time and claims
+- Each stage and exact command spends one claim per candidate or provisioning key. Uncertain launches stay charged. After checking a failed receipt, use `retry PATH` once. JSON fields: `round`, `candidate`, `owner`, `stage` (`tests`, `browser`, `image`, `provision`), `command` (SHA-256), `outcome` (`failed`), `cause`, `correction`
+- Private state: `~/.local/state/ai-rounds/<root-sha256>/`. Check dispatch and claims before `repair ID`. Repair takes the greatest elapsed time from the verified dispatch and both valid timing copies. Keep the phase record with the highest recorded time. Mark mirror recovery and preserve prior gaps. If both copies failed, mark lost phases. Never reset claims. Restore lost authority evidence from backup. Plan errors warn and leave recovery available
+- Nested workers cannot use recognized clock mutations. Top-level workers share the coordinator's OS identity. Scripts, expansions, unusual syntax and missed callbacks can escape. Verify selection and exceptions in the [project gate](orchestration-gates.md#gates-checks-and-ci)
+
 ### Blocking waits and unchecked pushes
 
-`pre-tool-use.py` refuses main-agent synchronous shell calls with blocking sleeps, long Copilot waits and unchecked pushes
+`pre-tool-use.py` checks main and nested agents for blocking waits and unchecked pushes. Use completion events, not fixed sleeps
 
 | Pattern or event | Result |
 | --- | --- |
 | Literal `sleep N` over 30 s, `s`/`m`/`h`/`d` suffixes included | Deny |
 | `while`/`until` loop with a literal `sleep` in its `do` body | Deny, any duration |
 | Claude Bash `run_in_background: true`, Copilot bash `mode: "async"` | Allowed by this guard |
-| Nested event with `agent_id` | Exempt from wait checks |
+| Nested event with `agent_id` | Same wait and push checks, no parent plan gate |
 | `sleep 30`, unrelated commands, `timeout` durations, `wait` builtin | Not a target |
 | Copilot `read_bash` `delay` over 60 s | Deny |
 | Copilot native bash not `mode: "async"` with `initial_wait` over 300 s | Deny |
@@ -118,7 +154,7 @@ Rules for all:
 | `git push` alone or joined only by `&&` | Not a target |
 
 - Claude Bash is synchronous without `run_in_background: true`. Copilot bash is synchronous when `mode` is absent or `"sync"`. The adapter keeps these arguments and tags native bash with `_copilot_native_bash`
-- For attached waits and background jobs, follow [Waiting and messages](orchestration.md#waiting-and-messages) within the limits above. The guard does not verify that completion wakes the coordinator
+- For attached waits and background jobs, follow [Waiting and messages](orchestration-delivery.md#waiting-and-messages) within the limits above. The guard does not verify that completion wakes the coordinator
 - The guard limits long blocking waits and chained pushes. Child sessions are separate Copilot sessions, so the guard applies to them. Quoted text is blanked before the push check, so a `;` in a commit message does not trigger it
 - Pattern check, not a shell parser: literal numeric sleeps at command boundaries and simple loop bodies. Quoted text can match. Aliases, variables, wrappers, scripts and complex syntax can escape. No denial-count or age escape. Other gates and host permissions still apply
 
@@ -133,12 +169,13 @@ Agents edit `~/.config/agent-caps.json` only with the user's explicit authorizat
 - A host autopilot reminder can start a different interaction. Accept completion there only when the assistant still names the original input and no intervening input came from another source. Match the completion call in that same interaction
 - Read `get_sessions_status` before the next admission check. After a successful `task_complete` or a tool-free final answer with its matching host turn end, require fresh idle or owner archival evidence. For an ended final reply, a different non-autopilot input and its actual turn start also prove the old dispatch ended. They do not release the new turn's reservation
 - Desktop checks correlate the parent's accepted call with delivery and completion in the named child. See `agent_admission.py` for read bounds. A kickoff with `workspace_type: folder` is refused before reservation. A matching host validation error with no result can close its old reservation. Other ambiguous outcomes stay held. Never retry an uncertain dispatch
-- Copilot releases a synchronous task on explicit success for the same session and call ID. Transcript recovery needs a start and a completion or failure for the same call and agent. It reads complete records after the saved offset, up to 1 MiB from the end of the same file. If the file first appears after admission, it also needs an earlier `tool.execution_start` with that exact call ID and tool name
+- Copilot releases a synchronous task on explicit success for the same session and call ID. Transcript recovery needs a start and a completion or failure for the same call and agent. If the file first appears after admission, it also needs an earlier `tool.execution_start` with that exact call ID and tool name
 - Claude frees a native slot when `SubagentStop` names the call through the subagent `.meta.json`, or when the next admission finds proof in the parent transcript. Proof is a `completed` or error tool result, or a harness task notification with a terminal status. An `async_launched` result is not proof. Codex `SubagentStop` names no call, so it frees the oldest reservation of the parent
 - Copilot callback call IDs are optional. Nested callbacks can also name a session whose events appear in the parent transcript. If the callback session lacks its own matching transcript, a background turn stays held
-- A resumed `write_agent` turn can finish without a `subagent.completed` event. On the next admission check, release its slot only if the pinned transcript links the single dispatch to a consumed input, final reply and host idle notice for that reply. The read covers up to 64 KiB before admission and 1 MiB after it. A receipt, idle notice or stop callback alone cannot release a slot. Ambiguous calls and replaced transcripts stay held. A cap refusal does not discard verified cleanup
+- A confirmed `write_agent` input opens that worker's queue, not its slot. Match exact call ID, recipient, successful acceptance, sender, content and sole causal dependency. Steering follows the receiving interaction and task. Without an explicit terminal event, require the linked final answer and idle notice. A receipt, idle notice or stop callback alone cannot release a slot
+- Native scans start up to 64 KiB before admission. Each pass advances through complete records, up to 64 MiB per direction within a shared 2-second deadline. The next admission resumes incomplete scans. Ambiguous, oversized or replaced evidence stays held. A cap refusal preserves verified cleanup
 - Workers save a pending reservation under the admission lock before spawning. They release it under that lock after a confirmed spawn error or after saving the PID. An interruption with an unknown outcome keeps the slot held. A reused PID can count an unrelated process. A detached child can outlive the registered CLI PID
-- The lock wait is capped at 5 seconds. The watchdog denies after 10 seconds or on a failed or missing check result. The host timeout is 30 seconds. Claude Code v2.1.295 and later also block on hook failure. Codex maps wrapper failure to exit 2 if the shell returns. Copilot command errors block, but an outer timeout falls through to normal permissions. A killed Codex shell, skipped callback, disabled hook or unsupported tool can defeat hook enforcement. [Claude hook failures](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails), [Codex hooks](https://learn.chatgpt.com/docs/hooks#pretooluse), [Copilot hooks](https://docs.github.com/en/copilot/reference/hooks-reference#pretooluse--pretooluse)
+- The lock wait is capped at 5 seconds. The watchdog denies after 10 seconds or on a failed or missing check result. The host timeout is 30 seconds. Claude Code v2.1.295 and later also block on hook failure. Codex maps wrapper failure to exit 2 if the shell returns. Copilot adapter errors block except for Read, Glob, Grep and `task_complete`. An outer timeout falls through to normal permissions. A killed Codex shell, skipped callback, disabled hook or unsupported tool can defeat hook enforcement. [Claude hook failures](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails), [Codex hooks](https://learn.chatgpt.com/docs/hooks#pretooluse), [Copilot hooks](https://docs.github.com/en/copilot/reference/hooks-reference#pretooluse--pretooluse)
 - For a Copilot CLI session that must block native dispatch even when the hook returns nothing, start it with `--excluded-tools='task,write_agent,send_session_message,create_session'`. If using `--available-tools`, omit all four there because that flag takes precedence. These controls remove the tools for that CLI session. Copilot Desktop and direct session clients need their own verified tool restrictions. [Copilot CLI tool controls](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools)
 
 `agent-slots status` uses the installed Copilot adapter's worker count and lists raw dispatch IDs separately. Without the adapter it labels the count as reservations. Status does not modify the ledger. `agent-worker list` shows registered workers. No reservation expires by age
@@ -186,13 +223,26 @@ If Copilot Desktop times out before it receives a hook decision, normal permissi
 
 ### Plan recovery
 
-- At 56,000 bytes or less, only verified, gap-free reads of the current plan version clear the gate. An edit restarts coverage. A path mention or partial read never clears it. Refusals give the plan size and unread line ranges. The existing four-batch and one-hour fail-open limits apply
-- Above 56,000 bytes, the header and gate ask for plan compaction first, not another context compaction. The gate refuses whole-plan reads and unrelated tools. It allows line ranges of at most 15,000 plan bytes per call or the exact `head -c 15000` command shown for the prefix. Preview reads do not count as coverage
+- At 30,000 bytes or less, only verified, gap-free reads of the current plan version clear the gate. An edit restarts coverage. A path mention or partial read never clears it. Refusals give the plan size and unread line ranges. The existing four-batch and one-hour fail-open limits apply
+- Above 30,000 bytes, the header and gate ask for plan compaction first, not another context compaction. The gate refuses whole-plan reads and unrelated tools. It allows line ranges of at most 15,000 plan bytes per call or the exact `head -c 15000` command shown for the prefix. Preview reads do not count as coverage
 - Replace only the bound plan. Use `Write` or the atomic shell helper shown in the refusal. The quoted here-document keeps the text literal and out of process arguments. The helper resolves the armed session binding. Neither path accepts an empty or oversized replacement
 - Supported reads of global sources and the session skill stay available during oversized plan recovery. Other checks and host permissions still apply
 - Preserve live decisions, dependencies and evidence references. Do not load the oversized plan in full. If recovery tools are unavailable, ask the plan owner to compact it from outside the gated session
 - Once the plan fits, a fresh full-read gate applies. Read the compacted version from disk before other work. Elapsed time and refusals during oversized recovery do not spend the full-read allowance
 - Claude, Codex and Copilot share this gate. OpenCode's separate port still clears on a path mention and does not enforce this limit
+
+## agent-lock internals
+
+Read before changing or debugging `agent-lock`. Caller rules are in [locks](../skills/locks/SKILL.md)
+
+- Queue pruning uses uncached process identities and states, so a reused pid cannot keep an old ticket or lose a new one to cached zombie state
+- Each command reads `NAME.limit` on admission and counts held mutex and numbered slots together. Before admission, orphan cleanup covers the mutex, configured slots and slots beyond the current limit. Failed cleanup blocks the whole group. Callers queued before an upgrade keep their cached limit until exit. Raising the limit keeps existing mutex leases and their `run`, `release`, `extend`, `alarm`, `status` and `break`
+- `break NAME --slot N` on a recordless slot never signals a bystander
+- Every command scans all resources for expired runs with dead runners. Cleanup takes a nonblocking resource lock, rechecks the deadline, and a background worker stops the recorded group without delaying the command. Busy resources are skipped. Failures stay recorded. The worker closes caller pipes
+- Identity checks: reaping checks a runner's uncached start time before signaling its pid, and rechecks the recorded group identity before each group signal, SIGKILL escalation included. The runner checks it too for probes, forwarded signals, deadline kills and final cleanup after the direct child exits
+- A command executes only after its run record is published. A runner that dies first closes the launch pipe, so the command never runs. Failed publication closes the pipe before waiting for the child
+- New commands inherit `AGENT_LOCK_RUN`, derived from recorded process identities without changing the record schema. Cleanup also stops detached token holders, rechecking token and start time before each TERM, KILL or probe. Only a whole environment entry from Darwin `KERN_PROCARGS2` authorizes a signal. Flattened `ps` output is only a prefilter. When the child and group exit, detached holders stop at once. The resource stays held through cleanup, and failed cleanup keeps the record. Old commands without the token keep process-group cleanup
+- A CLI that inherits `AGENT_LOCK_RUN` restarts without it before taking locks, because Darwin exposes the original environment even after `unsetenv`. Cleanup workers clear the token, and identity helpers never inherit it. Cleanup never signals its own pid or process group
 
 ## UI detector
 

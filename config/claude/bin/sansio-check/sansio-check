@@ -1,0 +1,558 @@
+"""Opt-in Sans-I/O check. Read project sources and Git objects, never run them."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import re
+import subprocess
+import sys
+import tokenize
+import tomllib
+from collections import Counter
+from collections.abc import Iterator
+from datetime import date, datetime, timezone
+from io import StringIO
+from pathlib import Path
+
+CONFIG = ".sansio.toml"
+BASELINE = ".sansio-baseline.json"
+PRESETS = Path(__file__).resolve().parent / "presets"
+LANGUAGE = {
+    ".py": "python", ".rs": "rust", ".go": "go",
+    ".java": "jvm", ".kt": "jvm", ".kts": "jvm",
+    **{f".{ext}": "cpp" for ext in ("c", "cpp", "h", "hpp", "cc", "cxx")},
+    **{f".{ext}": "js" for ext in ("js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts")},
+}
+TEMPLATES = {
+    "rust": "clippy.toml", "cargo_deny": "deny.toml", "python": "pyproject.toml",
+    "go": "golangci.yml", "js": "eslint.config.mjs", "cruiser": "dependency-cruiser.cjs",
+    "jvm": "forbiddenapis.txt", "archunit": "CoreBoundaryTest.java",
+}
+COMMENT_SUPPRESSIONS = {
+    "python": r"#\s*(?:ruff:\s*)?noqa\b(?:(?!\s*:)|\s*:[^#]*\bTID)",
+    "go": r"//\s*nolint\b(?:(?!:)|:[^/]*\b(?:depguard|forbidigo))",
+    "js": r"dependency-cruiser-disable|eslint-disable(?:-next-line|-line)?\s*"
+          r"(?:$|--|\*/|.*no-restricted-)",
+    "jvm": r"noinspection\b",
+}
+CPP_IO = re.compile(
+    r"\b(?:fopen|fread|fwrite|open|read|write|socket|connect|accept|send|recv|"
+    r"sleep|usleep|nanosleep|clock_gettime|time|system|fork|exec\w*|getenv|rand|"
+    r"srand|pthread_create|std::this_thread::sleep_\w+|std::chrono::\w+::now)\s*(?=\()"
+    r"|\bstd::(?:fstream|ifstream|ofstream|thread|jthread|random_device|cin|cout|cerr)\b"
+)
+PYTHON_IO = re.compile(
+    r"(?:open|print|input|builtins\.(?:open|print|input)|"
+    r"os\.(?:system|popen|exec\w*|spawn\w*|fork\w*|kill|remove|unlink|rename|replace|"
+    r"mkdir|makedirs|rmdir|removedirs|listdir|scandir|walk|stat|lstat|chdir|getcwd|"
+    r"getenv|putenv|unsetenv|urandom|read|write|open|chmod|link|symlink|readlink)|"
+    r"io\.(?:open|FileIO)|pathlib\.Path\.(?:cwd|home)|"
+    r"subprocess\.(?:run|call|Popen|check_call|check_output|getoutput|getstatusoutput)|"
+    r"threading\.(?:Thread|Timer)\.start|multiprocessing\.(?:Pool|Process\.start)|"
+    r"concurrent\.futures\.(?:Thread|Process)PoolExecutor\.submit|"
+    r"socket\.(?:socket|socketpair|create_connection|create_server|get\w+)|"
+    r"requests\.(?:get|post|put|head|delete|patch|options|request)|"
+    r"urllib\.request\.(?:urlopen|urlretrieve)|http\.client\.HTTPS?Connection\.request|"
+    r"random\.(?:random|randint|randrange|choice|choices|shuffle|sample|seed|"
+    r"uniform|getrandbits|randbytes|SystemRandom)|"
+    r"secrets\.(?:token_\w+|choice|randbelow|randbits)|"
+    r"tempfile\.(?:Temporary\w+|NamedTemporaryFile|SpooledTemporaryFile|mk\w+|gettempdir)|"
+    r"shutil\.(?:copy\w*|move|rmtree|which|make_archive|unpack_archive|disk_usage)|"
+    r"sqlite3\.connect|glob\.(?:glob|iglob)|uuid\.(?:uuid[1467]|getnode)|"
+    r"logging\.(?:debug|info|warning|warn|error|critical|exception|log|FileHandler)|"
+    r"time\.(?:time|time_ns|sleep|monotonic|monotonic_ns|perf_counter|perf_counter_ns|"
+    r"process_time|process_time_ns|thread_time|thread_time_ns)|"
+    r"datetime\.\w+\.(?:now|utcnow|today)|asyncio\.(?:sleep|to_thread|"
+    r"open_connection|start_server|create_subprocess_\w+)|"
+    r".+\.(?:read_bytes|read_text|write_bytes|write_text)|"
+    r"(?:pathlib\.Path(?:\.\w+)*|os\.path|(?:\w+_)?(?:path|dir|file)|root)\."
+    r"(?:open|unlink|mkdir|rmdir|iterdir|glob|rglob|touch|stat|exists|is_file|is_dir))"
+)
+LEX = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`""",
+)
+RAW_STRING = re.compile(r'(?:b|c)?r(#*)"')
+CHARACTER = re.compile(r"'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\\n])'")
+MARKER = re.compile(r"\bio-test:\s*(.*)")
+
+
+def host_call(name: str, node: ast.Call) -> bool:
+    """A missing input can turn deterministic construction into a host lookup."""
+    if name == "random.Random":
+        seed = next(iter(node.args), None)
+        if seed is None:
+            seed = next((k.value for k in node.keywords if k.arg == "x"), None)
+        return seed is None or isinstance(seed, ast.Constant) and seed.value is None
+    if name == "sched.scheduler":
+        return len(node.args) + len(node.keywords) < 2
+    if name in {"time.gmtime", "time.localtime", "time.ctime", "time.asctime"}:
+        return not node.args or (
+            isinstance(node.args[0], ast.Constant) and node.args[0].value is None
+        )
+    if name == "time.strftime":
+        return len(node.args) < 2
+    return bool(PYTHON_IO.fullmatch(name))
+
+
+def python_sites(text: str) -> tuple[list, dict, dict]:
+    """Resolve ordinary import aliases. Do not import project code."""
+    tree = ast.parse(text)
+    aliases, functions, sites = {}, {}, []
+    path_args = {}
+    comments = {
+        t.start[0]: t.string for t in tokenize.generate_tokens(StringIO(text).readline)
+        if t.type == tokenize.COMMENT
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ImportFrom, ast.Import)):
+            prefix = f"{node.module}." if isinstance(node, ast.ImportFrom) else ""
+            for name in node.names:
+                if prefix or name.asname:
+                    aliases[name.asname or name.name] = prefix + name.name
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            marker = None
+            for decorator in node.decorator_list:
+                if ast.unparse(decorator) == "pytest.mark.io":
+                    raise ValueError(f"Line {decorator.lineno}: missing io-test reason")
+                if not isinstance(decorator, ast.Call):
+                    continue
+                if ast.unparse(decorator.func) != "pytest.mark.io":
+                    continue
+                reason = next((kw.value for kw in decorator.keywords
+                               if kw.arg == "reason"), None)
+                if not (isinstance(reason, ast.Constant) and isinstance(reason.value, str)
+                        and reason.value.startswith("io-test:")):
+                    raise ValueError(f"Line {decorator.lineno}: supply io-test: in reason=")
+                marker = decorator.lineno
+                comments[marker] = reason.value
+                sites.append((marker, "pytest.mark.io"))
+            functions[start] = (node.end_lineno, marker, node.name.startswith("test"))
+            parameters = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            for arg in parameters:
+                if arg.annotation:
+                    typename = ast.unparse(arg.annotation)
+                    if aliases.get(typename, typename) == "pathlib.Path":
+                        path_args.setdefault(arg.arg, []).append((start, node.end_lineno))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            sites.append((node.lineno, "global"))
+        elif (isinstance(node, ast.Attribute) and node.attr == "environ"
+              and isinstance(node.value, ast.Name)
+              and aliases.get(node.value.id, node.value.id) == "os"):
+            sites.append((node.lineno, "os.environ"))
+        elif isinstance(node, ast.Name) and aliases.get(node.id) == "os.environ":
+            sites.append((node.lineno, "os.environ"))
+        elif isinstance(node, ast.Call):
+            parts, target = [], node.func
+            while isinstance(target, ast.Attribute):
+                parts.append(target.attr)
+                target = target.value
+                if isinstance(target, ast.Call):
+                    target = target.func
+            if isinstance(target, ast.Name):
+                parts.append(aliases.get(target.id, target.id))
+                name = ".".join(reversed(parts))
+                typed_path = any(
+                    first <= node.lineno <= last
+                    for first, last in path_args.get(target.id, ())
+                )
+                call = "pathlib.Path." + parts[0] if typed_path and len(parts) > 1 else name
+                if host_call(call, node):
+                    sites.append((node.lineno, name))
+    for node in tree.body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(
+            node.value, (ast.Dict, ast.Set, ast.List),
+        ):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(isinstance(t, ast.Name) and not t.id.isupper()
+               and not (t.id.startswith("__") and t.id.endswith("__")) for t in targets):
+            sites.append((node.lineno, "mutable global"))
+    return sites, functions, comments
+
+
+def rust_tokens(text: str) -> Iterator[tuple[int, int]]:
+    """Return non-code spans. Lifetimes must never consume a later apostrophe."""
+    pos, size = 0, len(text)
+    while pos < size:
+        start = pos
+        if text.startswith("//", pos):
+            end = text.find("\n", pos + 2)
+            pos = size if end < 0 else end
+        elif text.startswith("/*", pos):
+            pos += 2
+            depth = 1
+            while depth and pos < size:
+                if text.startswith("/*", pos):
+                    depth += 1
+                    pos += 2
+                elif text.startswith("*/", pos):
+                    depth -= 1
+                    pos += 2
+                else:
+                    pos += 1
+        elif text[pos] == '"':
+            pos += 1
+            while pos < size:
+                char = text[pos]
+                pos += 1
+                if char == '"':
+                    break
+                if char == "\\" and pos < size:
+                    pos += 1
+        elif text[pos] == "'":
+            char_token = CHARACTER.match(text, pos)
+            if not char_token:  # Lifetime or label, not a quoted character.
+                pos += 1
+                continue
+            pos = char_token.end()
+        elif text[pos] in "brc" and (raw := RAW_STRING.match(text, pos)):
+            closing = '"' + raw[1]
+            end = text.find(closing, raw.end())
+            pos = size if end < 0 else end + len(closing)
+        else:
+            pos += 1
+            continue
+        yield start, pos
+
+
+def mask_tokens(text: str, language: str) -> tuple[str, dict[int, str]]:
+    """Preserve offsets and all comments sharing a line, in source order."""
+    spans = rust_tokens(text) if language == "rust" else (
+        match.span() for match in LEX.finditer(text)
+    )
+    comments, pieces = {}, []
+    previous, line = 0, 1
+    for start, end in spans:
+        prefix = text[previous:start]
+        token = text[start:end]
+        line += prefix.count("\n")
+        if token.startswith(("//", "/*")):
+            comments[line] = (comments.get(line, "") + " " + token).strip()
+        pieces.extend((prefix, re.sub(r"[^\n]", " ", token)))
+        line += token.count("\n")
+        previous = end
+    pieces.append(text[previous:])
+    return "".join(pieces), comments
+
+
+def portable_sites(text: str, language: str) -> tuple[list, dict, dict]:
+    """Audit native suppressions. Only C/C++ uses text to identify I/O."""
+    functions, sites = {}, []
+    masked, comments = mask_tokens(text, language)
+    code = masked.splitlines()
+    if language == "rust":
+        for match in re.finditer(
+            r"\b(?:allow|expect)\s*\([^)]*(?:clippy\s*::\s*(?:disallowed_\w+|"
+            r"restriction|all)\b|\bwarnings\b)", masked,
+        ):
+            sites.append((masked.count("\n", 0, match.start()) + 1, "Clippy override"))
+    for number, row in enumerate(code, 1):
+        if language == "jvm" and re.search(
+            r"@(?:\w+\.)*Suppress(?:Forbidden|Warnings)?\b", row,
+        ):
+            sites.append((number, "JVM override"))
+        if language == "cpp":
+            sites.extend((number, m[0].strip()) for m in CPP_IO.finditer(row))
+        if language == "cpp" and "{" in row and re.search(r"\)\s*\{", row):
+            depth = 0
+            for end in range(number, len(code) + 1):
+                depth += code[end - 1].count("{") - code[end - 1].count("}")
+                if depth <= 0:
+                    functions[number] = (end, None, False)
+                    break
+    return sites, functions, comments
+
+
+def scan(path: str, text: str, scope: str, audit: bool = False) -> list[dict]:
+    """Bind each exception to an adjacent operation or its enclosing declaration."""
+    language = LANGUAGE[Path(path).suffix]
+    sites, functions, comments = (
+        python_sites(text) if language == "python" else portable_sites(text, language)
+    )
+    lines = text.splitlines()
+    marks = {}
+    findings = []
+    for line, comment in comments.items():
+        if language in COMMENT_SUPPRESSIONS and re.search(
+            COMMENT_SUPPRESSIONS[language], comment, re.I,
+        ):
+            sites.append((line, f"{language} override"))
+        if match := MARKER.search(comment):
+            reason = match[1].partition("*/")[0].strip()
+            if sum(c.isalnum() for c in reason) < 12:
+                raise ValueError(f"{path}:{line}: io-test needs 12+ letters/digits")
+            marks[line] = reason
+    if audit:
+        return [dict(path=path, scope=scope, line=n, api="io-test", reason=reason)
+                for n, reason in sorted(marks.items())]
+
+    def adjacent(line: int) -> str:
+        if line in marks:
+            return marks[line]
+        if line - 1 in marks and lines[line - 2].strip() == comments[line - 1]:
+            return marks[line - 1]
+        return ""
+
+    for line, api in sorted(sites):
+        start = max((n for n, (end, _, _) in functions.items() if n <= line <= end),
+                    default=0)
+        reason = adjacent(line) or (adjacent(start) if start else "")
+        hint = "isolate I/O or explain with io-test:"
+        if api.endswith(" override"):
+            reason = adjacent(line)
+        elif start and scope == "tests" and functions[start][2]:
+            reason = marks.get(functions[start][1], "")
+            hint = 'use @pytest.mark.io(reason="io-test: ...")'
+        findings.append(dict(path=path, scope=scope, line=line, api=api,
+                             reason=reason, hint=hint))
+    return findings
+
+
+def paths(rows: list) -> set:
+    """Clippy accepts literal paths and tables with optional reasons."""
+    return {e["path"] if isinstance(e, dict) else e for e in rows}
+
+
+def verify_presets(tools: dict, languages: set[str]) -> None:
+    """Check actual policy inputs, not whether a CI runner invoked a linter."""
+    missing = languages - {"cpp"} - tools.keys()
+    if missing or tools.keys() - TEMPLATES.keys():
+        raise ValueError(f"Missing presets {sorted(missing)} or unknown preset key")
+    for key, filename in tools.items():
+        reference = (PRESETS / TEMPLATES[key]).read_text()
+        actual = Path(filename).read_text()
+        if key == "rust":
+            settings = tomllib.loads(actual)
+            for lint, entries in tomllib.loads(reference).items():
+                absent = paths(entries) - paths(settings.get(lint, []))
+                if absent:
+                    raise ValueError(f"Clippy {lint} missing: {sorted(absent)}")
+        elif key == "python":
+            tools_config = tomllib.loads(actual)["tool"]
+            lint = tools_config["ruff"]["lint"]
+            banned = "flake8-tidy-imports"
+            expected = tomllib.loads(reference)["tool"]["ruff"]["lint"]
+            pytest = tools_config["pytest"]["ini_options"]
+            contracts = tools_config["importlinter"]["contracts"]
+            if not (set(expected["extend-select"]) <= set(lint["extend-select"])
+                    and set(expected[banned]["banned-api"]) <= set(lint[banned]["banned-api"])
+                    and lint[banned]["ban-relative-imports"] == "all"
+                    and "--strict-markers" in pytest["addopts"]
+                    and any(m.startswith("io(") for m in pytest["markers"])
+                    and any(c["type"] == "forbidden" and c["source_modules"]
+                            and {"requests", "socket"} <= set(c["forbidden_modules"])
+                            for c in contracts)):
+                raise ValueError("Check Ruff, import-linter and pytest preset")
+        elif actual.strip() != reference.strip():
+            raise ValueError(f"{filename}: review deviations from {key} template")
+
+
+def selected(config: dict) -> dict[str, str]:
+    """Only files explicitly named by tests/core globs belong to this policy."""
+    if config.keys() - {"tests", "core", "exclude", "presets"}:
+        raise ValueError("Unknown .sansio.toml key")
+    files = {}
+    for scope in ("core", "tests", "exclude"):
+        patterns = config.get(scope, [])
+        if not isinstance(patterns, list):
+            raise ValueError(f"{scope} must list root-relative globs")
+        for pattern in patterns:
+            if not pattern or Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+                raise ValueError(f"Use a root-relative glob: {pattern}")
+            for path in Path().glob(pattern):
+                if path.suffix not in LANGUAGE or not path.is_file() or path.is_symlink():
+                    continue
+                if scope == "exclude":
+                    files.pop(path.as_posix(), None)
+                else:
+                    files[path.as_posix()] = scope
+    if not files:
+        raise ValueError("No supported files matched tests or core")
+    verify_presets(config.get("presets", {}), {LANGUAGE[Path(p).suffix] for p in files})
+    return files
+
+
+def clippy_findings(report: Path, files: dict) -> list[dict]:
+    """Import warnings from a finished Cargo JSON stream. Never run the compiler."""
+    findings = []
+    complete = False
+    with report.open() as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event.get("reason") == "build-finished":
+                complete = event["success"] is True
+            if event.get("reason") != "compiler-message":
+                continue
+            message = event["message"]
+            code = (message.get("code") or {}).get("code", "")
+            if not code.startswith("clippy::disallowed_"):
+                continue
+            span = next((s for s in message["spans"] if s["is_primary"]), None)
+            if not span:
+                raise ValueError("Clippy report has no primary source location")
+            path = Path(span["file_name"]).as_posix()
+            if path not in files:
+                continue
+            name = re.search(r"`([^`]+)`", message["message"])
+            api = code + ":" + (name[1] if name else message["message"])
+            findings.append(dict(path=path, scope=files[path], line=span["line_start"],
+                                 api=api, reason=""))
+    if not complete:
+        raise ValueError("Expected a successful Cargo build-finished JSON record")
+    return findings
+
+
+def git(*args: str) -> bytes:
+    """Inspect local objects only. Never fetch missing blobs."""
+    return subprocess.check_output(
+        ["git", "--no-pager", *args], env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+        stderr=subprocess.PIPE,
+    )
+
+
+def ledger(data: bytes) -> dict:
+    """Read legacy allowances, keyed by path and API, never by line number."""
+    rows = json.loads(data)
+    if not isinstance(rows, list):
+        raise ValueError("Expected a baseline array")
+    result = {}
+    for row in rows:
+        key = (row["path"], row["api"])
+        date.fromisoformat(row["date"])
+        if (key in result or row["reason"] != "legacy" or not row["recorded_at"]
+                or type(row["count"]) is not int or row["count"] <= 0
+                or not row["update"].strip() or row["count"] != row["approved_count"]):
+            raise ValueError(f"Invalid allowance or unrecorded baseline increase: {key}")
+        result[key] = row
+    return result
+
+
+def counts(items: list[dict]) -> Counter:
+    return Counter((f["path"], f["api"]) for f in items if not f["reason"])
+
+
+def update(snapshot: Counter, previous: dict, reason: str) -> None:
+    """Shrink automatically only on request. Each increase needs a new record."""
+    rows = []
+    for key, count in sorted(snapshot.items()):
+        prior = previous.get(key, {})
+        if count > prior.get("count", 0):
+            if not reason.strip():
+                raise ValueError(f"Baseline increase for {key} needs --reason")
+            prior = dict(path=key[0], api=key[1], reason="legacy",
+                         date=date.today().isoformat(), update=reason,
+                         recorded_at=datetime.now(timezone.utc).isoformat(),
+                         approved_count=count)
+        rows.append(dict(prior, count=count, approved_count=count))
+    Path(BASELINE).write_text(json.dumps(rows, indent=2) + "\n")
+
+
+def check(args: argparse.Namespace) -> dict:
+    """Compare the working tree against the committed allowance or a local base."""
+    if not Path(CONFIG).is_file():
+        return {"status": "disabled", "files": 0, "findings": []}
+    config = tomllib.loads(Path(CONFIG).read_text())
+    files = selected(config)
+    gates = sorted(config.get("presets", {}))
+    current = ledger(Path(BASELINE).read_bytes()) if Path(BASELINE).exists() else {}
+    base, names, prior = "", set(), {}
+    if args.base:
+        base = git("rev-parse", "--verify", "--end-of-options",
+                   args.base + "^{commit}").decode().strip()
+        names = set(git("ls-tree", "-r", "--name-only", "-z", base).decode().split("\0"))
+        if BASELINE in names:
+            prior = ledger(git("show", f"{base}:{BASELINE}"))
+        for key, row in current.items():
+            old = prior.get(key, {})
+            if row["count"] > old.get("count", 0) and (
+                row["approved_count"] != row["count"]
+                or row.get("recorded_at") == old.get("recorded_at")
+            ):
+                raise ValueError(f"Unrecorded increase for {key}")
+        changed = set(git(
+            "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, "--",
+        ).decode().split("\0"))
+        if not ({CONFIG, BASELINE} & changed or args.list_exceptions):
+            files = {p: s for p, s in files.items() if p in changed or p not in names}
+    found = []
+    for path, scope in sorted(files.items()):
+        found.extend(scan(path, Path(path).read_text(), scope, args.list_exceptions))
+    if args.clippy_report:
+        found.extend(clippy_findings(args.clippy_report, files))
+    if args.update_baseline:
+        if not args.clippy_report and any(k[1].startswith("clippy::") for k in current):
+            raise ValueError("Preserve compiler coverage: include --clippy-report")
+        update(counts(found), current, args.reason)
+        return {"status": "updated", "files": len(files), "findings": []}
+    if args.list_exceptions:
+        return {"status": "audit", "files": len(files),
+                "findings": [item for item in found if item["reason"]]}
+    allowed = Counter({k: row["count"] for k, row in current.items()})
+    if base:
+        for path in {p for p, _ in counts(found)}:
+            before = Counter()
+            if path in names:
+                before = counts(scan(path, git("show", f"{base}:{path}").decode(),
+                                     files[path]))
+            for key in set(before) | {k for k in allowed if k[0] == path}:
+                if key[1].startswith("clippy::"):
+                    continue  # A source-only base cannot reproduce compiler diagnostics.
+                if allowed[key] > prior.get(key, {}).get("count", 0):
+                    continue
+                if args.new_only and key not in current and key not in prior:
+                    allowed[key] = before[key]
+                else:
+                    allowed[key] = min(allowed[key], before[key])
+    issues = []
+    for item in found:
+        if item["reason"]:
+            continue
+        key = item["path"], item["api"]
+        allowed[key] -= 1
+        if allowed[key] < 0:
+            issues.append(item)
+    return {"status": "fail" if issues else "pass", "files": len(files),
+            "findings": issues, "required_external_gates": gates}
+
+
+def main() -> int:
+    """Return 0 for success/opt-out, 1 for findings, 2 for invalid inputs."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--base", metavar="REV")
+    parser.add_argument("--clippy-report", type=Path, metavar="CARGO_JSONL")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--new-only", action="store_true")
+    mode.add_argument("--list-exceptions", action="store_true")
+    mode.add_argument("--update-baseline", action="store_true")
+    parser.add_argument("--reason", default="")
+    args = parser.parse_args()
+    try:
+        if args.new_only and not args.base:
+            raise ValueError("--new-only requires --base REV")
+        if args.update_baseline and args.base or args.reason and not args.update_baseline:
+            raise ValueError("Use --update-baseline [--reason TEXT] without --base")
+        report = check(args)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError,
+            subprocess.CalledProcessError, tokenize.TokenError) as error:
+        report = {"status": "error", "error": str(error), "findings": [], "files": 0}
+    if args.json:
+        print(json.dumps(report))
+    else:
+        if gates := report.get("required_external_gates"):
+            print("Run native gates separately:", ", ".join(gates))
+        for item in report["findings"]:
+            message = item["reason"] or item.get("hint", "isolate I/O or explain with io-test:")
+            print(f'{item["path"]}:{item["line"]}: {item["api"]}: {message}')
+        print(f'sansio-check: {report["status"]} ({report["files"]} files)',
+              report.get("error", ""))
+    return {"error": 2, "fail": 1}.get(report["status"], 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
