@@ -1,0 +1,193 @@
+21:00:16.800: Command Line Arguments: --startreplaybuffer
+21:00:16.800: Platform: Wayland
+21:00:16.800: CPU Name: Intel(R) Core(TM) i5-9300H CPU @ 2.40GHz
+21:00:16.800: CPU Speed: 3500.028MHz
+21:00:16.800: Physical Cores: 4, Logical Cores: 8
+21:00:16.800: Physical Memory: 31885MB Total, 24256MB Free
+21:00:16.800: Kernel Version: Linux 7.3.11-200.fc44.x86_64
+21:00:16.800: Flatpak Branch: stable
+21:00:16.800: Flatpak Arch: x86_64
+21:00:16.800: Flatpak Commit: e0923f676887ac623291f0776fd82de68482516fc3d423017cec32f00921bbfc
+21:00:16.800: Flatpak Runtime: runtime/org.freedesktop.Platform/x86_64/26.08
+21:00:16.800: Runtime Extensions:
+21:00:16.800:  - org.freedesktop.Platform.GL.default
+21:00:16.800:  - org.freedesktop.Platform.GL.nvidia-580-196-07
+21:00:16.800:  - org.freedesktop.Platform.Locale
+21:00:16.800:  - org.gtk.Gtk3theme.Breeze
+21:00:16.800:  - org.freedesktop.Platform.VAAPI.Intel
+21:00:16.800:  - org.freedesktop.Platform.VAAPI.nvidia
+21:00:16.800:  - org.freedesktop.Platform.codecs-extra
+21:00:16.800:  - org.freedesktop.Platform.GL.default
+21:00:16.800: Flatpak Framework Version: 1.18.6
+21:00:16.800: Desktop Environment: KDE (KDE)
+21:00:16.800: Session Type: wayland
+21:00:16.803: Current Date/Time: 2026-12-26, 21:00:16
+21:00:16.803: Browser Hardware Acceleration: true
+21:00:16.803: Qt Version: 6.11.1 (runtime), 6.11.1 (compiled)
+21:00:16.803: Portable mode: false
+21:00:16.888: OBS 33.0.3 (linux)
+21:00:16.888: ---------------------------------
+21:00:16.891: ---------------------------------
+21:00:16.891: audio settings reset:
+21:00:16.891: 	samples per sec: 48000
+21:00:16.891: 	speakers:        2
+21:00:16.891: 	max buffering:   960 milliseconds
+21:00:16.891: 	buffering type:  dynamically increasing
+21:00:16.893: ---------------------------------
+21:00:16.893: Initializing OpenGL...
+21:00:16.893: Using EGL/Wayland
+21:00:17.153: Initialized EGL 1.5
+21:00:17.179: Loading up OpenGL on adapter Intel Mesa Intel(R) UHD Graphics 630 (CFL GT2)
+21:00:17.179: OpenGL loaded successfully, version 4.6 (Core Profile) Mesa 26.2.8, shading language 4.60
+21:00:17.255: ---------------------------------
+21:00:17.255: video settings reset:
+21:00:17.255: 	base resolution:   1920x1080
+21:00:17.255: 	output resolution: 1920x1080
+21:00:17.255: 	downscale filter:  Bicubic
+21:00:17.255: 	fps:               30/1
+21:00:17.255: 	format:            NV12
+21:00:17.255: 	YUV mode:          Rec. 709/Partial
+21:00:17.255: NV12 texture support enabled
+21:00:17.255: P010 texture support not available
+21:00:17.265: Audio monitoring device:
+21:00:17.265: 	name: Default
+21:00:17.265: 	id: default
+21:00:17.304: No AJA devices found, skipping loading AJA plugin
+21:00:17.304: Failed to initialize module 'aja.so'
+21:00:17.308: No AJA devices found, skipping loading AJA UI plugin
+21:00:17.309: Failed to initialize module 'aja-output-ui.so'
+21:00:17.532: [pipewire] Available capture sources:
+21:00:17.532: [pipewire]     - Monitor source
+21:00:17.532: [pipewire]     - Window source
+21:00:17.632: [obs-browser]: Version 2.27.6
+21:00:17.633: [obs-browser]: CEF Version 150.0.7871.287 (runtime), 150.0.0-7871_obsproject.3563+gabc1ece+chromium-150.0.7871.287 (compiled)
+21:00:17.662: VAAPI: API version 1.24
+21:00:17.663: FFmpeg VAAPI H264 encoding supported
+21:00:17.793: FFmpeg VAAPI AV1 encoding not supported
+21:00:17.794: FFmpeg VAAPI HEVC encoding supported
+21:00:18.281: [obs-nvenc] NVENC version: 13.0 (compiled) / 13.0 (driver), CUDA driver version: 13.0, AV1 supported: false
+21:00:18.619: [obs-websocket] [obs_module_load] you can haz websockets (Version: 5.7.6 | RPC Version: 1)
+21:00:18.619: [obs-websocket] [obs_module_load] Qt version (compile-time): 6.11.1 | Qt version (run-time): 6.11.1
+21:00:18.619: [obs-websocket] [obs_module_load] Linked ASIO Version: 103200
+21:00:18.629: [obs-websocket] [obs_module_load] Module loaded.
+21:00:18.642: ---------------------------------
+21:00:18.643: ---------------------------------
+21:00:18.643:   Loaded Modules:
+21:00:18.643:     text-freetype2.so
+21:00:18.643:     rtmp-services.so
+21:00:18.643:     obs-x264.so
+21:00:18.643:     obs-websocket.so
+21:00:18.644:     obs-webrtc.so
+21:00:18.644:     obs-vst.so
+21:00:18.644:     obs-transitions.so
+21:00:18.644:     obs-qsv11.so
+21:00:18.644:     obs-outputs.so
+21:00:18.644:     obs-nvenc.so
+21:00:18.644:     obs-libfdk.so
+21:00:18.644:     obs-filters.so
+21:00:18.644:     obs-ffmpeg.so
+21:00:18.644:     obs-browser.so
+21:00:18.644:     linux-v4l2.so
+21:00:18.644:     linux-pulseaudio.so
+21:00:18.644:     linux-pipewire.so
+21:00:18.644:     linux-jack.so
+21:00:18.644:     linux-capture.so
+21:00:18.644:     image-source.so
+21:00:18.644:     frontend-tools.so
+21:00:18.644: ---------------------------------
+21:00:18.644: [obs-websocket] [obs_module_post_load] WebSocket server is enabled, starting...
+21:00:18.644: [obs-websocket] [WebSocketServer::Start] Not locked to IPv4 bindings
+21:00:18.645: [obs-websocket] [WebSocketServer::ServerRunner] IO thread started.
+21:00:18.645: [obs-websocket] [WebSocketServer::Start] Server started successfully on port 4455. Possible connect address: 192.168.0.184
+21:00:18.646: ---------------------------------
+21:00:18.646: Available Encoders:
+21:00:18.646:   Video Encoders:
+21:00:18.646: 	- ffmpeg_svt_av1 (SVT-AV1)
+21:00:18.646: 	- ffmpeg_aom_av1 (AOM AV1)
+21:00:18.646: 	- ffmpeg_vaapi_tex (FFmpeg VAAPI H.264)
+21:00:18.646: 	- hevc_ffmpeg_vaapi_tex (FFmpeg VAAPI HEVC)
+21:00:18.646: 	- obs_nvenc_h264_tex (NVIDIA NVENC H.264)
+21:00:18.646: 	- obs_nvenc_hevc_tex (NVIDIA NVENC HEVC)
+21:00:18.646: 	- obs_qsv11_v2 (QuickSync H.264)
+21:00:18.646: 	- obs_qsv11_hevc (QuickSync HEVC)
+21:00:18.646: 	- obs_x264 (x264)
+21:00:18.646:   Audio Encoders:
+21:00:18.646: 	- ffmpeg_aac (FFmpeg AAC)
+21:00:18.646: 	- ffmpeg_opus (FFmpeg Opus)
+21:00:18.646: 	- ffmpeg_pcm_s16le (FFmpeg PCM (16-bit))
+21:00:18.646: 	- ffmpeg_pcm_s24le (FFmpeg PCM (24-bit))
+21:00:18.646: 	- ffmpeg_pcm_f32le (FFmpeg PCM (32-bit float))
+21:00:18.646: 	- ffmpeg_alac (FFmpeg ALAC (24-bit))
+21:00:18.646: 	- ffmpeg_flac (FFmpeg FLAC (16-bit))
+21:00:18.646: 	- libfdk_aac (libfdk AAC)
+21:00:18.646: ==== Startup complete ===============================================
+21:00:18.749: All scene data cleared
+21:00:18.749: ------------------------------------------------
+21:00:18.773: Device for 'Audio Output Capture' source Desktop Audio is also used for audio monitoring.
+21:00:18.773: Deduplication logic is being applied to all monitored sources.
+21:00:18.773: pulse-input: Server name: 'PulseAudio (on PipeWire 1.6.12) 15.0.0'
+21:00:18.775: pulse-input: Audio format: s16le, 48000 Hz, 2 channels
+21:00:18.775: pulse-input: Started recording from 'bluez_output.A4_05_6E_7A_90_F3.1.monitor' (default)
+21:00:18.775: [Loaded global audio device]: 'Desktop Audio'
+21:00:18.776: PipeWire initialized
+21:00:18.797: Switched to scene 'Scene'
+21:00:18.798: ------------------------------------------------
+21:00:18.799: Loaded scenes:
+21:00:18.799: - scene 'Scene':
+21:00:18.799:     - source: 'Screen Capture (PipeWire)' (pipewire-screen-capture-source)
+21:00:18.799: - scene 'Image':
+21:00:18.799:     - source: 'CroppedImage' (image_source)
+21:00:18.800: ------------------------------------------------
+21:00:18.821: Device for 'Audio Output Capture' source Desktop Audio is also used for audio monitoring.
+21:00:18.821: Deduplication logic is being applied to all monitored sources.
+21:00:19.031: ---------------------------------
+21:00:19.036: [FFmpeg VAAPI encoder: 'advanced_video_recording'] settings:
+21:00:19.036: 	device:       /dev/dri/by-path/pci-0000:00:02.0-render
+21:00:19.036: 	rate_control: CQP
+21:00:19.036: 	profile:      1
+21:00:19.036: 	level:        -99
+21:00:19.036: 	qp:           22
+21:00:19.036: 	bitrate:      0
+21:00:19.036: 	maxrate:      0
+21:00:19.036: 	keyint:       120
+21:00:19.036: 	width:        1920
+21:00:19.036: 	height:       1080
+21:00:19.036: 	b-frames:     0
+21:00:19.036: 	ffmpeg opts:  
+21:00:19.036: 
+21:00:19.077: ---------------------------------
+21:00:19.077: [FFmpeg aac encoder: 'Track1'] bitrate: 160, channels: 2, channel_layout: stereo, track: 1
+21:00:19.077: 
+21:00:19.077: ---------------------------------
+21:00:19.077: [FFmpeg aac encoder: 'Track2'] bitrate: 160, channels: 2, channel_layout: stereo, track: 2
+21:00:19.077: 
+21:00:19.078: ---------------------------------
+21:00:19.078: [FFmpeg aac encoder: 'Track3'] bitrate: 160, channels: 2, channel_layout: stereo, track: 3
+21:00:19.078: 
+21:00:19.113: ==== Replay Buffer Start ===========================================
+21:00:19.120: [pipewire] Screencast session created
+21:00:19.129: [pipewire] Asking for monitor and window
+21:00:19.161: [pipewire] source selected, setting up screencast
+21:00:19.189: [pipewire] Server version: 1.6.12
+21:00:19.189: [pipewire] Library version: 1.6.11
+21:00:19.189: [pipewire] Header version: 1.6.8
+21:00:19.192: [pipewire] Created stream 0x5562e9dafb20
+21:00:19.192: [pipewire] Stream 0x5562e9dafb20 state: "connecting" (error: none)
+21:00:19.195: [pipewire] Playing stream 0x5562e9dafb20
+21:00:19.195: [pipewire] Stream 0x5562e9dafb20 state: "paused" (error: none)
+21:00:19.207: [pipewire] Negotiated format:
+21:00:19.207: [pipewire]     Format: 12 (Spa:Enum:VideoFormat:BGRA)
+21:00:19.207: [pipewire]     Modifier: 0x0
+21:00:19.207: [pipewire]     Size: 1920x1080
+21:00:19.207: [pipewire]     Framerate: 0/1
+21:00:19.210: [pipewire] Negotiated format:
+21:00:19.210: [pipewire]     Format: 12 (Spa:Enum:VideoFormat:BGRA)
+21:00:19.210: [pipewire]     Modifier: 0x100000000000004
+21:00:19.211: [pipewire]     Size: 1920x1080
+21:00:19.211: [pipewire]     Framerate: 0/1
+21:00:19.221: [pipewire] Stream 0x5562e9dafb20 state: "streaming" (error: none)
+21:00:19.387: adding 21 milliseconds of audio buffering, total audio buffering is now 21 milliseconds (source: Desktop Audio)
+21:00:19.387: 
+21:16:19.928: [pipewire] Stream 0x5562e9dafb20 state: "paused" (error: none)
+21:56:07.719: [pipewire] Stream 0x5562e9dafb20 state: "error" (error: no more input formats)
+21:56:07.719: [pipewire] Error id:2 seq:47 res:-32 (Broken pipe): no more input formats
