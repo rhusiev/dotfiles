@@ -19,7 +19,7 @@ New change: use its own branch and worktree, never a main branch. Follow reposit
 
 ## Before committing, and after any file change I asked for
 
-Review the diff, including repeated comments and comment growth. No secrets, API keys or credentials in the diff, including `.env`, config and fixtures. Update affected docs. Resolve guide conflicts in the guide, not docs. Check code style and other rules. Reread after each fix. List unrequested changes, one line each
+Review the diff, including repeated comments and comment growth. No secrets, API keys or credentials in the diff, including `.env`, config and fixtures. Update affected docs. Resolve guide conflicts in the guide, not docs. Check code style and other rules. Reread after each fix. List unrequested changes, one line each. When the change touches `work.md`, hold the split in the `guides` skill: non-machine-specific rules only there, machine and per-repository facts in guides, paths in front-matter
 
 ## Before pushing
 
