@@ -18,6 +18,7 @@ description: Create, attach, update or retire a private guide
   - Local-only machine: no remote. Guides there are never pushed, and you never add a remote. One repository or one per guide, as found
 - Layout: `README.md` holds what is always needed and ends with an index, one line per situation naming the topic file ("Before touching the build: build.md"). Every session reads it whole, so keep it under about 8000 bytes: move detail to a topic file and leave an index line. `<topic>.md`: one per topic, read only when the index sends you
 - The README starts with front matter the session-start hook reads. `paths` is optional: a session whose cwd is inside one gets the guide attached. A plan attaches guides by name, one per line, in `~/.local/share/ai-sessions/<topic>/guides`. The header lists each attached guide's README and every other guide with its description
+- `work.md` holds only non-machine-specific rules: who-I-am pointers, roles, standing grants and holds, and routing. Machine, device, path, service and per-repository facts belong in the guide for that machine or subject, with any repo-plus-path in that guide's front-matter `paths:`; `work.md` holds at most the pointer, and only if every machine needs it. Secrets and paths that exist on one machine only stay machine-local, never in a repository. This split is standing: file each new fact by it before writing, and re-check `work.md` against it whenever either side changes - a `work.md` line naming a path, device, host, port or program that exists on one machine only moves to a guide
 
 ```
 ---
@@ -60,3 +61,4 @@ paths:
 
 - Session-specific content. If it will be stale next month, it belongs in the plan
 - Copying repository docs. Point at them and record only what they omit
+- Machine-specific facts in `work.md`. If it names a path, device, host, port or program that exists on one machine only, it belongs in that machine's or subject's guide, with the path in front-matter `paths:`

@@ -5,7 +5,7 @@ description: Use shared devices, targets, ports and named resources
 
 # Using a shared resource (`lock_rules`)
 
-`~/.config/claude/bin/agent-lock` shares a named resource (device, bench, port) between agents on this machine. In Copilot, use `~/.copilot/bin/agent-lock`: same locks, plus Copilot process ownership. Which resources exist and what each covers is machine-specific: see `~/.config/claude/work.md`. `agent-lock --help` lists commands and limits
+`~/.config/claude/bin/agent-lock` shares a named resource (device, bench, port) between agents on this machine. In Copilot, use `~/.copilot/bin/agent-lock`: same locks, plus Copilot process ownership. Which resources exist and what each covers is machine- or project-specific: see that machine's or project's guide in `~/.local/share/ai-guides` (for example the grassmaps guide); `work.md` holds only the portable lock rule. `agent-lock --help` lists commands and limits
 
 ## Must
 
