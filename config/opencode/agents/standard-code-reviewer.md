@@ -1,7 +1,7 @@
 ---
 description: Review an ordinary code change for bugs and regressions. Use
   complex-code-reviewer for subtle interactions or concurrency
-model: opencode-go/muse-ember-1.1#high
+model: opencode-go/kimi-k3.2-flash#high
 mode: subagent
 permissions:
   - action: edit

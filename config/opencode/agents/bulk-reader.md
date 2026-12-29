@@ -4,7 +4,7 @@ description: Cheap reader for mechanical questions about large files - list
   directory. Use instead of reading a big file into the main context when the
   answer needs no judgment. Not for questions that need understanding of
   behavior - use careful-reader for those.
-model: opencode-go/muse-ember-1.1#low
+model: opencode-go/deepseek-v4.1-flash#low
 mode: subagent
 permissions:
   - action: edit

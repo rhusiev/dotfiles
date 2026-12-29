@@ -1,7 +1,7 @@
 ---
 description: Review a code change that requires deeper reasoning about
   concurrency, ordering, recovery, or cross-component invariants
-model: opencode-go/kimi-k3.1-pro#max
+model: opencode-go/kimi-k3.2-flash#max
 mode: subagent
 permissions:
   - action: edit

@@ -5,7 +5,7 @@ description: Full-strength reader for large reads where every line needs
   another reader escalated. Costs as much per token as the main agent, but keeps
   the files out of the main context for the rest of the session. Not for
   decisions, edits or anything outward-facing.
-model: opencode-go/muse-ember-1.1#max
+model: opencode-go/deepseek-v4.1-flash#max
 mode: subagent
 permissions:
   - action: edit

@@ -2,7 +2,7 @@
 description: Use only to plan a genuinely complex task, find a novel solution
   when ordinary approaches fall short, or diagnose a bug that sustained
   debugging has not resolved
-model: opencode-go/kimi-k3.1-pro#max
+model: opencode-go/kimi-k3.2-flash#max
 mode: subagent
 ---
 

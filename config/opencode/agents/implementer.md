@@ -1,7 +1,7 @@
 ---
 description: Implement a bounded feature or fix a bug. For interface design,
   route to Opus 5.5 at low effort instead
-model: opencode-go/muse-ember-1.1#high
+model: opencode-go/kimi-k3.2-flash#high
 mode: subagent
 ---
 
