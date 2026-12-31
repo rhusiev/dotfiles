@@ -248,3 +248,30 @@
 22:28:25.562: [pipewire] Stream 0x55c3d282ce20 state: "streaming" (error: none)
 22:30:05.955: adding 21 milliseconds of audio buffering, total audio buffering is now 42 milliseconds (source: Desktop Audio)
 22:30:05.955: 
+19:55:37.816: ---------------------------------
+19:55:37.820: [FFmpeg VAAPI encoder: 'advanced_video_recording'] settings:
+19:55:37.820: 	device:       /dev/dri/by-path/pci-0000:00:02.0-render
+19:55:37.820: 	rate_control: CQP
+19:55:37.820: 	profile:      1
+19:55:37.820: 	level:        -99
+19:55:37.820: 	qp:           22
+19:55:37.820: 	bitrate:      0
+19:55:37.820: 	maxrate:      0
+19:55:37.820: 	keyint:       120
+19:55:37.820: 	width:        1920
+19:55:37.820: 	height:       1080
+19:55:37.820: 	b-frames:     0
+19:55:37.820: 	ffmpeg opts:  
+19:55:37.820: 
+19:55:37.847: ---------------------------------
+19:55:37.848: [FFmpeg aac encoder: 'Track1'] bitrate: 160, channels: 2, channel_layout: stereo, track: 1
+19:55:37.848: 
+19:55:37.848: ---------------------------------
+19:55:37.848: [FFmpeg aac encoder: 'Track2'] bitrate: 160, channels: 2, channel_layout: stereo, track: 2
+19:55:37.848: 
+19:55:37.848: ---------------------------------
+19:55:37.848: [FFmpeg aac encoder: 'Track3'] bitrate: 160, channels: 2, channel_layout: stereo, track: 3
+19:55:37.848: 
+19:55:37.855: ==== Replay Buffer Start ===========================================
+22:19:40.099: adding 64 milliseconds of audio buffering, total audio buffering is now 106 milliseconds (source: Desktop Audio)
+22:19:40.099: 
