@@ -37,45 +37,6 @@ vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave", "CursorHoldI" }, {
 	end,
 })
 
--- Find the local CharacterGenerator template for sheets outside its repo
-local function find_character_generator_root(file)
-	if file == "" then
-		return nil
-	end
-	local dir = vim.fn.fnamemodify(file, ":p:h")
-	while dir ~= "" do
-		if vim.fn.filereadable(dir .. "/dndtemplate.sty") == 1 then
-			return dir
-		end
-		local candidate = dir .. "/CharacterGenerator"
-		if vim.fn.filereadable(candidate .. "/dndtemplate.sty") == 1 then
-			return candidate
-		end
-		local parent = vim.fn.fnamemodify(dir, ":h")
-		if parent == dir then
-			break
-		end
-		dir = parent
-	end
-	return nil
-end
-
-local function set_character_generator_texinputs()
-	local root = find_character_generator_root(vim.api.nvim_buf_get_name(0))
-	if not root then
-		return
-	end
-	local texinputs = vim.env.TEXINPUTS or ""
-	if not string.find(texinputs, root .. "//", 1, true) then
-		vim.env.TEXINPUTS = root .. "//:" .. texinputs
-	end
-end
-
-vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
-	pattern = "*.tex",
-	callback = set_character_generator_texinputs,
-})
-
 -- Enable md tables
 vim.cmd("autocmd FileType markdown silent! TableModeEnable")
 vim.cmd("autocmd Filetype pandoc set spell spelllang=")
